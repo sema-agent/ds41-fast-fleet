@@ -6433,7 +6433,7 @@ async fn audit_r6_h1_drain_timeout_persists_unsettled_sent_inflight_credit_and_u
     // Part A: keep the 40-image (~0.42 GiB) SSE stream LIVE past `shutdown_drain_timeout` so
     // `shutdown()` times out with `drained=false`. Unsettled sent credit MUST still be promoted
     // into SQLite `pending_credits` and deducted by the successor on same engine_gen=0xD6!
-    let srv1 = start_router(db_path.clone(), allowed.clone(), urls.clone(), 300).await;
+    let srv1 = start_router(db_path.clone(), allowed.clone(), urls.clone(), 2_000).await;
     let mut content: Vec<Value> = (0..40)
         .map(|i| json!({"type": "image_url", "image_url": {"url": format!("data:image/png;base64,img{i}")}}))
         .collect();
@@ -6449,11 +6449,11 @@ async fn audit_r6_h1_drain_timeout_persists_unsettled_sent_inflight_credit_and_u
     // Intentionally keep `sock` open across `shutdown()` so drain times out!
     let rep1 = srv1.shutdown().await;
     drop(sock);
-    assert!(!rep1.drained, "live SSE stream must outlive the 300ms drain budget");
+    assert!(!rep1.drained, "live SSE stream must outlive the drain budget");
     assert!(!rep1.allow_clean_zero, "shutdown must refuse clean zero when request drain times out");
 
     m0.set(ok_json());
-    let srv2 = start_router(db_path.clone(), allowed.clone(), urls.clone(), 1_000).await;
+    let srv2 = start_router(db_path.clone(), allowed.clone(), urls.clone(), 2_000).await;
     let eff2 = srv2.state().with_engine(|e| e.workers["w0"].effective_credit_gib().unwrap());
     assert!(eff2 < 0.25, "successor MUST deduct unsettled sent reservation after drain timeout, got {eff2}");
     let r2 = post_json(srv2.data_addr(), "/v1/chat/completions", KEY_WILD, body.as_bytes()).await;
@@ -6468,7 +6468,7 @@ async fn audit_r6_h1_drain_timeout_persists_unsettled_sent_inflight_credit_and_u
         &[db_path.to_str().unwrap()],
     );
     assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
-    let srv3 = start_router(db_path.clone(), allowed.clone(), urls.clone(), 1_000).await;
+    let srv3 = start_router(db_path.clone(), allowed.clone(), urls.clone(), 2_000).await;
     let (fenced, eff3) = srv3.state().with_engine(|e| {
         let w = &e.workers["w0"];
         (w.has_unclean_credit_fence(), w.effective_credit_gib().unwrap())
@@ -6481,7 +6481,7 @@ async fn audit_r6_h1_drain_timeout_persists_unsettled_sent_inflight_credit_and_u
     assert!(rep3.allow_clean_zero, "durable per-URL credit_debt_v1 fence flush allows clean shutdown");
 
     // Even after srv3's clean shutdown, srv4 MUST STILL restore `"fenced": true` from `credit_debt_v1:<url>`!
-    let srv4 = start_router(db_path, allowed, urls, 1_000).await;
+    let srv4 = start_router(db_path, allowed, urls, 2_000).await;
     let (fenced4, eff4) = srv4.state().with_engine(|e| {
         let w = &e.workers["w0"];
         (w.has_unclean_credit_fence(), w.effective_credit_gib().unwrap())

@@ -23158,7 +23158,7 @@ impl RouterServer {
         // drain, credit-debt flush, sidecar flush, and final SQLite commit) so no phase ever
         // extends past `shutdown_drain_timeout` (Review Code R34 H2).
         let tail_reserve = if st.cfg.shutdown_drain_timeout >= Duration::from_secs(2) {
-            Duration::from_millis(250)
+            Duration::from_millis(500)
         } else {
             (st.cfg.shutdown_drain_timeout / 4).min(Duration::from_millis(90))
         };
