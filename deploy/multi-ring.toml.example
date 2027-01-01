@@ -1,0 +1,135 @@
+# Dual-ring (2x4 DGX Sparks) + deepseek-router declarative configuration (RFC-5737 examples).
+schema_version = 1
+
+[fleet]
+name = "example-dual-ring"
+service_user = "ds41"
+base_dir = "/opt/ds41-fleet"
+cuda_lib_dir = "/usr/local/cuda-13.5/lib64"
+host_credit_shm = "/dev/shm/ds41-mem-credit.shm"
+host_credit_floor_mib = 4096
+host_credit_env_file = "/etc/ds41-fleet/host-credit.env"
+
+[router]
+enabled = true
+ssh = "ds41@198.51.100.10"
+data_host = "0.0.0.0"
+data_port = 30000
+admin_host = "127.0.0.1"
+admin_port = 29000
+cost_routing_mode = "active"
+mem_low_hard_gib = 4.0                 # Must equal host_credit_floor_mib / 1024
+mem_high_ok_gib = 5.0                  # Automatic warning-zone avoidance threshold
+load_stale_secs = 15
+max_body_mib = 384
+state_path = "/var/lib/deepseek-router/router-state.db"
+lane_key_env = "/etc/ds41-fleet/secrets/router-lane-key.env"
+client_keys = "/etc/ds41-fleet/secrets/router-client-keys"
+cp_keys = "/etc/ds41-fleet/secrets/router-cp-keys"
+workers_env_file = "/etc/ds41-fleet/router-workers.env"
+diag_capture_dir = ""                  # Empty = disabled; emits --diag-events-only (counts/timings only) by default
+diag_capture_bodies = false            # Explicit opt-in for request-body capture (requires 0700 dir & TTL <= 72h)
+
+[[rings]]
+id = "ring-a"
+topology = "tp4-switched"
+profile = "tp4-strict-decode-reuse"
+bind_host = "198.51.100.11"
+port = 8000
+allow_remote_bind = true
+max_slots = 32
+max_body_mib = 384
+model_name = "deepseek-v4.1-flash"
+model_aliases = ["deepseek-flash"]
+pack_dir = "/srv/models/ds41-pack"
+tokenizer_path = "/srv/models/ds41-pack/tokenizer.json"
+nvme_kv_root = "/var/cache/ds41-nvme-kv"
+nvme_kv_gib = 128
+nvme_kv_min_free_gib = 32
+api_key_file = "/etc/ds41-fleet/secrets/ring-a.api-key"
+admin_sock = "/run/ds41-fleet/ring-a.admin.sock"
+maint_file = "/run/ds41-fleet/ring-a.MAINT"
+verbs = "rocep1s0f0:5,roceP2p1s0f0:5"
+roce_port = 29610
+
+[rings.vision]
+mode = "builtin"
+
+[rings.rdp]
+enabled = false
+
+[[rings.nodes]]
+rank = 0
+ssh = "ds41@198.51.100.11"
+roce_ip = "203.0.113.11"
+load_key = "a1"
+
+[[rings.nodes]]
+rank = 1
+ssh = "ds41@198.51.100.12"
+roce_ip = "203.0.113.12"
+load_key = "a2"
+
+[[rings.nodes]]
+rank = 2
+ssh = "ds41@198.51.100.13"
+roce_ip = "203.0.113.13"
+load_key = "a3"
+
+[[rings.nodes]]
+rank = 3
+ssh = "ds41@198.51.100.14"
+roce_ip = "203.0.113.14"
+load_key = "a4"
+
+[[rings]]
+id = "ring-b"
+topology = "tp4-switched"
+profile = "tp4-strict-decode-reuse"
+bind_host = "198.51.100.21"
+port = 8000
+allow_remote_bind = true
+max_slots = 32
+max_body_mib = 384
+model_name = "deepseek-v4.1-flash"
+model_aliases = ["deepseek-flash"]
+pack_dir = "/srv/models/ds41-pack"
+tokenizer_path = "/srv/models/ds41-pack/tokenizer.json"
+nvme_kv_root = "/var/cache/ds41-nvme-kv"
+nvme_kv_gib = 128
+nvme_kv_min_free_gib = 32
+api_key_file = "/etc/ds41-fleet/secrets/ring-b.api-key"
+admin_sock = "/run/ds41-fleet/ring-b.admin.sock"
+maint_file = "/run/ds41-fleet/ring-b.MAINT"
+verbs = "rocep1s0f0:5,roceP2p1s0f0:5"
+roce_port = 29610
+
+[rings.vision]
+mode = "builtin"
+
+[rings.rdp]
+enabled = false
+
+[[rings.nodes]]
+rank = 0
+ssh = "ds41@198.51.100.21"
+roce_ip = "203.0.113.21"
+load_key = "b1"
+
+[[rings.nodes]]
+rank = 1
+ssh = "ds41@198.51.100.22"
+roce_ip = "203.0.113.22"
+load_key = "b2"
+
+[[rings.nodes]]
+rank = 2
+ssh = "ds41@198.51.100.23"
+roce_ip = "203.0.113.23"
+load_key = "b3"
+
+[[rings.nodes]]
+rank = 3
+ssh = "ds41@198.51.100.24"
+roce_ip = "203.0.113.24"
+load_key = "b4"

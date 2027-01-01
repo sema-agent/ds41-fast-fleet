@@ -1,0 +1,27 @@
+# Canonical systemd unit template for a ds41-fast TP rank.
+# Rendered by `deploy/ds_fleet.py render --out <dir>` into concrete per-rank units (`ds41-rank-<ring_id>-rank<N>.service`).
+[Unit]
+Description=ds41-fast inference engine (__INSTANCE_LABEL__)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=__SERVICE_USER__
+Group=__SERVICE_USER__
+RuntimeDirectory=ds41-fleet
+RuntimeDirectoryMode=0750
+RuntimeDirectoryPreserve=yes
+LimitMEMLOCK=infinity
+LimitNOFILE=500000
+EnvironmentFile=__HOST_CREDIT_ENV_FILE__
+EnvironmentFile=__ENV_FILE__
+ExecStart=__EXEC_START__
+KillMode=mixed
+KillSignal=SIGTERM
+TimeoutStopSec=90
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target

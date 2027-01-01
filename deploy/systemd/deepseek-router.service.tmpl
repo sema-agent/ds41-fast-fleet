@@ -1,0 +1,27 @@
+# Canonical systemd unit template for deepseek-router.
+# Rendered by `deploy/ds_fleet.py render --out <dir>`.
+[Unit]
+Description=deepseek-router prefix-cache & UMA-memory-aware multi-ring HTTP/1.1 router
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=__SERVICE_USER__
+Group=__SERVICE_USER__
+LimitNOFILE=500000
+Environment=MALLOC_ARENA_MAX=2
+Environment=MALLOC_MMAP_THRESHOLD_=131072
+EnvironmentFile=__HOST_CREDIT_ENV_FILE__
+EnvironmentFile=__ROUTER_ENV_FILE__
+EnvironmentFile=__WORKERS_ENV_FILE__
+UnsetEnvironment=DEEPSEEK_ROUTER_START_TOPOLOGY_FROZEN_OWNER DEEPSEEK_ROUTER_START_UNCERTAIN ROLLBACK_MODE
+__DIAG_UNSET_LINE__ExecStart=__EXEC_START__
+KillMode=mixed
+KillSignal=SIGTERM
+TimeoutStopSec=120
+Restart=on-failure
+RestartSec=3
+
+[Install]
+WantedBy=multi-user.target

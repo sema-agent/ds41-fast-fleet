@@ -1,0 +1,10 @@
+# Canonical systemd oneshot unit for expiring aged deepseek-router diagnostic captures.
+# Rendered only when `router.diag_capture_dir` is configured; runs without router secret keys.
+[Unit]
+Description=Expire aged deepseek-router diagnostic capture files
+
+[Service]
+Type=oneshot
+User=__SERVICE_USER__
+Group=__SERVICE_USER__
+ExecStart=__EXEC_START__
