@@ -14080,8 +14080,10 @@ conn.close()
         assert_eq!(out3, WriteGateDrainOutcome::DrainedClean);
 
         // 4) Exact classification of pre-commit deadline exhaustion vs post-commit-authority unknown.
-        let td = TempDir::new("r36_commit_class");
-        let db_a = td.join("a.json");
+        // Use separate TempDirs because `.json` legacy state paths share `<dir>/router-state.db.lock`
+        // and `s_a`'s detached SQLite thread may still be unwinding its flock when `s_b` opens.
+        let td_a = TempDir::new("r36_commit_class_a");
+        let db_a = td_a.join("a.json");
         let s_a = SafetyStoreHandle::open(Some(db_a.to_str().unwrap()), false, false).unwrap();
         let out_a = s_a
             .clean_shutdown_async_with_deadline(true, Instant::now() - Duration::from_millis(1))
@@ -14091,7 +14093,8 @@ conn.close()
             "pre-commit expired deadline must report CommitFailed, got {out_a:?}"
         );
 
-        let db_b = td.join("b.json");
+        let td_b = TempDir::new("r36_commit_class_b");
+        let db_b = td_b.join("b.json");
         let s_b = SafetyStoreHandle::open(Some(db_b.to_str().unwrap()), false, false).unwrap();
         s_b.set_shutdown_commit_delay_ms(500);
         let out_b = s_b
