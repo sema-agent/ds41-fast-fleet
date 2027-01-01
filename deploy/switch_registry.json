@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "release": "v1.0.0",
-  "upstream_base": "knapcio/ds41-fast@v0.20.4",
+  "upstream_base": "knapcio/ds41-fast@v0.22.1",
   "profiles": {
     "tp4-strict-cold": {
       "description": "Strict cold-prefill and speculative 0-ULP reference (reuse_exact=1, math_prov_sig=0x0).",
@@ -138,8 +138,8 @@
       "cache_compat_implication": "Changes NVMe-KV compatibility signature; use separate cache namespace when toggling.",
       "conflicts": [],
       "status": "supported-opt-in",
-      "test_ref": "tests/test_ced_replay128_host.cpp",
-      "summary": "Eliminates short-row (<640) and ~1,100-row decoder SWA replay overhead on TP=4."
+      "test_ref": "tests/test_kept_end_host.cpp",
+      "summary": "Legacy v0.20.4 opt-in; superseded on v0.22.1 by native 0-ULP 35c_kept_end + geometric l20_ckpt."
     },
     {
       "name": "DS41_CED_EARLY_C4",
@@ -190,8 +190,8 @@
       "cache_compat_implication": "Part of startup agreement and NVMe-KV compatibility identity.",
       "conflicts": ["Requires DS41_PREFIX_PARK=1 and DS41_PREFIX_MICRO_CONT=1"],
       "status": "supported-opt-in",
-      "test_ref": "tests/test_l1d_p0_decode_ckpt_host.cpp",
-      "summary": "Reuse end-of-answer decode checkpoint on multi-turn text continuations instead of re-prefilling the prior answer."
+      "test_ref": "tests/test_kept_end_host.cpp",
+      "summary": "Legacy v0.20.4 opt-in; superseded on v0.22.1 by native 0-ULP 35c_kept_end + geometric l20_ckpt."
     },
     {
       "name": "DS41_PREFIX_REUSE_DECODE_CKPT_IMAGES",

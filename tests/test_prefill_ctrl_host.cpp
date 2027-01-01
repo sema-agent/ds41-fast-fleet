@@ -30,8 +30,10 @@
 #include "ds41_ctrl_fastpath.hpp"
 #include "ds41_fast.h"
 #include "ds41_fork_wire.hpp"
+#include "ds41_fwd_guard.hpp"
 #include "ds41_gpu_direct_ring.hpp"
 #include "ds41_grammar_mask.hpp"
+#include "ds41_img_spool.hpp"
 #include "ds41_kv_layout.hpp"
 #include "ds41_kv_vmm.hpp"
 #include "ds41_nvme_kv_tier.hpp"
@@ -41,6 +43,7 @@
 #include "ds41_prefill_pair_run.hpp"
 #include "ds41_prefill_paired_32k.hpp"
 #include "ds41_prefill_slice.hpp"
+#include "ds41_prefix_image.hpp"
 #include "ds41_prefix_resume.hpp"
 #include "ds41_tp_policy.hpp"
 #include "ds41_propcal.hpp"
@@ -313,6 +316,7 @@ public:
                                 : ds41::vision_roce::VisionTransportState::Ready;
     }
     bool patches_over_tcp = false;
+    std::vector<uint8_t> tx_vis_tcp_buf_{};
     size_t vision_roce_chunk_cap_bytes() const noexcept { return size_t{12} << 20; }
 
     // Stands for the engine's CMD_TRUNCATE.
@@ -425,11 +429,15 @@ struct ds41_engine_t {
             return true;
         }
     } vision_encoder;
+    struct { void release_engine_pin(const std::array<uint8_t, 32>&, uint64_t) noexcept {} } img_spool;
     void* nvme_kv = nullptr;
     bool use_tp4_runtime = true, kv_vmm_enabled = true, kv_vmm_faulted = false, kv_vmm_worker_pressure = false;
     bool terminal_fault = false, fatal_faulted = false;
     std::vector<uint8_t> slot_in_use{0u, 1u};
-    std::vector<std::vector<int32_t>> slot_history{2u}, slot_images{2u};
+    std::vector<std::vector<int32_t>> slot_history{2u};
+    std::vector<ds41::prefix_image::Marks> slot_images{2u};
+    std::vector<std::array<uint8_t, 32>> slot_vision_identity{2u};
+    std::vector<uint8_t> slot_vision_identity_valid{2u};
     std::vector<std::unique_ptr<int>> slot_resume_prov{};
     std::vector<uint16_t> rank0_vis_patch_bf16_host{};
     uint32_t next_seq = 0u;

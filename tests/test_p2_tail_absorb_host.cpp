@@ -434,7 +434,7 @@ void test_pair_run_and_startup_agreement() {
 
     // 2. StartupAgreement fails closed when max_batch_tokens differs (16384 vs 16640),
     //    while preserving kStartupProtocolRev == 31 and kStartupProtoTag v3.
-    static_assert(ds41::kStartupProtocolRev == 31ULL);
+    static_assert(ds41::kStartupProtocolRev == 32ULL);
     static_assert(p32k::kStartupProtoTag == 0x5033324B00000003ULL);
     const uint64_t d_16384 = ds41::startup_runtime_config_digest_u64(
         true, true, true, 16, 0.0, true, true, true, /*max_batch_tokens=*/16384);

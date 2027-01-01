@@ -1,0 +1,8 @@
+blank_issues_enabled: false
+contact_links:
+  - name: Upstream knapcio/ds41-fast Issues
+    url: https://github.com/knapcio/ds41-fast/issues
+    about: If a bug reproduces on vanilla knapcio/ds41-fast v0.22.1, please report it upstream first.
+  - name: Sema Agent
+    url: https://sema-agent.com
+    about: Learn more about Sema Agent, maintainer of ds41-fast-fleet.

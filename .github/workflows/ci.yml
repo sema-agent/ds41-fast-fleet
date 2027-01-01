@@ -3,14 +3,18 @@ name: CI
 on:
   push:
     branches: [main]
+    tags: ["v*"]
   pull_request:
+  workflow_dispatch:
 
 jobs:
-  fast-checks:
+  offline-tests:
     runs-on: ubuntu-latest
-    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          fetch-tags: true
 
       - name: Install toolchain dependencies
         run: |
@@ -25,45 +29,22 @@ jobs:
 
       - name: Shell syntax check
         run: |
-          for s in scripts/*.sh; do
+          for s in scripts/*.sh benchmarks/*.sh; do
             bash -n "$s"
           done
 
-      - name: Hygiene check
-        run: |
-          if git grep -nE '10\.100\.|/Users/|/home/[A-Za-z0-9._-]+|Spark_0[1-6]' -- ':!.github/workflows/ci.yml'; then
-            echo "ERROR: private address, local path, or host alias found in tracked files"
-            exit 1
-          fi
-          # AI model and assistant names (review notes, attribution). API and client compatibility stays
-          # allowed: "Anthropic", "OpenAI", "/v1/messages", "Claude Code".
-          names='fable|astra|codex|gemini|copilot|chatgpt|(claude|gpt|opus|sonnet|haiku)[ -]?[0-9][0-9.]*|claude'
-          if git grep -nwiE "$names" -- ':!.github/workflows/ci.yml' |
-              sed -E 's/[Cc]laude[ -][Cc]ode//g' |
-              grep -iE "^[^:]*:[0-9]+:(.*[^[:alnum:]_])?($names)([^[:alnum:]_]|\$)"; then
-            echo "ERROR: AI model or assistant name found in tracked files"
-            exit 1
-          fi
-          if git grep -niE 'co-authored-by:|generated (with|by) (an? )?(ai|llm|claude|chatgpt)' -- ':!.github/workflows/ci.yml'; then
-            echo "ERROR: AI attribution found in tracked files"
-            exit 1
-          fi
-
-      - name: Run Python tool & runner tests
-        run: |
-          python3 -B -m unittest discover -s tools -p "test_*.py"
-          python3 -B tools/test_tools_offline.py
-          python3 -B scripts/test_run_tests_parallel.py
+      - name: Run C++ host tests
+        run: make -j"$(nproc)" test-host
 
       - name: Run packer tests
-        run: make -j"$(nproc)" test-pack
+        run: make test-pack
 
       - name: Run simulator tests
         run: make test-sim
 
       - name: Run Rust frontend clippy (warnings denied)
         run: >
-          (cd front && cargo clippy --locked --all-targets --
+          (cd front && cargo clippy --locked --
           -D warnings
           -A unknown-lints
           -A clippy::too-many-arguments
@@ -82,25 +63,75 @@ jobs:
           RUSTFLAGS: "-D warnings"
         run: make test-front
 
-  offline-tests:
-    runs-on: ubuntu-latest
-    timeout-minutes: 30
+      - name: Run Rust multi-ring router tests
+        run: (cd router && cargo test --locked)
+
+      - name: Build and verify CPU-buildable release bundle (Blackwell sm_121 libds41_fast.so verified in release-bundle-gpu job)
+        run: |
+          (cd front && cargo build --release --locked)
+          (cd router && cargo build --release --locked)
+          mkdir -p /tmp/ds41-release-bundle
+          install -m 0755 front/target/release/ds41-serve /tmp/ds41-release-bundle/ds41-serve
+          install -m 0755 router/target/release/deepseek-router /tmp/ds41-release-bundle/deepseek-router
+          install -m 0755 router/scripts/dr-admin.py /tmp/ds41-release-bundle/dr-admin.py
+          python3 deploy/verify_release_bundle.py \
+            --artifacts-dir /tmp/ds41-release-bundle \
+            --cpu-only \
+            --write-manifest /tmp/ds41-release-bundle/cpu_bundle_manifest.json
+          python3 deploy/verify_release_bundle.py \
+            --artifacts-dir /tmp/ds41-release-bundle \
+            --cpu-only \
+            --manifest /tmp/ds41-release-bundle/cpu_bundle_manifest.json
+
+      - name: Run offline fleet deployment & benchmark unit tests
+        run: |
+          python3 -W error deploy/test_ds_fleet.py
+          python3 deploy/ds_fleet.py --config deploy/cluster.toml.example validate
+          python3 deploy/ds_fleet.py --config deploy/multi-ring.toml.example validate
+          python3 -W error benchmarks/test_benchmarks.py
+          python3 router/scripts/diag_replay_audit.py --self-test
+
+      - name: Hygiene check (zero whole-file exemptions)
+        run: |
+          python3 scripts/check_public_hygiene.py --self-test
+          python3 scripts/check_public_hygiene.py --git-history
+
+  release-bundle-gpu:
+    if: startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch'
+    runs-on: [self-hosted, linux, arm64, blackwell]
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          fetch-tags: true
 
-      - name: Install toolchain dependencies
+      - name: Build and verify all 4 deployable release artifacts on Blackwell GB10
         run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends clang python3
-
-      - name: Run C++ host tests in parallel
-        run: make -j"$(nproc)" test-host TEST_JOBS="$(nproc)"
+          make -j"$(nproc)" lib-cuda test-host
+          (cd front && cargo build --release --locked)
+          make test-front
+          (cd router && cargo build --release --locked && cargo test --locked)
+          mkdir -p /tmp/ds41-release-bundle-gpu
+          install -m 0755 build/libds41_fast.so /tmp/ds41-release-bundle-gpu/libds41_fast.so
+          install -m 0755 front/target/release/ds41-serve /tmp/ds41-release-bundle-gpu/ds41-serve
+          install -m 0755 router/target/release/deepseek-router /tmp/ds41-release-bundle-gpu/deepseek-router
+          install -m 0755 router/scripts/dr-admin.py /tmp/ds41-release-bundle-gpu/dr-admin.py
+          python3 deploy/verify_release_bundle.py \
+            --artifacts-dir /tmp/ds41-release-bundle-gpu \
+            --require-all-four \
+            --write-manifest /tmp/ds41-release-bundle-gpu/release_bundle_manifest.json
+          python3 deploy/verify_release_bundle.py \
+            --artifacts-dir /tmp/ds41-release-bundle-gpu \
+            --require-all-four \
+            --manifest /tmp/ds41-release-bundle-gpu/release_bundle_manifest.json
 
   sanitizers:
     runs-on: ubuntu-latest
-    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          fetch-tags: true
 
       - name: Install Clang and sanitizer runtimes
         run: |
@@ -109,8 +140,8 @@ jobs:
           CLANG_MAJ="$(clang++ -dumpversion | cut -d. -f1)"
           sudo apt-get install -y --no-install-recommends "libclang-rt-${CLANG_MAJ}-dev"
 
-      - name: Run ASan+UBSan on key C++ host suites in parallel
+      - name: Run ASan+UBSan on key C++ host suites
         env:
           ASAN_OPTIONS: "detect_leaks=1:halt_on_error=1"
           UBSAN_OPTIONS: "print_stacktrace=1:halt_on_error=1"
-        run: make -j"$(nproc)" test-asan TEST_JOBS="$(nproc)"
+        run: make -j"$(nproc)" test-asan

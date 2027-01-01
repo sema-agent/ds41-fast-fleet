@@ -1,0 +1,38 @@
+name: Bug Report
+description: Report a bug specific to ds41-fast-fleet (router, deployer, decode-ckpt reuse, DiskImageSpool, RDP, or LoopGuard)
+labels: ["bug"]
+body:
+  - type: checkboxes
+    id: upstream_check
+    attributes:
+      label: Upstream Reproduction Check
+      options:
+        - label: I confirmed this issue is specific to `ds41-fast-fleet` (not vanilla `knapcio/ds41-fast v0.22.1`).
+          required: true
+        - label: I redacted all API keys, internal hostnames, and private IP addresses from logs.
+          required: true
+  - type: input
+    id: version
+    attributes:
+      label: Release / Commit SHA
+      placeholder: "v1.0.0+ds41.0.22.1 / <short-sha>"
+    validations:
+      required: true
+  - type: dropdown
+    id: profile
+    attributes:
+      label: Shipped Profile
+      options:
+        - tp4-strict-decode-reuse
+        - tp4-strict-cold
+        - tp4-low-ttft-ced128
+        - custom / router-only / deploy-only
+    validations:
+      required: true
+  - type: textarea
+    id: repro
+    attributes:
+      label: Reproduction Steps & Observed Output
+      placeholder: "Exact commands, topology (TP1..TP4 switched/ring), and redacted logs..."
+    validations:
+      required: true

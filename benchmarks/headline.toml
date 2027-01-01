@@ -1,0 +1,154 @@
+# Pre-registered headline benchmark matrix for `sema-agent/ds41-fast-fleet`.
+# Machine-readable single source of truth driving BOTH `benchmarks/run_vs_upstream.sh`
+# and `benchmarks/render_tables.py --qualify-headline benchmarks/headline.toml`.
+# Committed BEFORE hardware comparison runs so every headline row renders transparently
+# whether it improves, ties (CI crosses 0), or regresses.
+
+schema_version = 1
+upstream_base_tag = "v0.22.1"
+upstream_base_commit = "9812e0dacb17baf688a02325749a48e6a8707e03"
+min_headline_paired_blocks = 6
+
+[[rows]]
+id = "H1"
+metric = "Turn-2 TTFT (p50)"
+track = "T2"
+field = "ttft_ms"
+workload = "T2 multi-turn text continuation"
+baseline_kind = "upstream"
+profile = "tp4-strict-decode-reuse"
+topology = "tp4-switched"
+concurrency = 1
+expected_math_prov_sig = "0x0000000000000000"
+expected_reuse_exact = 0
+direction = "lower"
+caveat = "strict-decode-reuse (within-path K=5==K=0; reuse_exact=0 vs cold)"
+
+[[rows]]
+id = "H2"
+metric = "Turn-2 TTFT (p50, opt-in CED128)"
+track = "T2"
+field = "ttft_ms"
+workload = "T2 multi-turn text continuation"
+baseline_kind = "upstream"
+profile = "tp4-low-ttft-ced128"
+topology = "tp4-switched"
+concurrency = 1
+expected_math_prov_sig = "0x0000000000000001"
+expected_reuse_exact = 0
+direction = "lower"
+caveat = "opt-in bounded SWA replay (math_prov_sig=0x1, NOT bit-exact vs replay-off)"
+
+[[rows]]
+id = "H3"
+metric = "Cold Prefill TTFT (p50)"
+track = "T1"
+field = "ttft_ms"
+workload = "T1 fresh cold prefill (cached_tokens == 0)"
+baseline_kind = "upstream"
+profile = "tp4-strict-cold"
+topology = "tp4-switched"
+concurrency = 1
+expected_math_prov_sig = "0x0000000000000000"
+expected_reuse_exact = 1
+direction = "lower"
+caveat = "strict-cold 0-ULP regression guard"
+
+[[rows]]
+id = "H4"
+metric = "Single-Stream Decode Throughput"
+track = "T1"
+field = "decode_tok_s"
+workload = "T1 authoritative usage decode tok/s"
+baseline_kind = "upstream"
+profile = "tp4-strict-cold"
+topology = "tp4-switched"
+concurrency = 1
+expected_math_prov_sig = "0x0000000000000000"
+expected_reuse_exact = 1
+direction = "higher"
+caveat = "strict-cold 0-ULP regression guard"
+
+[[rows]]
+id = "H5"
+metric = "Concurrent Output Throughput (C=8)"
+track = "T5"
+field = "aggregate_tok_s"
+workload = "T5 concurrent streams (C=8 aggregate tokens/wall-s per paired block)"
+baseline_kind = "upstream"
+profile = "tp4-strict-decode-reuse"
+topology = "tp4-switched"
+concurrency = 8
+expected_math_prov_sig = "0x0000000000000000"
+expected_reuse_exact = 0
+direction = "higher"
+caveat = "strict-decode-reuse; aggregate block tok/s at C=8 prevents pseudoreplication"
+
+[[rows]]
+id = "H6"
+metric = "Router Proxy Overhead (TTFT delta)"
+track = "T6a"
+field = "ttft_ms"
+workload = "T6a direct ds41-serve vs deepseek-router (same release)"
+baseline_kind = "direct"
+profile = "tp4-strict-decode-reuse"
+topology = "tp4-switched"
+concurrency = 1
+expected_math_prov_sig = "0x0000000000000000"
+expected_reuse_exact = 0
+direction = "lower"
+caveat = "baseline is direct ds41-serve (same release), not upstream"
+
+[t0_profiles.tp4-strict-cold]
+require_rdp_isolation = false
+math_prov_sig = "0x0000000000000000"
+max_slots = 32
+rdp_allow = [0.0]
+rdp_selector_contract = 2
+early_done = true
+late_pause = false
+nested_prefill_enabled = true
+admit_ms = 1000
+pf_yield_new = 1025
+pf_merge = 1
+slice = 1
+reuse_exact = 1
+bgate_a = 0.0
+bgate_b = 0.0
+pf_yield_ms = 200.0
+
+[t0_profiles.tp4-strict-decode-reuse]
+require_rdp_isolation = true
+math_prov_sig = "0x0000000000000000"
+max_slots = 32
+rdp_allow = [0.0, 1.0]
+rdp_selector_contract = 2
+early_done = true
+late_pause = false
+nested_prefill_enabled = true
+admit_ms = 1000
+pf_yield_new = 1025
+pf_merge = 1
+slice = 1
+reuse_exact = 0
+bgate_a = 0.0
+bgate_b = 0.0
+pf_yield_ms = 200.0
+
+[t0_profiles.tp4-low-ttft-ced128]
+require_rdp_isolation = true
+math_prov_sig = "0x0000000000000001"
+max_slots = 32
+rdp_allow = [0.0, 1.0]
+rdp_selector_contract = 2
+early_done = true
+late_pause = false
+nested_prefill_enabled = true
+admit_ms = 1000
+pf_yield_new = 4096
+pf_merge = 1
+slice = 1
+reuse_exact = 0
+bgate_a = 0.0
+bgate_b = 0.0
+pf_yield_ms = 200.0

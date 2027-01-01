@@ -1,5 +1,6 @@
 build/
 front/target/
+router/target/
 *.o
 *.so
 *.dylib
@@ -63,3 +64,14 @@ dist/
 *.fatbin
 *.ptx
 *.dSYM/
+
+# Never commit generated deployment keys, staging dirs, or rotation backups
+keys/
+.ds41-keys-*/
+.ds41-init-keys-*.lock
+*.ds41-keys-prev/
+lane.api-key
+router-lane-key.env
+router-client-keys
+router-cp-keys
+keys-manifest.json

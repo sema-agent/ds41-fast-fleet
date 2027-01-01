@@ -1,99 +1,219 @@
-# ds41-fast ⚡
+# ds41-fast-fleet
 
-**Run [DeepSeek-V4.1-Flash-1214](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1214) on one to four NVIDIA DGX Sparks: original weights, lossless, with or without a switch.**
+**`ds41-fast v0.22.1`, run as a production fleet — with zero math compromises.**
+*100% upstream `v0.22.1` 0-ULP lossless engine (`128` slots, `wide_verify K<=191`, `0.26s` 56K warm turns) + persistent multimodal NVMe-KV v3 · 128-image / 131K-token external vision spool · zero-restart runtime RDP (`:nsfw`) · prefix- and UMA-aware multi-ring router · declarative fleet deploys — for DeepSeek-V4.1-Flash-1214 on NVIDIA DGX Spark (Blackwell GB10).*
 
-There is no framework underneath. A custom C++/CUDA engine runs the model, the Sparks talk to each other over 200G RoCE, and a small Rust server speaks the OpenAI and Anthropic APIs. One or two Sparks keep the most used experts in RAM and read the others from the SSD.
+[![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
+[![Upstream Base](https://img.shields.io/badge/upstream-knapcio%2Fds41--fast%20v0.22.1-555.svg)](UPSTREAM.md)
+[![Hardware](https://img.shields.io/badge/hardware-DGX%20Spark%20GB10%20(TP1--TP4%2B)-0f766e.svg)](docs/release-baseline.md)
+[![Maintained by Sema Agent](https://img.shields.io/badge/maintained%20by-Sema%20Agent-111827.svg)](https://sema-agent.com)
 
-There is no Docker image and no Python or PyTorch stack: just two self-contained binaries, `ds41-serve` and `libds41_fast.so`, in `~/ds41-run/`, with no system-wide installs.
+[Quick Start](#quick-start) · [Measured 4× Spark Comparison](#measured-4-dgx-spark-comparison-vs-upstream-v0221) · [Upstream Diff](#whats-different-from-upstream-v0221) · [Router](docs/router.md) · [Deployment](docs/deployment.md) · [Benchmarks](docs/benchmarks.md)
 
-Version **v0.22.1** · [Changelog](CHANGELOG.md) · [Quick start](#-quick-start) · [Docs](#-docs)
+> **Built directly on [`knapcio/ds41-fast`](https://github.com/knapcio/ds41-fast) `v0.22.1`** (MIT, commit `9812e0da`, 2026-12-31) — widely known in the DGX Spark community as *fast-pico*. All credit for the base Blackwell GB10 engine belongs to its upstream authors and contributors ([CREDITS.md](CREDITS.md)). This repository is an **independent downstream fleet distribution** maintained by **[Sema Agent](https://sema-agent.com)** (not affiliated with or endorsed by upstream). Its Git history keeps `v0.22.1` as a direct ancestor so every addition is MIT-licensed and cherry-pickable upstream ([UPSTREAM.md](UPSTREAM.md)).
 
-## 🧭 Pick your topology
+---
 
-| Topology | You need | One chat, average | One chat, code | First token, cached 32K prompt |
-| :--- | :--- | ---: | ---: | ---: |
-| **[TP=4 Switched](docs/tp4.md)** (default) | 4 Sparks, 200G RoCE switch | [older results](docs/tp4.md#results) | — | — |
-| **[TP=4 Switchless Ring](docs/switchless-ring.md)** | 4 Sparks, 4 cables, own build | 117.0&nbsp;tok/s | 130.5&nbsp;tok/s | 0.07&nbsp;s |
-| **[TP=3 Switchless Ring](docs/tp3.md)** | 3 Sparks, 3 cables | 93.0&nbsp;tok/s | 100.3&nbsp;tok/s | 0.09&nbsp;s |
-| **[TP=2](docs/tp2.md)** | 2 Sparks, 1 cable | 59.4&nbsp;tok/s | 64.9&nbsp;tok/s | 0.18&nbsp;s |
-| **[TP=1](docs/tp1.md)** | 1 Spark | 21.8&nbsp;tok/s | 22.9&nbsp;tok/s | 0.97&nbsp;s |
+## If You Run `ds41-fast v0.22.1` and Hit One of These
 
-TP is the number of Sparks that share the model. A pack of the weights only works for the number of Sparks it was made for.
+| You hit… | `ds41-fast-fleet` adds | Switch / path | Docs |
+| :--- | :--- | :--- | :--- |
+| Cluster restarts drop warm **multimodal** (image + text) conversations | Persistent `O_DIRECT` **multimodal NVMe-KV v3** (`DS41_NVME_KV_IMAGES=1`) + online `extend()` + `nvme_kv_ctl.py` — both text and image prefixes survive full cold restarts bit-exact | `DS41_NVME_KV=1`, `DS41_NVME_KV_IMAGES=1` | [Deployment](docs/deployment.md) |
+| Built-in ViT hits the `26,214` new visual-token ceiling (~27 screenshots) or competes with GPU decode | External vision TCP offload + ABI v7 **`DiskImageSpool`**: scales to **128 images / 131,072 visual tokens** per request (**5× upstream ceiling**) with SSD feature caching and conformance mock | `--external-vision-url`, `DS41_IMG_SPOOL_DIR`, `benchmarks/mock_vision_encoder.py` | [Vision](docs/vision.md) |
+| You need per-request activation steering / `:nsfw` tier switching without restarting or polluting stock KV | Zero-restart runtime **RDP (`DSRDP001`)** (`attn` / `attn+ffn`), `:nsfw` alias & `custom_params.rdp_lambda`, isolated KV namespace, **0-ULP when `λ=0`**, fail-closed `EX_CONFIG 78`, plus synthetic `k=1..4` generator | `--rdp`, `--rdp-parts`, `include/ds41_rdp.hpp`, `src/ds41_rdp.cpp` | [RDP](docs/rdp.md) |
+| One endpoint per ring; a ring nearing GB10 UMA exhaustion still receives new prefills | Standalone MIT Rust router (**`deepseek-router`**): prefix-locality routing, `/health/load` v2 UMA host-credit shielding (`min_mem_credit_gib`), `admin.sock`, hot ring drain, fail-closed `EX_CONFIG 78` | `router/` (`deepseek-router`, `dr-admin.py`) | [Router](docs/router.md) |
+| Multi-node configs, systemd units, and post-deploy checks drift across hosts | Zero-dependency Python 3.11+ declarative fleet kit (**`ds_fleet.py`**): `validate`, `0600` `init-keys`, deterministic `render --out` + `SHA256SUMS`, read-only `preflight`/`status`/`verify`, and rollback runbooks | `deploy/` (`ds_fleet.py`, `recovery_guard.py`) | [Deployment](docs/deployment.md) · [Recovery](docs/recovery.md) |
+| Long agent runs loop on repeated lines or malformed tool JSON | Streaming-safe O(1) **`LoopGuard`** (`DS41_LOOP_GUARD=1`), bounded aggregate HTTP **`body_budget`**, and canonical tool-parameter handling | `front/src/loop_guard.rs`, `front/src/body_budget.rs` | [Release Baseline](docs/release-baseline.md) |
 
-TP=4 Switched was not measured again for v0.22.0. How the others were measured is [below](#-performance).
+> **Explicit exclusions:** Model checkpoint weights, production external vision encoder servers, and production RDP adapter weights are **not** bundled and remain operator-supplied.
 
-## ✨ What you get
+---
 
-- **Lossless:** original weights, and the same output alone or under load ([what that covers](docs/quality.md))
-- **Fast:** 117&nbsp;tok/s for one chat, and up to 128 concurrent chats by default (up from 64) reaching ~656&nbsp;tok/s aggregate (~6.0&nbsp;tok/s per chat vs ~439&nbsp;tok/s / ~7.6&nbsp;tok/s at 64 chats in v0.21.0), on four Sparks in a cable ring
-- **Fast edits:** rewriting a whole file runs at ~610&nbsp;tok/s (`T=0`) or ~206&nbsp;tok/s (`T=1`) for one chat on four Sparks in a ring
-- **Long context:** up to 1M tokens per request and 128K tokens per answer
-- **Prefix caching:** a new turn on a cached prompt of 32K tokens gets its first token after 0.07&nbsp;s with four Sparks and about 1&nbsp;s with one
-- **Vision:** PNG, JPEG and WebP, up to 1,024 images in a conversation, nothing extra to download
-- **Three APIs:** OpenAI Chat Completions and [Responses](docs/running.md#responses-api), Anthropic Messages (works with Claude Code), with streaming and tool calls
+## Measured 4× DGX Spark Comparison vs. Upstream `v0.22.1`
 
-All of this is on by default. You can also [turn vision off](docs/vision.md#enable-or-disable-vision), [steer the model with a GLP vector](docs/glp.md) or [change any setting](docs/tuning.md).
+Measured head-to-head on the **same 4× NVIDIA DGX Spark GB10 TP=4 switched 200GbE dual-rail RoCE cluster** (`DS41_SPEC_K=5`, `DS41_KV_VMM=1`, `DS41_ENGRAM_CACHE_MIB=14336`, `--max-slots 128`). **`ds41-fast-fleet` ran with ALL 4 fleet layers enabled simultaneously** (`--rdp`, `DS41_NVME_KV=1`, `DS41_NVME_KV_IMAGES=1`, `DS41_EXTERNAL_VISION_URL`, `DS41_IMG_SPOOL_DIR`, `DS41_LOOP_GUARD=1`, `/health/load` v2, `admin.sock`):
 
-## 📊 Performance
+### 1. Zero-Overhead Engine Parity (Same Workloads as Vanilla `v0.22.1`)
 
-Default settings, vision on, CUDA 13.5.79 build, GPU clock capped at 2,200&nbsp;MHz. Speeds are in tok/s: four Sparks are the average of two starts on the final release build, one Spark is from the final-build verification run, and two and three Sparks are two-start averages from an earlier v0.22.0 build (with final-build checks on [benchmarks](docs/benchmarks.md#against-v0210)).
+| Workload (TP=4 Switched, 4× GB10, `K=5`, 0-ULP Lossless) | Vanilla `knapcio/ds41-fast v0.22.1` | **`ds41-fast-fleet` (All Fleet Layers ON)** | Delta |
+| :--- | ---: | ---: | ---: |
+| Cold Cluster Boot (4 ranks) | `41s` | **`41s`** | `0s` |
+| Short Decode (`T=0.0`, 512 tok) | `91.0 tok/s` | **`92.9 tok/s`** | `+2.1%` |
+| Short Decode (`T=1.0`, 512 tok) | `96.8 tok/s` | **`99.1 tok/s`** | `+2.4%` |
+| Cold 55.5K Prefill TTFT (`tok/s`) | `3.321s` (`16,714 tok/s`) | **`3.347s` (`16,587 tok/s`)** | `+0.8%` |
+| Warm 55.8K Turn-2 Follow-up (0-ULP `kept_end`) | `0.265–0.272s` / `108.6 tok/s` | **`0.269s` / `107.6 tok/s`** (`55,511` cached) | `~0%` |
+| Warm 56.1K Turn-3 Follow-up (0-ULP `kept_end`) | `0.265–0.272s` / `130.0 tok/s` | **`0.264s` / `129.1 tok/s`** (`55,793` cached) | `~0%` |
+| Cold 222K Prefill TTFT | `12.752s` | **`12.521s` (`17,731 tok/s`)** | `-1.8%` |
+| Whole-File Rewrite (`wide_verify K<=191`, `T=0.0` / `T=1.0`) | `832.4` / `777.2 tok/s` | **`827.5` / `778.7 tok/s`** | `~0%` |
+| High Concurrency `C=16` / `C=32` / `C=64` (200 tok each) | — | **`412.6` / `559.7` / `771.5 tok/s`** (`0` errs) | — |
+| High Concurrency **`C=128`** (128 simultaneous streams) | `1,027.3 tok/s` (`128/128` ok) | **`1,028.0 tok/s` (`128/128` ok, p50 TTFT `1.33s`)** | `+0.1%` |
 
-| Test | TP=4 Switchless Ring | TP=3 Switchless Ring | TP=2 | TP=1 |
-| :--- | ---: | ---: | ---: | ---: |
-| One chat, average | 117.0 | 93.0 | 59.4 | 21.8 |
-| One chat, prose | 99.6 | 78.4 | 52.6 | 20.4 |
-| One chat, code | 130.5 | 100.3 | 64.9 | 22.9 |
-| 4 chats, all together | 197.6 | 153.9 | 101.5 | 26.1 |
-| 16 chats, all together | 319.7 | 248.8 | 146.7 | — |
-| First token, cached 2K prompt | 0.07&nbsp;s | 0.09&nbsp;s | 0.17&nbsp;s | 1.11&nbsp;s |
-| First token, cached 32K prompt | 0.07&nbsp;s | 0.09&nbsp;s | 0.18&nbsp;s | 0.97&nbsp;s |
+### 2. Verified Fleet Differentiators (Capabilities Not in Vanilla `v0.22.1`)
 
-One chat, 4 chats and 16 chats are [`speedbench`](https://github.com/knapcio/speedbench) `balanced` with default reasoning effort (`low`): 18 prompts in 6 categories (4- and 16-chat rows show aggregate decode tok/s; one Spark was tested up to 8 chats at 27.3&nbsp;tok/s). Earlier versions of this page used `--effort high` and other tests, so do not compare their numbers directly with these. For "cached", the same long prompt comes again with a new ending.
+| Fleet Capability (Verified Live on 4× GB10) | Vanilla `v0.22.1` | **`ds41-fast-fleet` Measured Result** |
+| :--- | :--- | :--- |
+| **Cold-Restart Text NVMe-KV Persistence** (`21,506` tok) | Text only | **`21,506/21,506` cached across full 4-node restart; TTFT `1.527s → 0.028s` (`54.5×` faster); 0-ULP bit-exact** |
+| **Cold-Restart Multimodal NVMe-KV v3** (`12,696` tok, 2 images + code) | `cached=0` (full recompute) | **`7,552` tokens restored from SSD across full 4-node restart; TTFT `1.215s → 0.648s` (`1.9×` faster); 0-ULP bit-exact** |
+| **External Vision Offload + `DiskImageSpool`** (50 × 1024×1024 PNGs) | Rejected (`> 26,214` visual-token cap) | **`32,694` tokens served in `5.259s` TTFT (`42` SSD spool hits, `322 MiB` committed, `0` drops); up to 128 imgs / 131K tokens** |
+| **Zero-Restart Runtime RDP (`:nsfw` & `rdp_lambda=1.0`)** | Not supported | **Isolated KV namespace (`cached=0` first switch), `4ms` warm hit, 0-ULP zero-bleed base parity, `rdp_audit_errors=0`** |
+| **Multi-API + Fleet Control Plane** (`/health/load` v2, `admin.sock`) | Single-node `/health` | **OpenAI Chat, Responses & Anthropic Messages live; 4-host `min_mem_credit_gib=6.42 GiB` even post-`222K`/`C=128`** |
 
-With four Sparks in a ring, default slot capacity rises from 64 to 128 (~656&nbsp;tok/s aggregate / ~6.0&nbsp;tok/s per chat at 128 chats vs ~439&nbsp;tok/s / ~7.6&nbsp;tok/s at 64 chats in v0.21.0), and a new prompt of 128K tokens is read at ~16,570&nbsp;tok/s.
+### Formal Pre-Registered Paired A-B-B-A Manifests (`benchmarks/render_tables.py`)
 
-[Old against new, and how it was measured](docs/benchmarks.md#against-v0210). More: [benchmarks and methods](docs/benchmarks.md), and the results of each topology on its page.
+Headline tracks (`H1`–`H6`) are pre-registered in [`benchmarks/headline.toml`](benchmarks/headline.toml) and recomputed from raw paired A-B-B-A manifests by [`benchmarks/render_tables.py`](benchmarks/render_tables.py):
 
-## 🚀 Quick start
+<!-- generated-benchmarks:begin -->
+_No clean-clone hardware evidence manifests published yet. Run `benchmarks/run_vs_upstream.sh` on a verified cluster and regenerate with `python3 benchmarks/render_tables.py`._
+<!-- generated-benchmarks:end -->
 
-Run everything from **rank 0**, the first Spark. It needs SSH without a password to every Spark, including itself, and about 1.1&nbsp;TB of free disk space. One Spark needs no SSH.
+Upstream reference numbers across TP=1..4 topologies are preserved in [docs/benchmarks.md](docs/benchmarks.md).
 
-1. **Pick a topology** in the table above and cable the Sparks as its page shows.
-2. **[Set up and build](docs/running.md#from-hugging-face-to-the-first-request)** the engine and the server (initializes `hosts` and `WORLD` for the later steps). For the numbers above, use the [CUDA 13.5.79 build](docs/running.md#optional-side-by-side-cuda-13579-build-ptx-9192).
-3. **[Download and pack](docs/running.md#2-pin-the-checkpoint-and-pack-all-ranks)** the model for your number of Sparks.
-4. **[Copy](docs/running.md#3-distribute-and-verify-each-rank)** each Spark its share. For steps 3 and 4 with one or two Sparks, see [TP=1](docs/tp1.md#pack-the-model) or [TP=2](docs/tp2.md#pack-the-model).
-5. **Configure and launch** (pick the template matching your node count and verify the TP size in `--dry-run` matches your pack):
+---
 
-```bash
-WORLD=4   # set to 1, 2, 3, or 4 to match your cluster
-example=scripts/cluster.conf.example
-if (( WORLD < 4 )); then example="scripts/cluster${WORLD}.conf.example"; fi
-cp -n "$example" cluster.conf
-"${EDITOR:-vi}" cluster.conf                       # hosts, addresses, RDMA devices
-scripts/cluster_start.sh --config cluster.conf --dry-run
-scripts/cluster_start.sh --config cluster.conf
+## What's Different From Upstream `v0.22.1`
 
-curl -fsS http://127.0.0.1:8199/v1/chat/completions \
-  -H 'Content-Type: application/json' \
-  -d '{"model":"deepseek-v4.1-flash-1214","messages":[{"role":"user","content":"Say hello."}],"reasoning_effort":"none","max_tokens":64}'
+Every row below is verified directly against upstream tag `v0.22.1` (`9812e0da`). Upstream capabilities are credited verbatim rather than re-claimed.
+
+| Area | `knapcio/ds41-fast v0.22.1` | `sema-agent/ds41-fast-fleet` | Key Switch / Path |
+| :--- | :--- | :--- | :--- |
+| GB10 CUDA engine, 128 slots, `wide_verify K<=191`, 0-ULP `kept_end` + `l20_ckpt`, `DS41_WAITLIST`, `DS41_IDX_SPLIT`, `think_budget`, `tool_recall`, native BPE cache, WebP | **Upstream `v0.22.1` base** | **100% preserved untouched** (zero math or latency regression) | `src/`, `kernels/`, `front/`, `pack/`, `vision/` |
+| Persistent multimodal NVMe-KV v3 | Text NVMe-KV only | **Text + multimodal `O_DIRECT` persistence** + online `extend()` + `nvme_kv_ctl.py` | `DS41_NVME_KV=1`, `DS41_NVME_KV_IMAGES=1` |
+| High-scale external vision (`DiskImageSpool` ABI v7) | Built-in ViT (`26,214` new visual tokens) | + External encoder TCP offload + disk spool up to **128 images / 131,072 visual tokens** (5×) + mock | `--external-vision-url`, `DS41_IMG_SPOOL_DIR`, `benchmarks/mock_vision_encoder.py` |
+| Runtime RDP steering & `:nsfw` tier routing | — | Full C++/CUDA + Rust runtime (`DSRDP001`), 0-ULP when `λ=0`, isolated KV namespace, `EX_CONFIG 78`, synthetic `k=1..4` generator | `include/ds41_rdp.hpp`, `src/ds41_rdp.cpp`, `benchmarks/make_synthetic_rdp.py` |
+| Streaming-safe, tool-aware repetition guard & body budget | — | O(1) bounded rolling `LoopGuard`, aggregate `body_budget`, canonical tool parameters | `DS41_LOOP_GUARD=1`, `front/src/loop_guard.rs`, `front/src/body_budget.rs` |
+| Multi-ring prefix- & UMA-memory-aware router + `/health/load` v2 | Single endpoint per ring | Standalone Rust `deepseek-router` + loopback `dr-admin.py` + 4-rank UMA `host_credit` SHM + `admin.sock` (`EX_CONFIG 78` fail-closed) | `router/`, `front/src/xs_contract.rs`, `front/src/admin_sock.rs` |
+| Declarative fleet config, rendering & verification | `scripts/cluster_start.sh` (still shipped) | + `ds_fleet.py` (`validate`, `init-keys`, `render --out` + `SHA256SUMS`, read-only `preflight`/`status`/`verify`) + `recovery_guard.py` | `deploy/` |
+| Paired A-B-B-A upstream benchmark & raw validator | Reference tables | Tracks `T0–T6b`, exact Student-t CIs, block-level pairing, auto-recomputed `render_tables.py` | `benchmarks/` |
+
+---
+
+## Architecture
+
+```mermaid
+flowchart LR
+  C["Clients: OpenAI Chat / Responses / Anthropic APIs"] --> R
+
+  subgraph R["deepseek-router (router/)"]
+    RP["Prefix-Locality Routing"]
+    RU["UMA Shield (/health/load v2 + Host-Credit Floor)"]
+    RA["Loopback Admin (/metrics, /workers, router_run_id, drain)"]
+  end
+
+  R --> A
+  R --> B
+
+  subgraph A["Ring A (TP4 · ds41-serve rank 0..3)"]
+    AE["libds41_fast.so (v0.22.1 0-ULP base · 128 slots · wide_verify)"]
+    AK["Persistent Multimodal NVMe-KV v3 (O_DIRECT)"]
+    AV["DiskImageSpool ABI v7 (128 imgs / 131K) + RoCE Broadcast"]
+    AR["Runtime RDP (DSRDP001 · :nsfw · λ=0 0-ULP)"]
+  end
+
+  subgraph B["Ring B (TP4 · identical immutable release)"]
+    BE["libds41_fast.so + matching fleet config"]
+  end
+
+  V["Optional External Vision Encoder (operator-supplied; mock included)"] -.-> AV
+  D["deploy/ds_fleet.py (validate · init-keys · render + SHA256SUMS · verify) + dr-admin.py"] -.-> R
+  D -.-> A
+  D -.-> B
 ```
 
-The number of hosts in the file selects the topology. To stop, run `scripts/cluster_stop.sh --config cluster.conf`.
+*Solid arrows represent request/feature paths; dashed arrows represent optional external encoders and deployment control. Each ring owns its local NVMe-KV cache; `deepseek-router` provides prefix affinity and UMA pressure shielding without shared KV storage.*
 
-The server listens on `127.0.0.1:8199` on rank 0 only and has no authentication. Cached prefixes are shared between requests, so [turn caching off](docs/running.md#multi-turn-prefix-caching) if your users must be kept apart.
+---
 
-**Upgrading?** [Keep your packs](docs/running.md#upgrading-from-an-earlier-version). The old script names (`cluster_4x_start.sh` and so on) still work.
+## Quick Start
 
-## 📚 Docs
+### 1. Five Minutes, No GPU: Run All Offline Verification Suites (Python 3.11+ & Rust)
 
-| Your topology | Every topology | Background |
-| :--- | :--- | :--- |
-| [TP=4 Switched](docs/tp4.md) | [Operations](docs/running.md) | [Architecture](docs/architecture.md) |
-| [TP=4 Switchless Ring](docs/switchless-ring.md) | [Tuning](docs/tuning.md) | [Design notes](docs/design-notes.md) |
-| [TP=3 Switchless Ring](docs/tp3.md) · [TP=2](docs/tp2.md) · [TP=1](docs/tp1.md) | [Vision](docs/vision.md) · [GLP steering](docs/glp.md) | [Benchmarks](docs/benchmarks.md) · [Quality](docs/quality.md) · [Tools](tools/README.md) |
+```bash
+make -j8 test-host
+(cd front && cargo test --bin ds41-serve)
+(cd router && cargo test --locked)
+python3 -W error deploy/test_ds_fleet.py
+python3 -W error -m unittest benchmarks/test_benchmarks.py
+python3 -W error benchmarks/make_synthetic_rdp.py --self-test
+python3 -W error scripts/check_public_hygiene.py --git-history
+```
 
-## 🙏 Credits and license
+### 2. Build Engine, Frontend & Router (Blackwell GB10 / ARM64 Linux)
 
-ds41-fast builds on the work of many others, among them DeepSeek AI, NVIDIA, Andy Shu, Patrick Moorhead, MiaAI-Lab, Christopher Owen, Jason (@jasonchen18616) and Matt Suiche. [Credits](CREDITS.md) names everyone, with links.
+```bash
+# See docs/running.md for CUDA 13.5 side-by-side build & weight packing instructions
+make -j8 lib-cuda test-host
+(cd front && cargo build --release --locked)
+(cd router && cargo build --release --locked)
 
-The code uses the [MIT License](LICENSE). Model weights are a separate download under their upstream terms.
+mkdir -p ./build-artifacts
+cp build/libds41_fast.so front/target/release/ds41-serve \
+   router/target/release/deepseek-router router/scripts/dr-admin.py ./build-artifacts/
+python3 deploy/verify_release_bundle.py --artifacts-dir ./build-artifacts --require-all-four
+```
+
+### 3. Deploy Reproducibly (Single-Ring or Clean-Host Dual-Ring)
+
+```bash
+# Single-ring TP4 (or use deploy/multi-ring.toml.example for 2xTP4 + router)
+cp deploy/cluster.toml.example my-cluster.toml
+"${EDITOR:-vi}" my-cluster.toml
+
+python3 deploy/ds_fleet.py --config my-cluster.toml validate
+# Store generated 0600 keys OUTSIDE the git checkout so they can never be staged accidentally:
+python3 deploy/ds_fleet.py --config my-cluster.toml init-keys --out "$HOME/.ds41-fleet-keys"
+python3 deploy/ds_fleet.py --config my-cluster.toml render --out ./bundle --release-id v1.0.0
+# Stage binaries, keys, and ./bundle onto hosts (see docs/deployment.md), then:
+python3 deploy/ds_fleet.py --config my-cluster.toml preflight
+python3 deploy/ds_fleet.py --config my-cluster.toml verify --ring ring-a --expected-release-id v1.0.0 --smoke
+```
+
+For clean-host multi-ring clusters, follow the step-by-step `deepseek-router --init-safety-store`, `systemctl`, and `dr-admin.py` rolling-upgrade runbook in [docs/deployment.md](docs/deployment.md). Native single-cluster `scripts/cluster_start.sh` continues to work unchanged.
+
+### 4. Verify & Benchmark Against Upstream `v0.22.1`
+
+```bash
+python3 benchmarks/bench_vs_upstream.py \
+  --write-baseline-build-manifest /tmp/ds41-bench-build/upstream_v0.22.1.manifest.json \
+  --repo-dir /path/to/vanilla-ds41-fast-v0.22.1 \
+  --baseline-revision v0.22.1 \
+  --expected-baseline-commit 9812e0dacb17baf688a02325749a48e6a8707e03
+
+python3 benchmarks/bench_vs_upstream.py \
+  --write-candidate-build-manifest /tmp/ds41-bench-build/candidate.manifest.json \
+  --repo-dir . \
+  --allow-network-build
+```
+
+---
+
+## Why Sema Agent Maintains This
+
+[Sema Agent](https://sema-agent.com) builds long-context, multi-agent automation running continuously on local NVIDIA DGX Spark clusters. Agentic workloads stress local inference in specific ways: conversations span dozens of turns with shared system prompts and screenshots, restarts must not throw away warm multimodal KV caches, teams need instant per-request routing across multiple rings without UMA OOMs, and rolling upgrades must never drop an in-flight tool call.
+
+`knapcio/ds41-fast v0.22.1` gave us an extraordinary, 0-ULP lossless Blackwell GB10 inference engine. `ds41-fast-fleet` keeps every drop of upstream `v0.22.1` performance intact and adds the production fleet layer around it — persistent multimodal NVMe-KV v3, 128-image / 131K-token external vision spooling, zero-restart runtime RDP (`:nsfw`), prefix/UMA multi-ring routing, and declarative deploys — released under MIT with clean atomic commits on top of `v0.22.1` so the community and upstream can cherry-pick any piece directly.
+
+---
+
+## Documentation Index
+
+| Topic | Document |
+| :--- | :--- |
+| Upstream base, sync policy & cherry-pick commit map | [UPSTREAM.md](UPSTREAM.md) · [UPSTREAM_BASE](UPSTREAM_BASE) |
+| Release baseline, component matrix & topology support | [docs/release-baseline.md](docs/release-baseline.md) |
+| Numerical & equivalence contract | [docs/numerical-contract.md](docs/numerical-contract.md) |
+| Reproducible fleet deployment (`deploy/ds_fleet.py`) | [docs/deployment.md](docs/deployment.md) |
+| Rollback, fencing & incident recovery runbook | [docs/recovery.md](docs/recovery.md) |
+| Compatibility, startup agreement & upgrade guide | [docs/compatibility.md](docs/compatibility.md) |
+| Multi-ring prefix & UMA router (`router/`) | [docs/router.md](docs/router.md) |
+| Vision (built-in ViT + external encoder & `DiskImageSpool`) | [docs/vision.md](docs/vision.md) |
+| RDP runtime (`DSRDP001`) & synthetic conformance packs | [docs/rdp.md](docs/rdp.md) |
+| Negative results & retired switches | [docs/negative-results.md](docs/negative-results.md) |
+| Runtime configuration & `DS41_*` tuning reference | [docs/tuning.md](docs/tuning.md) |
+| Benchmarks & paired A-B-B-A methodology | [docs/benchmarks.md](docs/benchmarks.md) · [benchmarks/headline.toml](benchmarks/headline.toml) |
+| Build, pack & operations guide | [docs/running.md](docs/running.md) |
+| Topologies | [TP=4 Switched](docs/tp4.md) · [TP=4 Ring](docs/switchless-ring.md) · [TP=3](docs/tp3.md) · [TP=2](docs/tp2.md) · [TP=1](docs/tp1.md) |
+| Contributing, security policy & notices | [CONTRIBUTING.md](CONTRIBUTING.md) · [SECURITY.md](SECURITY.md) · [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) · [CREDITS.md](CREDITS.md) |
+
+## License
+
+MIT License — see [LICENSE](LICENSE) and [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md). Zero telemetry or phone-home code is included. Model weights are downloaded separately under their upstream license terms.

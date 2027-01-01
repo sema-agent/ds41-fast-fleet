@@ -1170,8 +1170,8 @@ $(BUILD)/test_winner_guard_host: $(WINNER_GUARD_DEPS) | $(BUILD)
 test-host: $(BUILD)/test_winner_guard_host
 
 MAX_SLOTS_128_DEPS := tests/test_max_slots_128_host.cpp include/ds41_config.h include/ds41_fast.h include/ds41_router_guard.cuh include/ds41_kv_layout.hpp include/ds41_multislot_sync.hpp include/ds41_engram_stall_log.hpp include/ds41_tage_ras.hpp include/ds41_conc_unify.hpp include/ds41_hfd_fastweights.hpp include/ds41_startup_agree.hpp
-$(BUILD)/test_max_slots_128_host: $(MAX_SLOTS_128_DEPS) $(BUILD)/host/src/mock_engine.o $(BUILD)/host/src/ds41_glp.o | $(BUILD)
-	$(CXX) $(CXXFLAGS) -pthread tests/test_max_slots_128_host.cpp $(BUILD)/host/src/mock_engine.o $(BUILD)/host/src/ds41_glp.o -o $@
+$(BUILD)/test_max_slots_128_host: $(MAX_SLOTS_128_DEPS) $(BUILD)/host/src/mock_engine.o $(BUILD)/host/src/ds41_rdp.o $(BUILD)/host/src/ds41_glp.o | $(BUILD)
+	$(CXX) $(CXXFLAGS) -pthread tests/test_max_slots_128_host.cpp $(BUILD)/host/src/mock_engine.o $(BUILD)/host/src/ds41_rdp.o $(BUILD)/host/src/ds41_glp.o -o $@
 
 test-host: $(BUILD)/test_max_slots_128_host
 
@@ -2033,8 +2033,8 @@ $(ASAN_BUILD)/test_kv_nvme_l2_host: tests/test_kv_nvme_l2_host.cpp include/ds41_
 $(ASAN_BUILD)/test_glp_and_embed_host: tests/test_glp_and_embed_host.cpp $(ASAN_BUILD)/host/src/ds41_glp.o include/ds41_glp.hpp include/ds41_sharded_embed.hpp include/ds41_spec.hpp include/ds41_startup_agree.hpp | $(ASAN_BUILD)
 	$(CXX) $(ASAN_FLAGS) tests/test_glp_and_embed_host.cpp $(ASAN_BUILD)/host/src/ds41_glp.o -o $@
 
-$(ASAN_BUILD)/test_dual_glp_host: $(DUAL_GLP_HOST_DEPS) $(ASAN_BUILD)/host/src/mock_engine.o $(ASAN_BUILD)/host/src/ds41_glp.o | $(ASAN_BUILD)
-	$(CXX) $(ASAN_FLAGS) -pthread tests/test_dual_glp_host.cpp $(ASAN_BUILD)/host/src/mock_engine.o $(ASAN_BUILD)/host/src/ds41_glp.o -o $@
+$(ASAN_BUILD)/test_dual_glp_host: $(DUAL_GLP_HOST_DEPS) $(ASAN_BUILD)/host/src/mock_engine.o $(ASAN_BUILD)/host/src/ds41_rdp.o $(ASAN_BUILD)/host/src/ds41_glp.o | $(ASAN_BUILD)
+	$(CXX) $(ASAN_FLAGS) -pthread tests/test_dual_glp_host.cpp $(ASAN_BUILD)/host/src/mock_engine.o $(ASAN_BUILD)/host/src/ds41_rdp.o $(ASAN_BUILD)/host/src/ds41_glp.o -o $@
 
 $(ASAN_BUILD)/test_vision_host: tests/test_vision_host.cpp $(ASAN_BUILD)/host/vision/ds41_vision_loader.o $(ASAN_BUILD)/host/src/pack_vmm_loader.o vision/ds41_vision.hpp vision/ds41_vision_cpu_ref.hpp include/ds41_vision_inject.hpp include/ds41_vision_tp.hpp include/ds41_vision_dp.hpp include/ds41_vision_vit_mma.hpp include/ds41_vision_job.hpp include/ds41_vmm_loader.hpp include/ds41_page_kinds.hpp include/ds41_pack.h include/ds41_engram_prewarm.hpp include/ds41_engram_dedup.hpp include/ds41_engram_draft_prefetch.hpp include/ds41_startup_agree.hpp include/ds41_config.h | $(ASAN_BUILD)
 	$(CXX) $(ASAN_FLAGS) tests/test_vision_host.cpp $(ASAN_BUILD)/host/vision/ds41_vision_loader.o $(ASAN_BUILD)/host/src/pack_vmm_loader.o -lpthread -o $@
@@ -2045,8 +2045,8 @@ $(ASAN_BUILD)/test_vision_tp_host: tests/test_vision_tp_host.cpp src/engine/04_n
 $(ASAN_BUILD)/test_vision_vit_mma_host: tests/test_vision_vit_mma_host.cpp include/ds41_fast.h include/ds41_vision_vit_mma.hpp include/ds41_vision_inject.hpp include/ds41_vision_tp.hpp include/ds41_vision_dp.hpp include/ds41_startup_agree.hpp include/ds41_config.h | $(ASAN_BUILD)
 	$(CXX) $(ASAN_FLAGS) tests/test_vision_vit_mma_host.cpp -o $@
 
-$(ASAN_BUILD)/test_vision_async_host: tests/test_vision_async_host.cpp src/engine/10c_vision_async.cuh src/engine/12_step_tp4.cuh src/engine/14_c_api.cuh src/runtime/37_early_work.cuh $(ASAN_BUILD)/host/src/mock_engine.o $(ASAN_BUILD)/host/src/ds41_glp.o vision/ds41_vision.hpp vision/ds41_vision_cpu_ref.hpp include/ds41_sched.hpp include/ds41_vision_job.hpp include/ds41_spec.hpp include/ds41_kv_make_room.hpp include/ds41_vision_inject.hpp include/ds41_vision_tp.hpp include/ds41_startup_agree.hpp include/ds41_fast.h include/ds41_config.h | $(ASAN_BUILD)
-	$(CXX) $(ASAN_FLAGS) tests/test_vision_async_host.cpp $(ASAN_BUILD)/host/src/mock_engine.o $(ASAN_BUILD)/host/src/ds41_glp.o -lpthread -o $@
+$(ASAN_BUILD)/test_vision_async_host: tests/test_vision_async_host.cpp src/engine/10c_vision_async.cuh src/engine/12_step_tp4.cuh src/engine/14_c_api.cuh src/runtime/37_early_work.cuh $(ASAN_BUILD)/host/src/mock_engine.o $(ASAN_BUILD)/host/src/ds41_rdp.o $(ASAN_BUILD)/host/src/ds41_glp.o vision/ds41_vision.hpp vision/ds41_vision_cpu_ref.hpp include/ds41_sched.hpp include/ds41_vision_job.hpp include/ds41_spec.hpp include/ds41_kv_make_room.hpp include/ds41_vision_inject.hpp include/ds41_vision_tp.hpp include/ds41_startup_agree.hpp include/ds41_fast.h include/ds41_config.h | $(ASAN_BUILD)
+	$(CXX) $(ASAN_FLAGS) tests/test_vision_async_host.cpp $(ASAN_BUILD)/host/src/mock_engine.o $(ASAN_BUILD)/host/src/ds41_rdp.o $(ASAN_BUILD)/host/src/ds41_glp.o -lpthread -o $@
 
 $(ASAN_BUILD)/test_vision_dp_auto_host: tests/test_vision_dp_auto_host.cpp include/ds41_vision_dp.hpp include/ds41_vision_job.hpp include/ds41_vision_tp.hpp include/ds41_vision_inject.hpp include/ds41_tp_layout.hpp include/ds41_startup_agree.hpp include/ds41_fast.h include/ds41_config.h | $(ASAN_BUILD)
 	$(CXX) $(ASAN_FLAGS) tests/test_vision_dp_auto_host.cpp -o $@
@@ -2171,8 +2171,8 @@ $(ASAN_BUILD)/test_numeric_guard_host: $(NUMERIC_GUARD_DEPS) | $(ASAN_BUILD)
 $(ASAN_BUILD)/test_winner_guard_host: $(WINNER_GUARD_DEPS) | $(ASAN_BUILD)
 	$(CXX) $(ASAN_FLAGS) $< -o $@
 
-$(ASAN_BUILD)/test_max_slots_128_host: $(MAX_SLOTS_128_DEPS) $(ASAN_BUILD)/host/src/mock_engine.o $(ASAN_BUILD)/host/src/ds41_glp.o | $(ASAN_BUILD)
-	$(CXX) $(ASAN_FLAGS) -pthread tests/test_max_slots_128_host.cpp $(ASAN_BUILD)/host/src/mock_engine.o $(ASAN_BUILD)/host/src/ds41_glp.o -o $@
+$(ASAN_BUILD)/test_max_slots_128_host: $(MAX_SLOTS_128_DEPS) $(ASAN_BUILD)/host/src/mock_engine.o $(ASAN_BUILD)/host/src/ds41_rdp.o $(ASAN_BUILD)/host/src/ds41_glp.o | $(ASAN_BUILD)
+	$(CXX) $(ASAN_FLAGS) -pthread tests/test_max_slots_128_host.cpp $(ASAN_BUILD)/host/src/mock_engine.o $(ASAN_BUILD)/host/src/ds41_rdp.o $(ASAN_BUILD)/host/src/ds41_glp.o -o $@
 
 $(ASAN_BUILD)/test_cold_ctrl_pp_host: $(COLD_CTRL_PP_DEPS) | $(ASAN_BUILD)
 	$(CXX) $(ASAN_FLAGS) tests/test_cold_ctrl_pp_host.cpp -o $@

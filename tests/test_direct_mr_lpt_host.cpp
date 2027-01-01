@@ -242,7 +242,7 @@ void test_env_and_geometry() {
     CHECK(ds41::wormhole::kWormholeWaveCols == 1280, "4-wave 1280-col invariant");
     CHECK(ds41::wormhole::kWormholeSubQuarterCols == 320, "4-wave 320-col invariant");
     CHECK(kLptStateU32Count == 16 + 2 * 384, "kLptStateU32Count invariant");
-    CHECK(ds41::kStartupProtocolRev == 31ULL, "kStartupProtocolRev == 31ULL invariant");
+    CHECK(ds41::kStartupProtocolRev == 32ULL, "kStartupProtocolRev == 32ULL invariant");
 
     // 2. Env parsers
     CHECK(parse_env_default_on(nullptr), "default_on nullptr");

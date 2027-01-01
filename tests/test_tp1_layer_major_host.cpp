@@ -799,6 +799,8 @@ public:
     bool teardown_quarantined() const { return quarantined; }
     bool sp_world_ok() const { return sp_world; }
     bool glp_post_layer_active(int l) const { return l == glp_layer; }
+    bool rdp_attn_layer_active(int) const { return false; }
+    bool rdp_ffn_layer_active(int) const { return false; }
     bool glp_hc_fold_layer_active(int) const { return false; }
     bool finish_pending_async_checkpoint(std::string*) { return true; }
     bool freeze_tc_decode_gemv() const { return true; }

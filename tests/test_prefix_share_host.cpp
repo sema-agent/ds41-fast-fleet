@@ -450,6 +450,10 @@ struct ActiveReq {
     struct { void append_token(int32_t, uint64_t) {} } kv;
     int generated = 0;
     bool glp_active = false;
+    uint8_t vis_prepublish_fault_subcode = 0u;
+    uint32_t vis_peak_chunk_rows = 0u;
+    void release_vis_spool_pins(void*) noexcept {}
+    void refresh_vis_peak_chunk_rows(uint32_t) noexcept {}
     std::chrono::steady_clock::time_point inflight_hold_t0{};
     uint64_t admit_serial = 0, begun_serial = 0, split_key = 0, cache_ns_id = 0, cache_salt_id = 0, live_donor_serial = 0;
     ParkedSlotPrefixManager::ShareLink share_link{}, live_donor_parked{};
@@ -605,6 +609,9 @@ static ds41_status_t emit_first_token_locked(ds41_engine_t*, uint64_t id, Active
     produced.push_back({id, tok, 0, 0, 0, 0});
     return DS41_OK;
 }
+namespace face2_bridge {
+inline void* img_spool(void*) noexcept { return nullptr; }
+} // namespace face2_bridge
 #include "chunk_done/check_sampled_row.inc"
 #include "chunk_provenance.inc"
 

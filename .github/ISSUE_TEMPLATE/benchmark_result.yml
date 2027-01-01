@@ -1,0 +1,25 @@
+name: Benchmark Reproduction / Community Result
+description: Submit sanitized A-B-B-A paired benchmark evidence verified by benchmarks/render_tables.py
+labels: ["benchmarks"]
+body:
+  - type: input
+    id: hardware
+    attributes:
+      label: Hardware & Topology
+      placeholder: "4x NVIDIA DGX Spark (GB10), tp4-switched, CUDA 13.5"
+    validations:
+      required: true
+  - type: input
+    id: revisions
+    attributes:
+      label: Upstream & Fleet Commits
+      placeholder: "upstream v0.22.1 (9812e0da) vs ds41-fast-fleet v1.0.0 (clean clone)"
+    validations:
+      required: true
+  - type: textarea
+    id: evidence
+    attributes:
+      label: Output of `python3 benchmarks/render_tables.py --check` & Summary Table
+      placeholder: "Attach sanitized *.evidence.json and raw block JSONs (zero private hostnames/IPs)..."
+    validations:
+      required: true

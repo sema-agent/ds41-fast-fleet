@@ -1,0 +1,25 @@
+name: Feature Request
+description: Propose a fleet, router, vision, or engine enhancement
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: usability
+    attributes:
+      label: 1. Operator Problem & Usability
+      description: What real serving or deployment pain point does this solve?
+    validations:
+      required: true
+  - type: textarea
+    id: design
+    attributes:
+      label: 2. Numerical Contract & Alternatives Considered
+      description: Does this change numerical equivalence or cache compatibility?
+    validations:
+      required: true
+  - type: textarea
+    id: telemetry
+    attributes:
+      label: 3. Operational Signals & Verification
+      description: How should `/health/load`, `/metrics`, or offline tests verify this automatically?
+    validations:
+      required: false

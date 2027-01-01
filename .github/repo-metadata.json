@@ -1,0 +1,26 @@
+{
+  "name": "ds41-fast-fleet",
+  "description": "Fleet edition of knapcio/ds41-fast v0.22.1 for DGX Spark (GB10): persistent multimodal NVMe-KV v3, 131K-token vision spool, runtime RDP, prefix/UMA router & reproducible deploys.",
+  "homepage": "https://sema-agent.com",
+  "has_issues": true,
+  "has_discussions": true,
+  "has_projects": true,
+  "has_wiki": false,
+  "topics": [
+    "ds41-fast",
+    "fast-pico",
+    "deepseek",
+    "deepseek-v4",
+    "dgx-spark",
+    "gb10",
+    "blackwell",
+    "llm-inference",
+    "tensor-parallelism",
+    "kv-cache",
+    "multimodal",
+    "llm-router",
+    "cuda",
+    "rust",
+    "sema-agent"
+  ]
+}

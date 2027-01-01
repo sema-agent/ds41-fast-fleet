@@ -7917,12 +7917,21 @@ load_key = "c4"
         b3_dr_ok = _wrap_env({"draining": True, "owner": "op-b3", "generation": 5, "router_run_id": "run-b3", "safety_store_id": self.ssid, "active_requests": 0, "active_streams": 0, "parse_inflight": 0, "upstream_inflight": 0, "pending_settlement": 0})
         b3_fence_live = {
             "worker_id": "ring-a", "endpoint": "http://198.51.100.11:8000", "op_id": "sf-b2-1",
-            "fence_gen": 2, "removal_committed": True, "coverage_verified": True,
+            "fence_gen": 2, "removal_committed": True, "coverage_verified": False,
             "auth_mode": "maintenance_force_lease", "auth_source": "allow_maintenance_drain",
             "auth_drain_owner": "op-b3", "auth_drain_gen": 5,
             "committed_reg_epoch": 1, "committed_run_id": "run-b3", "clearing_by": None,
         }
         b3_fence_dur = {**{k: v for k, v in b3_fence_live.items() if k != "clearing_by"}, "active": True}
+        b3_sib_dur_v2 = {
+            "worker_id": "ring-b", "url": "http://198.51.100.21:8000",
+            "committed_registered": True, "committed_reg_epoch": 2, "coverage_rev": 1,
+            "pending_admit_op": None, "pending_admit_run_id": None,
+            "last_eligible_before_drain": True, "cumulative_need_auth": False,
+            "cumulative_protected_tiers": [], "cumulative_had_confirmed_v2": True,
+            "last_confirmed_rdp_selector_contract": 2,
+        }
+        b3_sib_dur_tier = {**b3_sib_dur_v2, "cumulative_protected_tiers": [1.0]}
         b3_st_v2 = {
             "db_exists": True, "safety_store_persistent": True, "active_run": True, "store_lock_uncontested": False,
             "safety_store_id": self.ssid, "resolved_db_path": "/var/lib/deepseek-router/router-state.db",
@@ -7934,7 +7943,7 @@ load_key = "c4"
                 "last_eligible_before_drain": True, "cumulative_need_auth": True,
                 "cumulative_protected_tiers": [], "cumulative_had_confirmed_v2": True,
                 "last_confirmed_rdp_selector_contract": 2,
-            }],
+            }, b3_sib_dur_v2],
         }
         b3_st_tier = {
             "db_exists": True, "safety_store_persistent": True, "active_run": True, "store_lock_uncontested": False,
@@ -7947,7 +7956,7 @@ load_key = "c4"
                 "last_eligible_before_drain": True, "cumulative_need_auth": True,
                 "cumulative_protected_tiers": [1.0], "cumulative_had_confirmed_v2": True,
                 "last_confirmed_rdp_selector_contract": 2,
-            }],
+            }, b3_sib_dur_tier],
         }
         b3_sib_ok = {
             "id": "ring-b", "url": "http://198.51.100.21:8000", "reg_gen": 2,
@@ -9707,7 +9716,11 @@ load_key = "c4"
                     "endpoint_stop_fences": [], "workers": [self_target_w],
                 })
                 ref_self = _wrap_env({"ok": True, "router_run_id": "run-b3", "inventory_epoch": 3, "refreshed_workers": ["ring-a"]})
-                st_self_nofence = {**b3_st_tier, "active_stop_fences": []}
+                st_self_nofence = {
+                    **b3_st_tier,
+                    "active_stop_fences": [],
+                    "records": [{**b3_st_tier["records"][0], "committed_registered": True}],
+                }
                 ld_self = {"ring-a": b3_ld_ok["ring-b"]}
                 pr_self = _run_b3_post_b2(py_fl, ref_self, b3_dr_ok, wk_self_only, wk_self_only, st_self_nofence, ld_self)
                 self.assertNotEqual(pr_self.returncode, 0, py_fl)
