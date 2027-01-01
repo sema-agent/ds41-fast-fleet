@@ -199,7 +199,12 @@ fn the_server_as_main_wires_it() {
 
     let models = get(port, "/v1/models");
     assert!(is_200(&models) && models.matches(r#""root":"m""#).count() == 3, "{models}");
-    assert!(models.contains(r#""id":"b""#) && models.contains(r#""max_output_tokens":7,"input_modalities":["text"]"#), "{models}");
+    assert!(
+        models.contains(r#""id":"b""#)
+            && models.contains(r#""input_modalities":["text"]"#)
+            && models.contains(r#""default_output_tokens":7"#),
+        "{models}"
+    );
 
     // Without max_tokens the answer has the length of the flag, on every route that has one.
     let open = r#"{"model":"a","messages":[{"role":"user","content":"Hi"}],"temperature":0}"#;
@@ -281,13 +286,20 @@ fn a_server_started_held_answers_nothing_until_it_is_released() {
     let status = admin(&socket, "status");
     assert!(status.contains(r#""state":"held""#) && status.contains(NONCES), "{status}");
     let digest = status.split_once(r#""startup_digest":""#).unwrap().1[..16].to_string();
+    let wid = status.split_once(r#""worker_instance_id":""#).unwrap().1.split('"').next().unwrap().to_string();
+    let egen = status.split_once(r#""engine_gen":""#).unwrap().1.split('"').next().unwrap().to_string();
     assert!(admin(&socket, "release").contains(r#""ok":false"#));
     assert!(admin(&socket, &format!("release tx-xs-test-1 8 {digest} {NONCES}")).contains("generation mismatch"));
-    assert_eq!(admin(&socket, &format!("release tx-xs-test-1 7 {digest} {NONCES}")).trim(), r#"{"ok":true,"state":"serving"}"#);
+    assert!(admin(&socket, &format!("release tx-xs-test-1 7 {digest} {NONCES}")).contains("startup_hold_requires_incarnation_tuple"));
+    let released = admin(&socket, &format!(
+        "release tx-xs-test-1 7 {digest} {NONCES} release_kind=startup expected_hold_gen=0 expected_worker_instance_id={wid} expected_engine_gen={egen} expected_nonce_digest={NONCES}"
+    ));
+    assert!(released.contains(r#""ok":true"#) && released.contains(r#""state":"serving""#), "{released}");
     assert!(is_200(&get(port, "/health")));
     assert!(is_200(&post(port, "/v1/chat/completions", "", CHAT)));
 
-    assert_eq!(admin(&socket, "hold 0").trim(), r#"{"ok":true,"state":"held"}"#);
+    let held = admin(&socket, "hold 0");
+    assert!(held.contains(r#""ok":true"#) && held.contains(r#""state":"held""#), "{held}");
     assert!(get(port, "/health").starts_with("HTTP/1.1 503 "));
     let _ = std::fs::remove_dir_all(&dir);
 }
