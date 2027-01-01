@@ -2080,8 +2080,8 @@ $(ASAN_BUILD)/test_sparknet_config_host: tests/test_sparknet_config_host.cpp inc
 
 $(ASAN_BUILD)/test_ring4_hardening_host: $(RING4_HARDENING_DEPS) $(ASAN_BUILD)/host/src/gpu_direct_ring.o | $(ASAN_BUILD)
 	$(CXX) $(ASAN_FLAGS) $(RING4_HARDENING_INC) -pthread $< $(ASAN_BUILD)/host/src/gpu_direct_ring.o -o $@
-$(ASAN_BUILD)/test_startup_sockets_host: $(STARTUP_SOCKETS_DEPS) | $(ASAN_BUILD)
-	$(CXX) $(ASAN_FLAGS) -I$(BUILD)/gen -pthread $< -o $@
+$(ASAN_BUILD)/test_startup_sockets_host: $(STARTUP_SOCKETS_DEPS) $(ASAN_BUILD)/host/src/ds41_rdp.o $(ASAN_BUILD)/host/src/ds41_glp.o | $(ASAN_BUILD)
+	$(CXX) $(ASAN_FLAGS) -I$(BUILD)/gen -pthread $< $(ASAN_BUILD)/host/src/ds41_rdp.o $(ASAN_BUILD)/host/src/ds41_glp.o -o $@
 $(ASAN_BUILD)/test_prefill_ctrl_host: $(PREFILL_CTRL_HOST_DEPS) | $(ASAN_BUILD)
 	$(CXX) $(ASAN_FLAGS) -I$(BUILD)/gen -pthread $< -o $@
 $(ASAN_BUILD)/test_ring_fault_latch_host: $(RING_FAULT_LATCH_HOST_DEPS) | $(ASAN_BUILD)

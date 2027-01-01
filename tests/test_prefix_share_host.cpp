@@ -584,6 +584,11 @@ static bool resume_child_from_parked_lockstep_locked(ds41_engine_t* e, int32_t c
     e->tp4_runtime.pool.share(child, donor, p.keep_len);
     return *committed = true;
 }
+namespace face2_bridge {
+struct AsyncCancelStub { void unregister_active(uint64_t) noexcept {} };
+inline void* img_spool(void*) noexcept { return nullptr; }
+inline AsyncCancelStub* async_cancel(void*) noexcept { static AsyncCancelStub s; return &s; }
+} // namespace face2_bridge
 #include "inflight_holds.inc"
 #include "finish_request.inc"
 static void refresh_slot_metrics_locked(ds41_engine_t*) {}
@@ -609,9 +614,6 @@ static ds41_status_t emit_first_token_locked(ds41_engine_t*, uint64_t id, Active
     produced.push_back({id, tok, 0, 0, 0, 0});
     return DS41_OK;
 }
-namespace face2_bridge {
-inline void* img_spool(void*) noexcept { return nullptr; }
-} // namespace face2_bridge
 #include "chunk_done/check_sampled_row.inc"
 #include "chunk_provenance.inc"
 
