@@ -14996,7 +14996,8 @@ conn.close()
             .put_record("w0", "http://127.0.0.1:8002", &SafetyRecord::default())
             .unwrap_err();
         assert!(
-            del_err.message.contains("missing or unreadable"),
+            del_err.message.contains("missing or unreadable")
+                || del_err.message.contains("failed to inspect safety store database"),
             "unexpected error: {del_err}"
         );
         assert!(

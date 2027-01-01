@@ -3933,7 +3933,7 @@ async fn unsupported_engine_routes_reported_tiers_only_with_explicit_credit_opt_
         let mut cfg = base_cfg();
         cfg.allow_legacy_unverified_credit = allow;
         let mut h = start_router(cfg, std::slice::from_ref(&mock), &[], None).await;
-        let body = serde_json::to_vec(&json!({"model":"deepseek-flash","custom_params":{"rdp_lambda":1.0},
+        let body = serde_json::to_vec(&json!({"model":"deepseek-flash:nsfw",
             "messages":[{"role":"user","content":"test"}]})).unwrap();
         let expected = if allow { 200 } else { 503 };
         assert_eq!(http(h.data, "GET", "/readiness", &[], b"").await.status, expected);
@@ -5244,6 +5244,8 @@ async fn router_server_start_enforces_host_credit_floor_alignment_and_gauge() {
             "--lane-key-env", lane.to_str().unwrap(),
             "--cp-keys", cp.to_str().unwrap(),
             "--allow-ephemeral-state",
+            "--allowed-worker-urls", "http://127.0.0.1:8000",
+            "--bootstrap-empty",
             "--workers-json", "[]",
             "--host-credit-enabled=true",
             "--host-credit-shm", shm_ok.to_str().unwrap(),
@@ -5345,6 +5347,8 @@ async fn router_server_start_enforces_host_credit_floor_alignment_and_gauge() {
             "--lane-key-env", lane.to_str().unwrap(),
             "--cp-keys", cp.to_str().unwrap(),
             "--state-path", db_cutover.to_str().unwrap(),
+            "--allowed-worker-urls", "http://127.0.0.1:8000",
+            "--bootstrap-empty",
             "--workers-json", "[]",
             "--mem-low-hard-gib", "4.0",
             "--mem-high-ok-gib", "5.0",
@@ -5377,6 +5381,8 @@ async fn router_server_start_enforces_host_credit_floor_alignment_and_gauge() {
             "--lane-key-env", lane.to_str().unwrap(),
             "--cp-keys", cp.to_str().unwrap(),
             "--state-path", db_cutover.to_str().unwrap(),
+            "--allowed-worker-urls", "http://127.0.0.1:8000",
+            "--bootstrap-empty",
             "--workers-json", "[]",
             "--mem-low-hard-gib", "4.0",
             "--mem-high-ok-gib", "5.0",
@@ -5417,6 +5423,8 @@ async fn router_server_start_enforces_host_credit_floor_alignment_and_gauge() {
             "--lane-key-env", lane.to_str().unwrap(),
             "--cp-keys", cp.to_str().unwrap(),
             "--state-path", db_cutover.to_str().unwrap(),
+            "--allowed-worker-urls", "http://127.0.0.1:8000",
+            "--bootstrap-empty",
             "--workers-json", "[]",
             "--mem-low-hard-gib", "5.0",
             "--mem-high-ok-gib", "6.0",
@@ -5444,6 +5452,8 @@ async fn router_server_start_enforces_host_credit_floor_alignment_and_gauge() {
             "--lane-key-env", lane.to_str().unwrap(),
             "--cp-keys", cp.to_str().unwrap(),
             "--allow-ephemeral-state",
+            "--allowed-worker-urls", "http://127.0.0.1:8000",
+            "--bootstrap-empty",
             "--workers-json", "[]",
             "--mem-low-hard-gib", "4.0",
             "--mem-high-ok-gib", "5.0",
@@ -5470,6 +5480,8 @@ async fn router_server_start_enforces_host_credit_floor_alignment_and_gauge() {
             "--lane-key-env", lane.to_str().unwrap(),
             "--cp-keys", cp.to_str().unwrap(),
             "--allow-ephemeral-state",
+            "--allowed-worker-urls", "http://127.0.0.1:8000",
+            "--bootstrap-empty",
             "--workers-json", "[]",
             "--mem-low-hard-gib", "4.0",
             "--mem-high-ok-gib", "5.0",
@@ -5510,6 +5522,8 @@ async fn router_server_start_enforces_host_credit_floor_alignment_and_gauge() {
             "--lane-key-env", lane.to_str().unwrap(),
             "--cp-keys", cp.to_str().unwrap(),
             "--state-path", db_cutover.to_str().unwrap(),
+            "--allowed-worker-urls", "http://127.0.0.1:8000",
+            "--bootstrap-empty",
             "--workers-json", "[]",
             "--mem-low-hard-gib", "5.0",
             "--mem-high-ok-gib", "6.0",
@@ -5541,6 +5555,8 @@ async fn router_server_start_enforces_host_credit_floor_alignment_and_gauge() {
             "--lane-key-env", lane.to_str().unwrap(),
             "--cp-keys", cp.to_str().unwrap(),
             "--state-path", db_cutover.to_str().unwrap(),
+            "--allowed-worker-urls", "http://127.0.0.1:8000",
+            "--bootstrap-empty",
             "--workers-json", "[]",
             "--mem-low-hard-gib", "5.0",
             "--mem-high-ok-gib", "6.0",
@@ -5593,6 +5609,8 @@ async fn router_server_start_enforces_host_credit_floor_alignment_and_gauge() {
                 "--lane-key-env", lane.to_str().unwrap(),
                 "--cp-keys", cp.to_str().unwrap(),
                 "--state-path", db_cutover.to_str().unwrap(),
+                "--allowed-worker-urls", "http://127.0.0.1:8000",
+                "--bootstrap-empty",
                 "--workers-json", "[]",
                 "--mem-low-hard-gib", "4.0",
                 "--mem-high-ok-gib", "5.0",
@@ -5660,6 +5678,8 @@ async fn router_server_start_enforces_host_credit_floor_alignment_and_gauge() {
                 "--lane-key-env", lane.to_str().unwrap(),
                 "--cp-keys", cp.to_str().unwrap(),
                 "--state-path", bad_db.to_str().unwrap(),
+                "--allowed-worker-urls", "http://127.0.0.1:8000",
+                "--bootstrap-empty",
                 "--workers-json", "[]",
                 "--mem-low-hard-gib", "4.0",
                 "--mem-high-ok-gib", "5.0",
@@ -5683,6 +5703,8 @@ async fn router_server_start_enforces_host_credit_floor_alignment_and_gauge() {
                 "--lane-key-env", lane.to_str().unwrap(),
                 "--cp-keys", cp.to_str().unwrap(),
                 "--state-path", db_cutover.to_str().unwrap(),
+                "--allowed-worker-urls", "http://127.0.0.1:8000",
+                "--bootstrap-empty",
                 "--workers-json", "[]",
                 "--mem-low-hard-gib", "4.0",
                 "--mem-high-ok-gib", "5.0",
@@ -5715,6 +5737,8 @@ async fn router_server_start_enforces_host_credit_floor_alignment_and_gauge() {
                 "--lane-key-env", lane.to_str().unwrap(),
                 "--cp-keys", cp.to_str().unwrap(),
                 "--state-path", db_cutover.to_str().unwrap(),
+                "--allowed-worker-urls", "http://127.0.0.1:8000",
+                "--bootstrap-empty",
                 "--workers-json", "[]",
                 "--mem-low-hard-gib", "5.0",
                 "--mem-high-ok-gib", "6.0",
@@ -8133,7 +8157,22 @@ async fn audit_r17_h2_retired_debt_unflushed_blocks_rollback_and_survives_v3_mai
         tokio::time::sleep(Duration::from_millis(50)).await;
         srv.state().with_engine(|e| { e.workers.get_mut("w0").unwrap().maint = false; });
 
-        // Lock SQLite exclusively until killed (exceeds busy_timeout across DELETE + drain + shutdown!).
+        // Pause `DELETE /workers/w1?force=true` strictly AFTER Rev 66 §1.3 durable membership
+        // commit & in-memory removal (which aborts the in-flight request and creates retired-URL
+        // debt), then lock SQLite exclusively BEFORE the post-force-delete debt flush runs!
+        srv.state().set_pause_before_post_force_delete_flush(true);
+        let admin_addr_del = srv.admin_addr();
+        let del_task = tokio::spawn(async move {
+            admin_leased_force_delete(admin_addr_del, "w1", Some(KEY_ADMIN)).await
+        });
+        wait_until(
+            "force delete reached post-remove debt flush hook",
+            Duration::from_secs(5),
+            || srv.state().before_post_force_delete_flush_reached() >= 1,
+        )
+        .await;
+
+        // Lock SQLite exclusively until killed (exceeds busy_timeout across post-delete flush + drain + shutdown!).
         let mut locker = std::process::Command::new("python3")
             .arg("-u")
             .arg("-c")
@@ -8149,7 +8188,9 @@ async fn audit_r17_h2_retired_debt_unflushed_blocks_rollback_and_survives_v3_mai
             assert!(line.contains("LOCKED"));
         }
 
-        let del = admin_leased_force_delete(srv.admin_addr(), "w1", Some(KEY_ADMIN)).await;
+        srv.state().set_pause_before_post_force_delete_flush(false);
+        srv.state().release_before_post_force_delete_flush(1);
+        let del = del_task.await.unwrap();
         assert_eq!(del.status, 200);
         let r = tokio::time::timeout(Duration::from_secs(5), req_task).await.unwrap().unwrap();
         assert_eq!(r.status, 502);
@@ -8530,6 +8571,18 @@ async fn audit_r18_h2_m1_single_flight_bounded_shutdown_and_lost_ack_recovery() 
         }
     });
 
+    srv.state().set_pause_before_post_force_delete_flush(true);
+    let admin_addr_del = srv.admin_addr();
+    let del_task = tokio::spawn(async move {
+        admin_leased_force_delete(admin_addr_del, "w1", Some(KEY_ADMIN)).await
+    });
+    wait_until(
+        "r18 force delete reached post-remove debt flush hook",
+        Duration::from_secs(5),
+        || srv.state().before_post_force_delete_flush_reached() >= 1,
+    )
+    .await;
+
     let mut locker = std::process::Command::new("python3")
         .arg("-u")
         .arg("-c")
@@ -8545,7 +8598,9 @@ async fn audit_r18_h2_m1_single_flight_bounded_shutdown_and_lost_ack_recovery() 
         assert!(line.contains("LOCKED"));
     }
 
-    let del = admin_leased_force_delete(srv.admin_addr(), "w1", Some(KEY_ADMIN)).await;
+    srv.state().set_pause_before_post_force_delete_flush(false);
+    srv.state().release_before_post_force_delete_flush(1);
+    let del = del_task.await.unwrap();
     assert_eq!(del.status, 200);
     let _ = tokio::time::timeout(Duration::from_secs(5), req_task).await.unwrap().unwrap();
     // Flood 10 repeated `/admin/drain` calls across 3 dirty URLs — single-flight MUST prevent queueing!
@@ -11419,10 +11474,17 @@ async fn audit_r31_m3_exhausted_shutdown_budget_bounds_final_sqlite_commit_under
         .unwrap();
     assert!(line.contains("LOCKED"));
 
+    // Release the slow upload shortly before `shutdown_drain_timeout` (450ms of 600ms) so
+    // `drained == true` and `allow_clean_zero == true`, leaving only ~150ms of shutdown budget
+    // when final SQLite `active_run=0` commit hits the external exclusive lock!
+    let drop_task = tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(450)).await;
+        drop(slow_client);
+    });
     let t0 = Instant::now();
     let rep = srv.shutdown().await;
     let elapsed = t0.elapsed();
-    drop(slow_client);
+    let _ = drop_task.await;
     drop(locker.stdin.take());
     let _ = locker.wait();
 
@@ -17058,7 +17120,20 @@ async fn wave2_causal_warm_nest_e2e_http_500_503_fresh_and_single_ring_veto() {
         tokio::time::sleep(Duration::from_millis(40)).await;
         srv.state().with_engine(|e| { e.workers.get_mut("w0").unwrap().maint = false; });
 
-        // Lock SQLite exclusively before `DELETE /workers/w1?force=1`!
+        // Pause `DELETE /workers/w1?force=true` strictly AFTER Rev 66 §1.3 membership commit &
+        // in-memory removal, then lock SQLite exclusively BEFORE the post-force-delete flush!
+        srv.state().set_pause_before_post_force_delete_flush(true);
+        let admin_addr_del = srv.admin_addr();
+        let del_task = tokio::spawn(async move {
+            admin_leased_force_delete(admin_addr_del, "w1", Some(KEY_ADMIN)).await
+        });
+        wait_until(
+            "wave2 force delete reached post-remove debt flush hook",
+            Duration::from_secs(5),
+            || srv.state().before_post_force_delete_flush_reached() >= 1,
+        )
+        .await;
+
         let mut locker = Command::new("python3")
             .arg("-u")
             .arg("-c")
@@ -17074,7 +17149,9 @@ async fn wave2_causal_warm_nest_e2e_http_500_503_fresh_and_single_ring_veto() {
             assert!(line.contains("LOCKED"));
         }
 
-        let del = admin_leased_force_delete(srv.admin_addr(), "w1", Some(KEY_ADMIN)).await;
+        srv.state().set_pause_before_post_force_delete_flush(false);
+        srv.state().release_before_post_force_delete_flush(1);
+        let del = del_task.await.unwrap();
         assert_eq!(del.status, 200);
         let del_j: Value = serde_json::from_slice(&del.body).unwrap();
         assert_eq!(
@@ -17279,14 +17356,24 @@ async fn wave2_causal_warm_nest_e2e_http_500_503_fresh_and_single_ring_veto() {
         });
         let m0_before = m0.posts();
         let addr = srv.data_addr();
-        let body = br#"{"model":"deepseek-flash","stream":false,"messages":[{"role":"user","content":"r10-h1-hang"}]}"#.to_vec();
-        let req_task = tokio::spawn(async move {
-            post_json(addr, "/v1/chat/completions", KEY_WILD, &body).await
-        });
+        let body = br#"{"model":"deepseek-flash","stream":false,"messages":[{"role":"user","content":"r10-h1-hang"}]}"#;
+        let mut client_sock = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let raw_req = format!(
+            "POST /v1/chat/completions HTTP/1.1\r\nHost: {addr}\r\nAuthorization: Bearer {KEY_WILD}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n",
+            body.len()
+        );
+        client_sock.write_all(raw_req.as_bytes()).await.unwrap();
+        client_sock.write_all(body).await.unwrap();
         wait_until("r10 hanging request reached m0", Duration::from_secs(3), || m0.posts() == m0_before + 1).await;
         tokio::time::sleep(Duration::from_millis(40)).await;
+        // Abort client connection shortly after shutdown begins so the aborted upstream records
+        // pending credit debt AND shutdown drains cleanly within `shutdown_drain_timeout`!
+        let drop_client = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(80)).await;
+            drop(client_sock);
+        });
         let rep = srv.shutdown().await;
-        let _ = req_task.await;
+        let _ = drop_client.await;
         assert_eq!(
             rep.clean,
             deepseek_router::store::CleanShutdownOutcome::CleanedZero,
@@ -24407,6 +24494,13 @@ async fn track_b_privacy_sentinel_and_causal_e2e() {
                     "[{mode_tag}] PRIVACY BREACH: real BLAKE2b anchor digest `{anchor_hex}` leaked into {resp_name} body"
                 );
             }
+            let headers_no_decision_seq = resp
+                .headers
+                .iter()
+                .filter(|(k, _)| !k.eq_ignore_ascii_case("x-ds-decision-seq"))
+                .map(|(k, v)| format!("{k}:{v}"))
+                .collect::<Vec<_>>()
+                .join("\n");
             for sentinel in [
                 run_id_sentinel.as_str(),
                 "99228877",
@@ -24416,8 +24510,15 @@ async fn track_b_privacy_sentinel_and_causal_e2e() {
                 S_PROMPT,
                 S_ILLEGAL_WID,
             ] {
+                let checked_headers = if sentinel == run_id_sentinel.as_str() {
+                    // `X-DS-Decision-Seq: <router_run_id>:<req_seq>` is the intentional T6b
+                    // correlation header; `router_run_id` MUST NOT leak in any other header.
+                    headers_no_decision_seq.as_str()
+                } else {
+                    headers_txt.as_str()
+                };
                 assert!(
-                    !headers_txt.contains(sentinel),
+                    !checked_headers.contains(sentinel),
                     "[{mode_tag}] PRIVACY BREACH: sentinel `{sentinel}` leaked into {resp_name} response headers"
                 );
                 if resp_name != "r_err" {
@@ -25239,10 +25340,14 @@ async fn start_v2_handshake_mock(inst_id: &'static str, allow_keep_alive: bool) 
                     let is_hs = req
                         .lines()
                         .any(|l| l.to_ascii_lowercase().starts_with("x-ds-handshake:") && l.contains('1'));
-                    let conn_hdr = if allow_keep_alive { "keep-alive" } else { "close" };
+                    let req_wants_close = req
+                        .lines()
+                        .any(|l| l.to_ascii_lowercase().starts_with("connection:") && l.to_ascii_lowercase().contains("close"));
+                    let keep_alive = allow_keep_alive && !req_wants_close;
+                    let conn_hdr = if keep_alive { "keep-alive" } else { "close" };
                     let (body, extra_hdr) = if method == "GET" && path == "/health" {
                         (r#"{"status":"ok"}"#.to_string(), "")
-                    } else if method == "GET" && path == "/health/load" {
+                    } else if method == "GET" && (path == "/health/load" || path.starts_with("/health/load?")) {
                         let at = deepseek_router::engine::wall_unix_now_s();
                         let hosts: Vec<Value> = (0..4)
                             .map(|rank| {
@@ -25296,7 +25401,7 @@ async fn start_v2_handshake_mock(inst_id: &'static str, allow_keep_alive: bool) 
                     if sock.write_all(resp.as_bytes()).await.is_err() {
                         return;
                     }
-                    if !allow_keep_alive {
+                    if !keep_alive {
                         return;
                     }
                 }
@@ -25909,10 +26014,15 @@ async fn rev66_s13_check_coverage_refresh_probes_reconcile_freeze_and_ack_reconc
     let inv_ep = wj["inventory_epoch"].as_u64().unwrap();
 
     // Acquire named drain lease
+    let g0 = admin_call(srv.admin_addr(), "GET", "/admin/drain-status", Some(KEY_ADMIN), b"")
+        .await
+        .json()["generation"]
+        .as_u64()
+        .unwrap();
     let d_resp = admin_call(
         srv.admin_addr(),
         "POST",
-        &format!("/admin/drain?owner=rec1&expected_generation=0&expected_run_id={rid}"),
+        &format!("/admin/drain?owner=rec1&expected_generation={g0}&expected_run_id={rid}"),
         Some(KEY_ADMIN),
         b"",
     )
@@ -26908,10 +27018,15 @@ async fn rev66_s13_reconcile_freeze_complete_inventory_and_lost_ack_replay_after
     srv.state().probe_all_once().await;
 
     // Acquire named drain lease
+    let g0 = admin_call(srv.admin_addr(), "GET", "/admin/drain-status", Some(KEY_ADMIN), b"")
+        .await
+        .json()["generation"]
+        .as_u64()
+        .unwrap();
     let dr = admin_call(
         srv.admin_addr(),
         "POST",
-        &format!("/admin/drain?owner=rec-op&expected_generation=0&expected_run_id={rid}"),
+        &format!("/admin/drain?owner=rec-op&expected_generation={g0}&expected_run_id={rid}"),
         Some(KEY_ADMIN),
         b"",
     )
@@ -30648,10 +30763,15 @@ async fn fenced_delete_ambiguous_commit_reconciles_rolling_and_leased_force_path
         let w2_rg = srv.state().with_engine(|e| e.workers["w2"].reg_gen);
 
         // Acquire named drain lease
+        let g0 = admin_call(srv.admin_addr(), "GET", "/admin/drain-status", Some(KEY_ADMIN), b"")
+            .await
+            .json()["generation"]
+            .as_u64()
+            .unwrap();
         let dr = admin_call(
             srv.admin_addr(),
             "POST",
-            &format!("/admin/drain?owner=maint&expected_generation=0&expected_run_id={rid}"),
+            &format!("/admin/drain?owner=maint&expected_generation={g0}&expected_run_id={rid}"),
             Some(KEY_ADMIN),
             b"",
         )
@@ -30732,10 +30852,15 @@ async fn fenced_delete_ambiguous_commit_reconciles_rolling_and_leased_force_path
         srv.state().probe_all_once().await;
         let w2_rg = srv.state().with_engine(|e| e.workers["w2"].reg_gen);
 
+        let g0 = admin_call(srv.admin_addr(), "GET", "/admin/drain-status", Some(KEY_ADMIN), b"")
+            .await
+            .json()["generation"]
+            .as_u64()
+            .unwrap();
         let dr = admin_call(
             srv.admin_addr(),
             "POST",
-            &format!("/admin/drain?owner=maint&expected_generation=0&expected_run_id={rid}"),
+            &format!("/admin/drain?owner=maint&expected_generation={g0}&expected_run_id={rid}"),
             Some(KEY_ADMIN),
             b"",
         )
@@ -35436,10 +35561,15 @@ async fn active_pending_ipv6_aliases_ack_with_merged_revision_consolidates_clean
     );
 
     // 2) commit-reconcile-freeze MUST also emit the exact same merged canonical coverage_rev=2!
+    let g0 = admin_call(srv.admin_addr(), "GET", "/admin/drain-status", Some(KEY_ADMIN), b"")
+        .await
+        .json()["generation"]
+        .as_u64()
+        .unwrap();
     let dr = admin_call(
         srv.admin_addr(),
         "POST",
-        &format!("/admin/drain?owner=v6-disc&expected_generation=0&expected_run_id={rid}"),
+        &format!("/admin/drain?owner=v6-disc&expected_generation={g0}&expected_run_id={rid}"),
         Some(KEY_ADMIN),
         b"",
     )
@@ -36193,10 +36323,15 @@ async fn unclean_restart_retains_absent_worker_safety_uncertainty_after_path_c_b
     assert_eq!(path_a_fin.json()["error"], json!("uncertain_safety_history"));
 
     // 5) Authorized Path B (named maintenance drain lease + finalize-stop-fence) succeeds cleanly!
+    let g0 = admin_call(srv2.admin_addr(), "GET", "/admin/drain-status", Some(KEY_ADMIN), b"")
+        .await
+        .json()["generation"]
+        .as_u64()
+        .unwrap();
     let dr = admin_call(
         srv2.admin_addr(),
         "POST",
-        &format!("/admin/drain?owner=maint-fence-1&expected_generation=0&expected_run_id={rid}"),
+        &format!("/admin/drain?owner=maint-fence-1&expected_generation={g0}&expected_run_id={rid}"),
         Some(KEY_ADMIN),
         b"",
     )
@@ -36306,19 +36441,32 @@ async fn unclean_restart_retains_absent_worker_safety_uncertainty_after_path_c_b
     let fgen_b = acq_b.json()["fence_gen"].as_u64().unwrap();
 
     // Path B Step B1: acquire named maintenance drain lease AND confirm complete drain-status settlement
+    let g0_b = admin_call(srv_b.admin_addr(), "GET", "/admin/drain-status", Some(KEY_ADMIN), b"")
+        .await
+        .json()["generation"]
+        .as_u64()
+        .unwrap();
     let dr_b = admin_call(
         srv_b.admin_addr(),
         "POST",
-        &format!("/admin/drain?owner=maint-direct-b&expected_generation=0&expected_run_id={rid_b}"),
+        &format!("/admin/drain?owner=maint-direct-b&expected_generation={g0_b}&expected_run_id={rid_b}"),
         Some(KEY_ADMIN),
         b"",
     )
     .await;
     assert_eq!(dr_b.status, 200, "{}", dr_b.text());
     let dgen_b = dr_b.json()["generation"].as_u64().unwrap();
-    let ds_b1 = admin_call(srv_b.admin_addr(), "GET", "/admin/drain-status", Some(KEY_ADMIN), b"").await;
-    assert_eq!(ds_b1.status, 200, "{}", ds_b1.text());
-    let ds_b1j = ds_b1.json();
+    let ds_dl = Instant::now() + Duration::from_secs(3);
+    let ds_b1j = loop {
+        let ds_b1 = admin_call(srv_b.admin_addr(), "GET", "/admin/drain-status", Some(KEY_ADMIN), b"").await;
+        assert_eq!(ds_b1.status, 200, "{}", ds_b1.text());
+        let j = ds_b1.json();
+        if j["pending_settlement"] == json!(0) {
+            break j;
+        }
+        assert!(Instant::now() < ds_dl, "drain-status pending_settlement did not settle: {j}");
+        tokio::time::sleep(Duration::from_millis(15)).await;
+    };
     assert_eq!(ds_b1j["draining"], json!(true));
     assert_eq!(ds_b1j["owner"], json!("maint-direct-b"));
     assert_eq!(ds_b1j["generation"], json!(dgen_b));
@@ -36366,6 +36514,11 @@ async fn unclean_restart_retains_absent_worker_safety_uncertainty_after_path_c_b
     // refresh drained probes and verify survivor set, routability, cleared uncertainty, authoritative load
     // telemetry, instance-bound v2 transport, live correlated rank-0 /health/load (all 4 fresh hosts +
     // current tier 1.0), AND follow-up /workers recheck confirming unchanged instance-bound v2 transport!
+    // Backdate w1's unclean recovery fence past the 35s clock-skew window so `refresh-drained-probes`
+    // exercises real `prune_reconciled_credits` clearance without sleeping 36s in unit tests.
+    srv_b
+        .state()
+        .with_engine(|e| e.backdate_unclean_credit_fence_for_test("w1", 60.0));
     let ref_b = admin_call(
         srv_b.admin_addr(),
         "POST",
@@ -36489,11 +36642,14 @@ async fn unclean_restart_retains_absent_worker_safety_uncertainty_after_path_c_b
                     let first = req.lines().next().unwrap_or("");
                     let path = first.split_whitespace().nth(1).unwrap_or("/");
                     let is_hs = req.lines().any(|l| l.to_ascii_lowercase().starts_with("x-ds-handshake:") && l.contains('1'));
+                    let req_wants_close = req
+                        .lines()
+                        .any(|l| l.to_ascii_lowercase().starts_with("connection:") && l.to_ascii_lowercase().contains("close"));
                     let restarted = flag.load(Ordering::SeqCst);
                     let cur_inst = if restarted { INST1_RESTARTED } else { INST1 };
                     let (body, extra_hdr) = if path == "/health" {
                         (r#"{"status":"ok"}"#.to_string(), "")
-                    } else if path == "/health/load" {
+                    } else if path == "/health/load" || path.starts_with("/health/load?") {
                         let at = deepseek_router::engine::wall_unix_now_s();
                         let hlist: Vec<Value> = (0..4)
                             .map(|r| json!({"host": format!("h{r}"), "at": at, "fresh": true, "mem_avail_gib": 64.0, "mem_credit_gib": 48.0}))
@@ -36519,11 +36675,16 @@ async fn unclean_restart_retains_absent_worker_safety_uncertainty_after_path_c_b
                     } else {
                         (r#"{"object":"list","data":[{"id":"deepseek-flash"},{"id":"deepseek-flash:nsfw"}]}"#.to_string(), "")
                     };
+                    let keep_alive = !restarted && !req_wants_close;
+                    let conn_hdr = if keep_alive { "keep-alive" } else { "close" };
                     let resp = format!(
-                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: keep-alive\r\nX-DS-Worker-Instance: {cur_inst}\r\n{extra_hdr}Content-Length: {}\r\n\r\n{body}",
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: {conn_hdr}\r\nX-DS-Worker-Instance: {cur_inst}\r\n{extra_hdr}Content-Length: {}\r\n\r\n{body}",
                         body.len()
                     );
                     if sock.write_all(resp.as_bytes()).await.is_err() {
+                        return;
+                    }
+                    if !keep_alive {
                         return;
                     }
                 }
@@ -36543,10 +36704,15 @@ async fn unclean_restart_retains_absent_worker_safety_uncertainty_after_path_c_b
     let rid_neg = eng_neg.router_run_id.clone();
     let srv_neg = RouterServer::start(cfg_neg, keystore(), eng_neg).await.unwrap();
     srv_neg.state().probe_all_once().await;
+    let g0_neg = admin_call(srv_neg.admin_addr(), "GET", "/admin/drain-status", Some(KEY_ADMIN), b"")
+        .await
+        .json()["generation"]
+        .as_u64()
+        .unwrap();
     let dr_neg = admin_call(
         srv_neg.admin_addr(),
         "POST",
-        &format!("/admin/drain?owner=maint-neg-b3&expected_generation=0&expected_run_id={rid_neg}"),
+        &format!("/admin/drain?owner=maint-neg-b3&expected_generation={g0_neg}&expected_run_id={rid_neg}"),
         Some(KEY_ADMIN),
         b"",
     )

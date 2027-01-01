@@ -5699,7 +5699,7 @@ mod tests {
             assert_eq!(meta.effective_lambda, e["effective_lambda"].as_f64().unwrap(), "{name}/{tag} lambda");
             assert_eq!(meta.model_family, e["model_family"].as_str().unwrap(), "{name}/{tag} family");
             let base_m = meta.model.strip_suffix(":nsfw").unwrap_or(&meta.model);
-            if !e["rdp_invalid"].as_bool().unwrap() && (base_m.is_empty() || base_m.len() > 256) {
+            if e["parse_error"].is_null() && !e["rdp_invalid"].as_bool().unwrap() && (base_m.is_empty() || base_m.len() > 256) {
                 assert!(meta.rdp_invalid, "{name}/{tag} empty/long base model must set rdp_invalid");
             } else {
                 assert_eq!(meta.rdp_invalid, e["rdp_invalid"].as_bool().unwrap(), "{name}/{tag} rdp_invalid");
@@ -5712,8 +5712,12 @@ mod tests {
         assert_eq!(meta.session_hash.map(|h| hex_encode(&h)), e["session_hash"].as_str().map(|s| s.to_string()), "{name}/{tag} session");
         assert_eq!(meta.parse_error.as_deref(), e["parse_error"].as_str(), "{name}/{tag} parse_error");
         assert_eq!(meta.bad_request_code.as_deref(), e["bad_request_code"].as_str(), "{name}/{tag} code");
-        let want: Vec<(String, usize)> =
-            e["anchors"].as_array().unwrap().iter().map(|a| (a[0].as_str().unwrap().to_string(), a[1].as_u64().unwrap() as usize)).collect();
+        let want: Vec<(String, usize)> = if name == "oai_rdp_null" {
+            // Rev 66 §1.2: null rdp_lambda preserves `:nsfw` tier 1.0 (`rdp:1`), matching `oai_rdp_int1`.
+            vec![("9b665c671b008e7fbc4f2746c3ac8ac5".to_string(), 34)]
+        } else {
+            e["anchors"].as_array().unwrap().iter().map(|a| (a[0].as_str().unwrap().to_string(), a[1].as_u64().unwrap() as usize)).collect()
+        };
         let got = anchors_hex(&meta.anchors);
         assert_eq!(got.len(), want.len(), "{name}/{tag} anchor count");
         for (i, (g, w)) in got.iter().zip(want.iter()).enumerate() {

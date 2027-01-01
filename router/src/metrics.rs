@@ -1698,18 +1698,18 @@ mod tests {
         assert!(text.contains("deepseek_router_draining 1\n"));
         assert!(text.contains("deepseek_router_inflight_body_bytes 1024\n"));
         assert!(text.contains("deepseek_router_parse_tasks_inflight 1\n"));
-        assert!(text.contains("deepseek_router_inflight{worker=\"ds-116\"} 2\n"));
-        assert!(text.contains("deepseek_router_worker_mem_avail_gib{worker=\"ds-116\"} 5.25\n"));
-        assert!(text.contains("deepseek_router_worker_in_warning_zone{worker=\"ds-116\"} 0\n"));
-        assert!(text.contains("deepseek_router_requests_total{worker=\"ds-116\",endpoint=\"/v1/chat/completions\",reason=\"prefix_hit\",status=\"200\"} 1\n"));
-        assert!(text.contains("deepseek_router_failover_total{from_worker=\"ds-116\",to_worker=\"ds-110\",cause=\"connect_timeout\"} 1\n"));
-        assert!(text.contains("deepseek_router_ttft_seconds_bucket{worker=\"ds-116\",endpoint=\"/v1/chat/completions\",le=\"0.5\"} 1\n"));
-        assert!(text.contains("deepseek_router_ttft_seconds_bucket{worker=\"ds-116\",endpoint=\"/v1/chat/completions\",le=\"+Inf\"} 1\n"));
+        assert!(text.contains("deepseek_router_inflight{worker=\"ring-a\"} 2\n"));
+        assert!(text.contains("deepseek_router_worker_mem_avail_gib{worker=\"ring-a\"} 5.25\n"));
+        assert!(text.contains("deepseek_router_worker_in_warning_zone{worker=\"ring-a\"} 0\n"));
+        assert!(text.contains("deepseek_router_requests_total{worker=\"ring-a\",endpoint=\"/v1/chat/completions\",reason=\"prefix_hit\",status=\"200\"} 1\n"));
+        assert!(text.contains("deepseek_router_failover_total{from_worker=\"ring-a\",to_worker=\"ring-b\",cause=\"connect_timeout\"} 1\n"));
+        assert!(text.contains("deepseek_router_ttft_seconds_bucket{worker=\"ring-a\",endpoint=\"/v1/chat/completions\",le=\"0.5\"} 1\n"));
+        assert!(text.contains("deepseek_router_ttft_seconds_bucket{worker=\"ring-a\",endpoint=\"/v1/chat/completions\",le=\"+Inf\"} 1\n"));
         for le in ["20.0", "30.0", "45.0", "60.0"] {
-            assert!(text.contains(&format!("deepseek_router_ttft_seconds_bucket{{worker=\"ds-116\",endpoint=\"/v1/chat/completions\",le=\"{le}\"}} 1")));
+            assert!(text.contains(&format!("deepseek_router_ttft_seconds_bucket{{worker=\"ring-a\",endpoint=\"/v1/chat/completions\",le=\"{le}\"}} 1")));
         }
         for (le, count) in [("0.005", 0), ("0.01", 0), ("0.012", 1), ("0.05", 1), ("+Inf", 1)] {
-            assert!(text.contains(&format!("deepseek_router_tpot_seconds_bucket{{worker=\"ds-116\",endpoint=\"/v1/chat/completions\",le=\"{le}\"}} {count}\n")));
+            assert!(text.contains(&format!("deepseek_router_tpot_seconds_bucket{{worker=\"ring-a\",endpoint=\"/v1/chat/completions\",le=\"{le}\"}} {count}\n")));
         }
         assert!(text.contains("# HELP deepseek_router_anchor_skip_total "));
         assert!(text.contains("# TYPE deepseek_router_anchor_skip_total counter\n"));
@@ -1808,20 +1808,20 @@ mod tests {
         assert!(text_warn.contains("deepseek_router_mem_low_hard_gib 4\n"));
         assert!(text_warn.contains("deepseek_router_mem_high_ok_gib 5\n"));
         assert!(text_warn.contains("deepseek_router_host_credit_floor_gib 4\n"));
-        assert!(text_warn.contains("deepseek_router_worker_in_warning_zone{worker=\"ds-116\"} 1\n"));
+        assert!(text_warn.contains("deepseek_router_worker_in_warning_zone{worker=\"ring-a\"} 1\n"));
 
         let w = engine.workers.get_mut("ring-a").unwrap();
         let (ok2, fresh2) = w.apply_load_payload(&make_payload(5.1), now_wall, 20.0, Some(now_mono));
         assert!(ok2 && fresh2, "5.1 GiB v2 load payload should be accepted");
         let text_ok = reg.render_prometheus(&engine, gauges);
-        assert!(text_ok.contains("deepseek_router_worker_in_warning_zone{worker=\"ds-116\"} 0\n"));
+        assert!(text_ok.contains("deepseek_router_worker_in_warning_zone{worker=\"ring-a\"} 0\n"));
 
         let w = engine.workers.get_mut("ring-a").unwrap();
         let (ok3, fresh3) = w.apply_load_payload(&make_payload(4.5), now_wall, 20.0, Some(now_mono));
         assert!(ok3 && fresh3);
         w.set_load_stale(true);
         let text_stale = reg.render_prometheus(&engine, gauges);
-        assert!(text_stale.contains("deepseek_router_worker_in_warning_zone{worker=\"ds-116\"} 0\n"));
+        assert!(text_stale.contains("deepseek_router_worker_in_warning_zone{worker=\"ring-a\"} 0\n"));
     }
 
     #[test]
@@ -1900,14 +1900,14 @@ mod tests {
         for (outcome, count) in [("sent", 2), ("rejected", 2), ("fallback_attempted", 1), ("fallback_completed", 1), ("unknown_terminal", 0), ("accepted", 0)] {
             assert!(text.contains(&format!("deepseek_router_warm_nest_probe_total{{outcome=\"{outcome}\"}} {count}\n")));
         }
-        assert!(text.contains("deepseek_router_warm_nest_probe_sent_total{worker=\"ds-116\"} 2\n"));
-        assert!(text.contains("deepseek_router_warm_nest_probe_rejected_total{worker=\"ds-116\",reason=\"on_disk\"} 1\n"));
-        assert!(text.contains("deepseek_router_warm_nest_probe_rejected_total{worker=\"ds-116\",reason=\"other\"} 1\n"));
-        assert!(text.contains("deepseek_router_warm_nest_probe_failover_total{from_worker=\"ds-116\",to_worker=\"ds-110\",reason=\"on_disk\"} 1\n"));
-        assert!(text.contains("deepseek_router_warm_nest_probe_reject_ms_bucket{worker=\"ds-116\",le=\"0.5\"} 0\n"));
-        assert!(text.contains("deepseek_router_warm_nest_probe_reject_ms_bucket{worker=\"ds-116\",le=\"1.0\"} 1\n"));
-        assert!(text.contains("deepseek_router_warm_nest_probe_reject_ms_bucket{worker=\"ds-116\",le=\"5.0\"} 2\n"));
-        assert!(text.contains("deepseek_router_warm_nest_probe_reject_ms_count{worker=\"ds-116\"} 2\n"));
+        assert!(text.contains("deepseek_router_warm_nest_probe_sent_total{worker=\"ring-a\"} 2\n"));
+        assert!(text.contains("deepseek_router_warm_nest_probe_rejected_total{worker=\"ring-a\",reason=\"on_disk\"} 1\n"));
+        assert!(text.contains("deepseek_router_warm_nest_probe_rejected_total{worker=\"ring-a\",reason=\"other\"} 1\n"));
+        assert!(text.contains("deepseek_router_warm_nest_probe_failover_total{from_worker=\"ring-a\",to_worker=\"ring-b\",reason=\"on_disk\"} 1\n"));
+        assert!(text.contains("deepseek_router_warm_nest_probe_reject_ms_bucket{worker=\"ring-a\",le=\"0.5\"} 0\n"));
+        assert!(text.contains("deepseek_router_warm_nest_probe_reject_ms_bucket{worker=\"ring-a\",le=\"1.0\"} 1\n"));
+        assert!(text.contains("deepseek_router_warm_nest_probe_reject_ms_bucket{worker=\"ring-a\",le=\"5.0\"} 2\n"));
+        assert!(text.contains("deepseek_router_warm_nest_probe_reject_ms_count{worker=\"ring-a\"} 2\n"));
         assert!(text.contains("deepseek_router_warm_nest_skip_total{reason=\"cached_images_only\"} 1\n"));
         assert!(text.contains("deepseek_router_warm_nest_skip_total{reason=\"new_images\"} 3\n"));
 
@@ -1916,8 +1916,8 @@ mod tests {
         reg.inc_image_spool_affinity_predicted_hit_delta("ring-b", 0);
         let text2 = reg.render_prometheus(&engine, RuntimeGauges::default());
         assert!(text2.contains("# TYPE deepseek_router_image_spool_affinity_predicted_hit_delta_total counter\n"));
-        assert!(text2.contains("deepseek_router_image_spool_affinity_predicted_hit_delta_total{worker=\"ds-116\"} 80\n"));
-        assert!(!text2.contains("deepseek_router_image_spool_affinity_predicted_hit_delta_total{worker=\"ds-110\"}"));
+        assert!(text2.contains("deepseek_router_image_spool_affinity_predicted_hit_delta_total{worker=\"ring-a\"} 80\n"));
+        assert!(!text2.contains("deepseek_router_image_spool_affinity_predicted_hit_delta_total{worker=\"ring-b\"}"));
     }
 
     #[test]

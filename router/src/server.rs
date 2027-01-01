@@ -666,6 +666,7 @@ pub struct AppState {
     selection_attempts: AtomicUsize,
     first_byte_writes: AtomicUsize,
     debt_flush_handoff_hook: PreSendHook,
+    before_post_force_delete_flush_hook: PreSendHook,
     after_initial_coalesce_hook: PreSendHook,
     after_probe_reject_hook: PreSendHook,
     after_probe_fallback_hook: PreSendHook,
@@ -2098,6 +2099,47 @@ impl AppState {
 
     pub fn release_debt_flush_handoff(&self, n: usize) {
         self.debt_flush_handoff_hook.release.add_permits(n);
+    }
+
+    /// Test fault injection: park `DELETE /workers/{id}?force=true` right after the Rev 66 §1.3
+    /// durable membership commit and in-memory removal (which creates retired-URL debt), strictly
+    /// BEFORE the post-force-delete `put_meta_blobs_monotone_batch_async` flush.
+    pub fn set_pause_before_post_force_delete_flush(&self, on: bool) {
+        self.before_post_force_delete_flush_hook
+            .enabled
+            .store(on, Ordering::Release);
+    }
+
+    pub fn before_post_force_delete_flush_reached(&self) -> usize {
+        self.before_post_force_delete_flush_hook
+            .reached
+            .load(Ordering::Acquire)
+    }
+
+    pub fn release_before_post_force_delete_flush(&self, n: usize) {
+        self.before_post_force_delete_flush_hook
+            .release
+            .add_permits(n);
+    }
+
+    async fn before_post_force_delete_flush_pause(&self) {
+        if self
+            .before_post_force_delete_flush_hook
+            .enabled
+            .load(Ordering::Acquire)
+        {
+            self.before_post_force_delete_flush_hook
+                .reached
+                .fetch_add(1, Ordering::AcqRel);
+            if let Ok(p) = self
+                .before_post_force_delete_flush_hook
+                .release
+                .acquire()
+                .await
+            {
+                p.forget();
+            }
+        }
     }
 
     /// Test fault injection: park requests right between initial coalescing and first
@@ -11587,7 +11629,7 @@ async fn admin_workers_get(State(st): State<Arc<AppState>>, req: Request) -> Res
             rollback_key_mismatch_urls.sort();
         }
         let unreconciled_credit_debt_urls = blocked_urls.len();
-        let (mut rollback_blocked_urls, rollback_must_exclude_urls): (Vec<String>, Vec<String>) =
+        let (mut rollback_blocked_urls, mut rollback_must_exclude_urls): (Vec<String>, Vec<String>) =
             if let Some(ref targets) = target_rollback_urls {
                 let target_set: std::collections::HashSet<&str> =
                     targets.iter().map(String::as_str).collect();
@@ -11610,6 +11652,35 @@ async fn admin_workers_get(State(st): State<Arc<AppState>>, req: Request) -> Res
                     .collect();
                 (blocked_urls, retired_blocked)
             };
+        // Scope causal rollback blocking symmetrically with `blocked_credit_debt_urls`:
+        // pure-legacy 404 endpoints that never observed v2/causal provenance do not block
+        // rollback to `main`, and retired causal-fenced endpoints explicitly excluded from a
+        // verified target rollback topology move to `rollback_must_exclude_urls`.
+        let causal_rollback_urls = eng.rollback_blocking_causal_fence_urls();
+        let rollback_causal_blocked_urls: Vec<String> =
+            if let Some(ref targets) = target_rollback_urls {
+                let target_set: std::collections::HashSet<&str> =
+                    targets.iter().map(String::as_str).collect();
+                let mut blocked_in_target = Vec::new();
+                for u in &causal_rollback_urls {
+                    if target_set.contains(u.as_str()) {
+                        blocked_in_target.push(u.clone());
+                    } else if !rollback_must_exclude_urls.iter().any(|x| x == u) {
+                        rollback_must_exclude_urls.push(u.clone());
+                    }
+                }
+                blocked_in_target
+            } else {
+                for u in &causal_rollback_urls {
+                    if !registered_urls.contains(u.as_str())
+                        && !rollback_must_exclude_urls.iter().any(|x| x == u)
+                    {
+                        rollback_must_exclude_urls.push(u.clone());
+                    }
+                }
+                causal_rollback_urls
+            };
+        rollback_must_exclude_urls.sort();
         for u in &rollback_key_mismatch_urls {
             if !rollback_blocked_urls.iter().any(|x| x == u) {
                 rollback_blocked_urls.push(u.clone());
@@ -11638,7 +11709,7 @@ async fn admin_workers_get(State(st): State<Arc<AppState>>, req: Request) -> Res
             && in_flight_probes == 0
             && in_flight_vision_probes == 0
             && eng.pending_fence_ops.is_empty()
-            && active_causal_fence_urls.is_empty()
+            && rollback_causal_blocked_urls.is_empty()
             && !has_stop_fence_activity
             && pending_delete_workers.is_empty()
             && uncommitted_safety_workers.is_empty()
@@ -12725,6 +12796,7 @@ fn retain_unresolved_named_prepub(
                 expected_admit_gen: exp_gen,
                 aborted: false,
                 unresolved_prepub: true,
+                prior_run_stale: false,
                 target_fence,
             });
         eng.in_flight_admin_writes = eng.in_flight_admin_writes.saturating_sub(1);
@@ -13631,6 +13703,44 @@ async fn admin_workers_post(State(st): State<Arc<AppState>>, req: Request) -> Re
 
     let wid_clean = wid.trim().to_string();
     let url_owned = url.to_string();
+    // Fast conflict check BEFORE acquiring `probe_lock` / `fence_lock`: if another `POST /workers`
+    // is already in flight for the same `worker_id` or canonical endpoint (e.g. blocked on SQLite
+    // pre-publication), return 409 immediately instead of queueing behind `fence_lock` until the
+    // holder's SQLite timeout expires (Review R27 M2 + R28 H1).
+    {
+        let eng = st.eng();
+        if let Ok(norm_url) = crate::auth::validate_worker_url(&url_owned, &eng.allowed_worker_urls) {
+            let canon_ep = crate::auth::canonical_endpoint_key(&norm_url)
+                .unwrap_or_else(|_| norm_url.clone());
+            let same_op_retry = admit_op_id
+                .as_deref()
+                .is_some_and(|op| eng.pending_admits.contains_key(op));
+            if !same_op_retry {
+                if eng.pending_admits.values().any(|pa| {
+                    pa.unresolved_prepub
+                        && (pa.wid == wid_clean
+                            || (!pa.canon_ep.is_empty() && pa.canon_ep == canon_ep))
+                }) {
+                    return json_resp(
+                        409,
+                        &json!({"error": "unresolved_pending_admission_present"}),
+                    );
+                }
+                if eng.pending_add_ids.contains(&wid_clean) {
+                    return json_resp(
+                        409,
+                        &json!({"error": format!("worker id already exists: {wid_clean}")}),
+                    );
+                }
+                if eng.pending_add_canons.contains(&canon_ep) {
+                    return json_resp(
+                        409,
+                        &json!({"error": format!("worker url already registered: {norm_url}")}),
+                    );
+                }
+            }
+        }
+    }
     let owned_probe_guard = st.probe_lock(&wid_clean).lock_owned().await;
     let Some(producer) = st.gate.try_enter_owned() else {
         return json_resp(503, &json!({"id": wid_clean, "error": "router shutting down"}));
@@ -13970,6 +14080,7 @@ async fn admin_workers_post(State(st): State<Arc<AppState>>, req: Request) -> Re
                                                 expected_admit_gen: exp_gen,
                                                 aborted: false,
                                                 unresolved_prepub: false,
+                                                prior_run_stale: false,
                                                 target_fence: bound_fence.clone(),
                                             },
                                         );
@@ -15959,6 +16070,9 @@ async fn admin_workers_delete(State(st): State<Arc<AppState>>, req: Request) -> 
                                                     &json!({"id": wid, "error": "state_persistence_failed"}),
                                                 );
                                             }
+                                        }
+                                        if params.force {
+                                            st_task.before_post_force_delete_flush_pause().await;
                                         }
                                         let rem_res = {
                                             let mut eng = st_task.eng();
@@ -22912,6 +23026,7 @@ impl RouterServer {
             selection_attempts: AtomicUsize::new(0),
             first_byte_writes: AtomicUsize::new(0),
             debt_flush_handoff_hook: PreSendHook::default(),
+            before_post_force_delete_flush_hook: PreSendHook::default(),
             after_initial_coalesce_hook: PreSendHook::default(),
             after_probe_reject_hook: PreSendHook::default(),
             after_probe_fallback_hook: PreSendHook::default(),
@@ -26100,7 +26215,7 @@ mod tests {
                 max_context: 131_072,
                 tokenize_threads: 4,
                 max_tok_cache_bytes: 4 * 1024 * 1024,
-                encoding: "v4".into(),
+                encoding: "v41".into(),
                 max_images: 128,
                 pin_head: 0,
                 batch: 16,

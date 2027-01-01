@@ -8397,6 +8397,10 @@ pub struct PendingAdmit {
     /// outcome (or failed conditional abort after landing), retaining this in-memory reservation
     /// to block replacement by any other `admit_op_id`.
     pub unresolved_prepub: bool,
+    /// True when reconstructed at startup from a prior crashed `router_run_id` (stale prior-run
+    /// pending admission awaiting operator reconciliation via `commit-reconcile-freeze` +
+    /// `ack-reconciled-membership`, NOT an active unsettled write in the current run).
+    pub prior_run_stale: bool,
     /// Bound active stop fence `(orig_fenced_ep, op_id, fence_gen)` when admitted with `clear_stop_fence_op_id`.
     pub target_fence: Option<(String, String, u64)>,
 }
@@ -9008,6 +9012,7 @@ impl RouterEngine {
                     expected_admit_gen: pa.expected_admit_gen,
                     aborted: false,
                     unresolved_prepub: true,
+                    prior_run_stale: true,
                     target_fence: None,
                 },
             );
@@ -9232,6 +9237,18 @@ impl RouterEngine {
 
     pub fn mem_low_hard_gib(&self) -> f64 {
         self.mem_low_hard_gib
+    }
+
+    /// Test helper: backdate an active unclean recovery `fence_ts` by `secs_ago` so fast
+    /// integration tests can exercise genuine post-recovery `prune_reconciled_credits` clearance
+    /// without sleeping 35+ seconds for the real clock-skew margin.
+    pub fn backdate_unclean_credit_fence_for_test(&self, worker_id: &str, secs_ago: f64) {
+        if let Some(w) = self.workers.get(worker_id) {
+            let mut debt = w.credit_debt.lock_mut();
+            if let Some(ts) = debt.fence_ts {
+                debt.fence_ts = Some((ts - secs_ago).max(0.0));
+            }
+        }
     }
 
     pub fn mem_high_ok_gib(&self) -> f64 {
@@ -11544,6 +11561,34 @@ impl RouterEngine {
         urls.into_iter().collect()
     }
 
+    /// Subset of `active_causal_fence_urls()` that can block rollback to `main`:
+    /// mirrors `blocked_credit_debt_urls()` by excluding pure-legacy 404 endpoints that never
+    /// observed v2/causal provenance and have no protected/corrupt causal key on disk.
+    pub fn rollback_blocking_causal_fence_urls(&self) -> Vec<String> {
+        self.active_causal_fence_urls()
+            .into_iter()
+            .filter(|canon| {
+                if self
+                    .safety_store
+                    .is_meta_key_protected(&format!("causal_fence_v1:{canon}"))
+                {
+                    return true;
+                }
+                match self.credit_ledger.get(canon.as_str()) {
+                    Some(arc) => {
+                        let d = arc.lock_ro();
+                        d.ever_seen_v2
+                            || d.causal.permanently_fenced
+                            || d.causal.causal_engine_gen.is_some()
+                            || d.causal.causal_watermark.is_some()
+                            || !d.causal.detached_causal_inflights.is_empty()
+                    }
+                    None => true,
+                }
+            })
+            .collect()
+    }
+
     pub fn has_any_stop_fence_activity(&self) -> bool {
         if self.endpoint_stop_fences.values().any(|f| f.rec.active || f.clearing_by.is_some()) {
             return true;
@@ -11651,8 +11696,9 @@ impl RouterEngine {
         }
 
         // 1c. Unresolved named pre-publication reservations retained after ambiguous SQLite commit
+        // in THIS router run (stale prior-run reservations are reconciled via commit-reconcile-freeze).
         for (op_id, pa) in &self.pending_admits {
-            if pa.unresolved_prepub {
+            if pa.unresolved_prepub && !pa.prior_run_stale {
                 out.push(json!({
                     "kind": "pending_admit",
                     "worker_id": pa.wid,
