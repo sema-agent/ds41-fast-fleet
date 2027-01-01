@@ -145,7 +145,8 @@ const char* Ds41Tp4Runtime::tp1_lm_reject_reason(const int32_t* slot_ids, const 
     if (pending_force_prefill_class_) return "forced prefill class";
     if (kv_pool_.has_active_fork() || kv_pool_.resume_redirects_armed() > 0) return "fork or resume";
     for (int l = 0; l < kNumLayers; ++l) {
-        if (glp_post_layer_active(l) || glp_hc_fold_layer_active(l)) return "GLP";
+        if (glp_post_layer_active(l) || glp_hc_fold_layer_active(l) ||
+            rdp_attn_layer_active(l) || rdp_ffn_layer_active(l)) return "GLP";
     }
     for (int m = 1; m < M; ++m) {
         if (slot_ids[m] != slot_ids[0] || positions[m] != positions[0] + m) return "not one run of rows";

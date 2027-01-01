@@ -225,12 +225,15 @@ constexpr bool image_counts_toward_host_pixels(
     return has_patches || (!has_features && (!async_enabled || verify_flag));
 }
 
-// Fail-closed validation of all image spans against prompt_tokens. How many rows of them are needed is not known here.
-inline bool validate_vl_image_spans(
+// Fail-closed validation of all image spans against prompt_tokens with explicit limits
+// (separates ExternalSpool 128/131,072 from Native structural 1,024 history spans vs 128/26,214 new spans).
+inline bool validate_vl_image_spans_with_limits(
     const int32_t* prompt_tokens,
     size_t prompt_len,
     const ImageSpanMeta* spans,
     size_t num_spans,
+    uint32_t max_images,
+    uint32_t max_tokens,
     std::string* err_out = nullptr
 ) {
     if (num_spans == 0u) return true;
@@ -238,8 +241,13 @@ inline bool validate_vl_image_spans(
         if (err_out) *err_out = "null prompt_tokens or spans";
         return false;
     }
+    if (max_images == 0u || max_tokens == 0u) {
+        if (err_out) *err_out = "invalid vision span limits";
+        return false;
+    }
     uint64_t prev_end = 0ULL;
-    if (num_spans > kVisionMaxImagesPerReq) {
+    uint64_t total_span_tokens = 0ULL;
+    if (num_spans > max_images) {
         if (err_out) *err_out = "too many image spans in request";
         return false;
     }
@@ -262,6 +270,14 @@ inline bool validate_vl_image_spans(
             if (err_out) *err_out = "image span_len mismatch or exceeds max_image_tokens";
             return false;
         }
+        total_span_tokens += static_cast<uint64_t>(exp_len);
+        if (total_span_tokens > static_cast<uint64_t>(max_tokens)) {
+            if (err_out) {
+                *err_out = "total image span tokens exceeds per-request limit (" +
+                           std::to_string(max_tokens) + ")";
+            }
+            return false;
+        }
         const uint64_t st = static_cast<uint64_t>(s.span_start);
         const uint64_t en = st + static_cast<uint64_t>(s.span_len);
         if (i > 0u && st < prev_end) {
@@ -280,7 +296,37 @@ inline bool validate_vl_image_spans(
         }
         prev_end = en;
     }
+    uint64_t gap_lo = 0ULL;
+    for (size_t i = 0u; i < num_spans; ++i) {
+        const uint64_t st = static_cast<uint64_t>(spans[i].span_start);
+        for (uint64_t pos = gap_lo; pos < st; ++pos) {
+            if (prompt_tokens[pos] == static_cast<int32_t>(kVisionPlaceholderId)) {
+                if (err_out) *err_out = "prompt contains unmatched kImageTokenId (129264) outside image spans";
+                return false;
+            }
+        }
+        gap_lo = st + static_cast<uint64_t>(spans[i].span_len);
+    }
+    for (uint64_t pos = gap_lo; pos < static_cast<uint64_t>(prompt_len); ++pos) {
+        if (prompt_tokens[pos] == static_cast<int32_t>(kVisionPlaceholderId)) {
+            if (err_out) *err_out = "prompt contains unmatched kImageTokenId (129264) outside image spans";
+            return false;
+        }
+    }
     return true;
+}
+
+// Fail-closed structural validation of up to 1,024 image spans against prompt_tokens.
+inline bool validate_vl_image_spans(
+    const int32_t* prompt_tokens,
+    size_t prompt_len,
+    const ImageSpanMeta* spans,
+    size_t num_spans,
+    std::string* err_out = nullptr
+) {
+    return validate_vl_image_spans_with_limits(
+        prompt_tokens, prompt_len, spans, num_spans,
+        kVisionMaxImagesPerReq, kVisionMaxImagesPerReq * kVisionMaxTokens, err_out);
 }
 
 // Worker-local device completion record for asynchronous RoCE Vision BF16 receives
@@ -322,6 +368,7 @@ struct VisionInjectDesc {
     uint32_t                  placeholder_id  = kVisionPlaceholderId;
     const VisionRxCompletion* d_rx_completion = nullptr; // non-null ONLY for worker RoCE receive
     uint32_t                  rx_expected_seq = 0u;      // matching vision_chunk_seq when d_rx_completion != nullptr
+    bool                      require_exact_coverage = false; // fail-closed: matched placeholders MUST == num_embeds
 };
 
 struct ChunkVisionPlan {
@@ -358,12 +405,30 @@ inline bool plan_chunk_vision_injection(
     const VisionInjectDesc& desc,
     bool require_device_ptr,
     ChunkVisionPlan& out,
-    std::string* err_out = nullptr
+    std::string* err_out = nullptr,
+    bool require_exact_coverage = false
 ) {
     out.chunk_rows.clear();
     out.embed_indices.clear();
     out.row_image_mask.clear();
-    if (desc.num_embeds == 0u || M <= 0) return true;
+    const bool exact_cov = desc.require_exact_coverage || require_exact_coverage;
+    if (desc.num_embeds == 0u || M <= 0) {
+        if (exact_cov) {
+            if (desc.num_embeds > 0u) {
+                if (err_out) *err_out = "vision injection coverage mismatch: empty chunk for non-empty desc";
+                return false;
+            }
+            if (M > 0 && token_ids) {
+                for (int m = 0; m < M; ++m) {
+                    if (token_ids[m] == static_cast<int32_t>(desc.placeholder_id)) {
+                        if (err_out) *err_out = "unmatched vision placeholder token in chunk";
+                        return false;
+                    }
+                }
+            }
+        }
+        return true;
+    }
     if (!token_ids || !positions || !desc.h_positions) {
         if (err_out) *err_out = "vision injection missing token_ids/positions/h_positions";
         return false;
@@ -380,10 +445,19 @@ inline bool plan_chunk_vision_injection(
         }
     }
 
+    std::vector<uint8_t> seen_embed;
+    if (exact_cov) seen_embed.assign(static_cast<size_t>(desc.num_embeds), 0u);
+
     const uint32_t* begin = desc.h_positions;
     const uint32_t* end   = desc.h_positions + desc.num_embeds;
     for (int m = 0; m < M; ++m) {
-        if (positions[m] < 0) continue;
+        if (positions[m] < 0) {
+            if (exact_cov && token_ids[m] == static_cast<int32_t>(desc.placeholder_id)) {
+                if (err_out) *err_out = "unmatched vision placeholder token at negative position";
+                return false;
+            }
+            continue;
+        }
         const uint32_t pos = static_cast<uint32_t>(positions[m]);
         const uint32_t* it = std::lower_bound(begin, end, pos);
         if (it != end && *it == pos) {
@@ -391,13 +465,28 @@ inline bool plan_chunk_vision_injection(
                 if (err_out) *err_out = "token at vision position does not equal placeholder_id";
                 return false;
             }
+            const uint32_t eidx = static_cast<uint32_t>(it - begin);
+            if (exact_cov) {
+                if (seen_embed[eidx] != 0u) {
+                    if (err_out) *err_out = "duplicate chunk position matching the same vision embedding";
+                    return false;
+                }
+                seen_embed[eidx] = 1u;
+            }
             if (out.row_image_mask.empty()) {
                 out.row_image_mask.assign(static_cast<size_t>(M), 0u);
             }
             out.chunk_rows.push_back(static_cast<uint32_t>(m));
-            out.embed_indices.push_back(static_cast<uint32_t>(it - begin));
+            out.embed_indices.push_back(eidx);
             out.row_image_mask[static_cast<size_t>(m)] = 1u;
+        } else if (exact_cov && token_ids[m] == static_cast<int32_t>(desc.placeholder_id)) {
+            if (err_out) *err_out = "unmatched vision placeholder token in chunk";
+            return false;
         }
+    }
+    if (exact_cov && out.chunk_rows.size() != static_cast<size_t>(desc.num_embeds)) {
+        if (err_out) *err_out = "vision injection coverage incomplete: matched placeholders != desc.num_embeds";
+        return false;
     }
     return true;
 }

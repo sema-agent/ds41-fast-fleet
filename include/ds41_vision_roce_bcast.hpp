@@ -36,11 +36,14 @@
 #include "ds41_vision_inject.hpp"
 
 #include <algorithm>
+#include <atomic>
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
 #include <limits>
+#include <thread>
 #include <type_traits>
 
 namespace ds41::vision_roce {
@@ -402,6 +405,141 @@ inline bool vision_inject_mhc_guarded_host(
     return true;
 }
 
+// Bidirectional ring4 (dir0 clockwise / dir1 counterclockwise) and TCP vision byte counter hook (C08 / M06).
+struct VisionTransportByteCounters {
+    std::atomic<uint64_t> roce_dir0_bytes{0ULL};
+    std::atomic<uint64_t> roce_dir1_bytes{0ULL};
+    std::atomic<uint64_t> tcp_bytes{0ULL};
+
+    void record_roce_chunk_bytes(size_t chunk_bytes, uint32_t flags, bool is_ring4) noexcept {
+        if (chunk_bytes == 0u) return;
+        if (is_ring4 && (flags & ds41::comm::kRingFlagRing4Split) != 0u) {
+            const uint64_t d0 = static_cast<uint64_t>(ds41::comm::ring4_bcast_half(chunk_bytes, 0).bytes);
+            const uint64_t d1 = static_cast<uint64_t>(ds41::comm::ring4_bcast_half(chunk_bytes, 1).bytes);
+            roce_dir0_bytes.fetch_add(d0, std::memory_order_relaxed);
+            roce_dir1_bytes.fetch_add(d1, std::memory_order_relaxed);
+        } else {
+            roce_dir0_bytes.fetch_add(static_cast<uint64_t>(chunk_bytes), std::memory_order_relaxed);
+        }
+    }
+
+    void record_tcp_bytes(size_t nbytes) noexcept {
+        if (nbytes == 0u) return;
+        tcp_bytes.fetch_add(static_cast<uint64_t>(nbytes), std::memory_order_relaxed);
+    }
+
+    void snapshot(uint64_t* out_dir0, uint64_t* out_dir1, uint64_t* out_tcp) const noexcept {
+        if (out_dir0) *out_dir0 = roce_dir0_bytes.load(std::memory_order_relaxed);
+        if (out_dir1) *out_dir1 = roce_dir1_bytes.load(std::memory_order_relaxed);
+        if (out_tcp)  *out_tcp  = tcp_bytes.load(std::memory_order_relaxed);
+    }
+
+    void reset() noexcept {
+        roce_dir0_bytes.store(0ULL, std::memory_order_relaxed);
+        roce_dir1_bytes.store(0ULL, std::memory_order_relaxed);
+        tcp_bytes.store(0ULL, std::memory_order_relaxed);
+    }
+};
+
+// Fault-aware bounded spin polling an atomic fault latch on every iteration (aborts within <= 1 ms).
+template <typename ReadyFn>
+inline bool ring_host_spin_until_faultable(
+    ds41::comm::GpuDirectRingControl* ctrl,
+    uint32_t timeout_ms,
+    const std::atomic<uint32_t>* fault_latch,
+    ReadyFn&& ready) noexcept {
+    if (!ctrl) return false;
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
+    for (uint64_t spins = 0ULL; ; ++spins) {
+        if (fault_latch && fault_latch->load(std::memory_order_acquire) != 0u) {
+            ds41::comm::ring_host_latch_fault_release_u32(&ctrl->fault, ds41::comm::kRingStatusTimeout);
+            return false;
+        }
+        if (ds41::comm::ring_host_load_acquire_u32(&ctrl->fault) != 0u) return false;
+        if (ready()) return true;
+        if (timeout_ms == 0u) return false;
+        if ((spins & 255u) == 0u) {
+            if (std::chrono::steady_clock::now() >= deadline) {
+                ds41::comm::ring_host_latch_fault_release_u32(&ctrl->fault, ds41::comm::kRingStatusTimeout);
+                return false;
+            }
+            if (spins >= 4096u) {
+                std::this_thread::sleep_for(std::chrono::microseconds(100));
+            }
+        }
+        ds41::comm::ring_cpu_pause();
+    }
+}
+
+inline bool ring_host_wait_send_credit_faultable(
+    ds41::comm::GpuDirectRingControl* ctrl,
+    uint64_t next_seq,
+    uint32_t timeout_ms,
+    const std::atomic<uint32_t>* fault_latch) noexcept {
+    if (!fault_latch) {
+        return ds41::comm::ring_host_wait_send_credit(ctrl, next_seq, timeout_ms);
+    }
+    if (!ctrl) return false;
+    if (fault_latch->load(std::memory_order_acquire) != 0u) return false;
+    if (ds41::comm::ring_host_load_acquire_u32(&ctrl->fault) != 0u) return false;
+    const bool rx_credit = ds41::comm::ring_uses_rx_credit(static_cast<int>(ctrl->world_size));
+    if (ctrl->direct_mr_enabled == 0u && !rx_credit) return true;
+    const uint64_t elapsed = next_seq - ctrl->initial_seq;
+    if (elapsed <= static_cast<uint64_t>(ds41::comm::kGpuDirectRingSlots)) return true;
+    const uint64_t prev_seq = next_seq - static_cast<uint64_t>(ds41::comm::kGpuDirectRingSlots);
+    ds41::comm::GpuDirectRingSlot& slot = ctrl->slots[ds41::comm::ring_slot_index(next_seq, ctrl->initial_seq)];
+    return ring_host_spin_until_faultable(ctrl, timeout_ms, fault_latch, [&] {
+        return ds41::comm::ring_seq_reached(ds41::comm::ring_host_load_acquire(&slot.send_done_seq), prev_seq) &&
+               (!rx_credit || ds41::comm::ring_seq_reached(ds41::comm::ring_host_load_acquire(&slot.rx_consumed_seq), prev_seq));
+    });
+}
+
+inline bool ring_host_wait_slot_faultable(
+    ds41::comm::GpuDirectRingControl* ctrl,
+    uint64_t seq,
+    uint32_t timeout_ms,
+    const std::atomic<uint32_t>* fault_latch) noexcept {
+    if (!fault_latch) {
+        return ds41::comm::ring_host_wait_slot(ctrl, seq, timeout_ms);
+    }
+    if (!ctrl || !ds41::comm::ring_world_supported(static_cast<int>(ctrl->world_size))) return false;
+    if (fault_latch->load(std::memory_order_acquire) != 0u) return false;
+    ds41::comm::GpuDirectRingSlot& slot = ctrl->slots[ds41::comm::ring_slot_index(seq, ctrl->initial_seq)];
+    const auto seen = [seq](const uint64_t& flag) {
+        return ds41::comm::ring_seq_reached(ds41::comm::ring_host_load_acquire(&flag), seq);
+    };
+    if (!ds41::comm::ring_host_uses_direct_peer_flags(ctrl, &slot)) {
+        if (!ring_host_spin_until_faultable(ctrl, timeout_ms, fault_latch, [&] { return seen(slot.cpu_done_seq); })) {
+            return false;
+        }
+        if (slot.status == ds41::comm::kRingStatusOk) return true;
+        ds41::comm::ring_host_latch_fault_release_u32(&ctrl->fault, slot.status);
+        return false;
+    }
+    const int self  = static_cast<int>(ctrl->self_rank);
+    const int world = static_cast<int>(ctrl->world_size);
+    const int root  = ds41::comm::ring_op_root(slot.op);
+    if (root == self) {
+        return ring_host_spin_until_faultable(ctrl, timeout_ms, fault_latch, [&] { return seen(slot.send_done_seq); });
+    }
+    int rails[ds41::comm::kGpuDirectRingPeers]{};
+    for (int k = 0; k < world - 1; ++k) {
+        const int peer = ds41::comm::ring_peer_rank(self, k, world);
+        if (root >= 0 && peer != root) continue;
+        rails[k] = ds41::comm::ring_use_dual_rail(
+            ds41::comm::ring_host_payload_bytes(slot, peer, world), slot.flags,
+            ctrl->rsbal_enabled != 0u, static_cast<size_t>(ctrl->rsbal_min_bytes)) ? 2 : 1;
+    }
+    return ring_host_spin_until_faultable(ctrl, timeout_ms, fault_latch, [&] {
+        for (int k = 0; k < world - 1; ++k) {
+            for (int r = 0; r < rails[k]; ++r) {
+                if (!seen(slot.peer_rx_flag[k][r].seq)) return false;
+            }
+        }
+        return slot.op != ds41::comm::GpuDirectRingOp::RS_F32_AG_BF16_2ROUND || seen(slot.local_aux_ready_seq);
+    });
+}
+
 // Host-side multi-chunk Root-0 -> all workers (3 or 4 ranks) RoCE broadcast executor over GpuDirectRingControl.
 // Mirrors ClusterMesh::ring_bcast_root0_bytes chunking, credit, and VisionRxCompletion semantics!
 // When `pipeline_root_tx == true`, Rank 0 submits consecutive chunks back-to-back gated ONLY by
@@ -419,7 +557,9 @@ inline bool ring_host_bcast_root0_bytes(
     uint32_t* chunks_executed_out = nullptr,
     bool pipeline_root_tx = false,
     ds41::vision::VisionRxCompletion* worker_comp_out = nullptr,
-    uint32_t vision_seq = 0u
+    uint32_t vision_seq = 0u,
+    const std::atomic<uint32_t>* fault_latch = nullptr,
+    VisionTransportByteCounters* byte_counters = nullptr
 ) noexcept {
     if (chunks_executed_out) *chunks_executed_out = 0u;
     if (worker_comp_out) {
@@ -435,7 +575,8 @@ inline bool ring_host_bcast_root0_bytes(
         if (worker_comp_out) worker_comp_out->status = ds41::vision::kVisionRxFault;
         return false;
     }
-    if (ds41::comm::ring_host_load_acquire_u32(&ctrl->fault) != 0u) {
+    if ((fault_latch && fault_latch->load(std::memory_order_acquire) != 0u) ||
+        ds41::comm::ring_host_load_acquire_u32(&ctrl->fault) != 0u) {
         if (worker_comp_out) worker_comp_out->status = ds41::vision::kVisionRxFault;
         return false;
     }
@@ -443,6 +584,7 @@ inline bool ring_host_bcast_root0_bytes(
     const int  world     = static_cast<int>(ctrl->world_size);
     const bool rx_credit = ds41::comm::ring_uses_rx_credit(world);
     const bool is_root = (ctrl->self_rank == 0u);
+    const bool is_ring4 = (world == 4) && ((flags & ds41::comm::kRingFlagRing4Split) != 0u);
     if (is_root && !src_root0) return false;
     if (!is_root && !dst_worker) {
         if (worker_comp_out) worker_comp_out->status = ds41::vision::kVisionRxFault;
@@ -457,9 +599,17 @@ inline bool ring_host_bcast_root0_bytes(
     uint64_t pending_root_seqs[ds41::comm::kGpuDirectRingSlots]{0ull, 0ull, 0ull};
     uint32_t pending_root_cnt = 0u;
     for (size_t off = 0u; off < total_bytes; off += chunk_cap_bytes) {
+        if (fault_latch && fault_latch->load(std::memory_order_acquire) != 0u) {
+            if (worker_comp_out) worker_comp_out->status = ds41::vision::kVisionRxFault;
+            return false;
+        }
         const size_t cnt = std::min(chunk_cap_bytes, total_bytes - off);
         uint64_t seq = 0ull;
         if (is_root) {
+            const uint64_t next_seq = ctrl->gpu_seq_counter + 1ull;
+            if (!ring_host_wait_send_credit_faultable(ctrl, next_seq, timeout_ms, fault_latch)) {
+                return false;
+            }
             if (!ds41::comm::ring_host_try_stage_and_submit_bytes(
                     ctrl, src_root0 + off,
                     ds41::comm::GpuDirectRingOp::BCAST_ROOT0_BYTES_1HOP,
@@ -468,7 +618,7 @@ inline bool ring_host_bcast_root0_bytes(
             }
             if (rx_credit) ds41::comm::ring_host_release_slot(ctrl, seq);
             if (!pipeline_root_tx) {
-                if (!ds41::comm::ring_host_wait_slot(ctrl, seq, timeout_ms)) {
+                if (!ring_host_wait_slot_faultable(ctrl, seq, timeout_ms, fault_latch)) {
                     return false;
                 }
             } else {
@@ -477,7 +627,7 @@ inline bool ring_host_bcast_root0_bytes(
             }
         } else {
             const uint64_t next_seq = ctrl->gpu_seq_counter + 1ull;
-            if (!ds41::comm::ring_host_wait_send_credit(ctrl, next_seq, timeout_ms)) {
+            if (!ring_host_wait_send_credit_faultable(ctrl, next_seq, timeout_ms, fault_latch)) {
                 if (worker_comp_out) worker_comp_out->status = ds41::vision::kVisionRxFault;
                 return false;
             }
@@ -494,7 +644,7 @@ inline bool ring_host_bcast_root0_bytes(
                 if (worker_comp_out) worker_comp_out->status = ds41::vision::kVisionRxFault;
                 return false;
             }
-            if (!ds41::comm::ring_host_wait_slot(ctrl, seq, timeout_ms)) {
+            if (!ring_host_wait_slot_faultable(ctrl, seq, timeout_ms, fault_latch)) {
                 if (worker_comp_out) worker_comp_out->status = ds41::vision::kVisionRxFault;
                 return false;
             }
@@ -503,29 +653,32 @@ inline bool ring_host_bcast_root0_bytes(
             std::memcpy(dst_worker + off, done_slot.rx_buf[pidx_from_root0], cnt);
             if (rx_credit) ds41::comm::ring_host_release_slot(ctrl, seq);
         }
+        if (byte_counters) byte_counters->record_roce_chunk_bytes(cnt, flags, is_ring4);
         ++chunks;
     }
 
     if (is_root && pipeline_root_tx && pending_root_cnt > 0u) {
-        // Wait for the trailing <= 3 in-flight slots so Rank 0 observes any late transport fault.
         const uint32_t tail_n = std::min<uint32_t>(pending_root_cnt, ds41::comm::kGpuDirectRingSlots);
         for (uint32_t i = 0u; i < tail_n; ++i) {
             const uint64_t s = pending_root_seqs[(pending_root_cnt - tail_n + i) % ds41::comm::kGpuDirectRingSlots];
-            if (!ds41::comm::ring_host_wait_slot(ctrl, s, timeout_ms)) {
+            if (!ring_host_wait_slot_faultable(ctrl, s, timeout_ms, fault_latch)) {
                 return false;
             }
         }
     }
 
     if (!is_root && worker_comp_out) {
-        const bool ok = (vision_seq != 0u) && (ds41::comm::ring_host_load_acquire_u32(&ctrl->fault) == 0u);
+        const bool ok = (vision_seq != 0u) &&
+                        (!fault_latch || fault_latch->load(std::memory_order_acquire) == 0u) &&
+                        (ds41::comm::ring_host_load_acquire_u32(&ctrl->fault) == 0u);
         worker_comp_out->expected_seq  = vision_seq;
         worker_comp_out->completed_seq = ok ? vision_seq : 0u;
         worker_comp_out->status        = ok ? ds41::vision::kVisionRxOk : ds41::vision::kVisionRxFault;
     }
 
     if (chunks_executed_out) *chunks_executed_out = chunks;
-    return ds41::comm::ring_host_load_acquire_u32(&ctrl->fault) == 0u;
+    return (!fault_latch || fault_latch->load(std::memory_order_acquire) == 0u) &&
+           ds41::comm::ring_host_load_acquire_u32(&ctrl->fault) == 0u;
 }
 
 } // namespace ds41::vision_roce

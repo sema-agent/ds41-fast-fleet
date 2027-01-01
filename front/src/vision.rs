@@ -6,7 +6,9 @@
 //! allocator of `img/decode.c`, plus pure-Rust base64 and PIL-compatible
 //! antialiased bicubic resize (`ImageOps.pad(..., method=BICUBIC)`).
 
+use crate::external_vision::{self, ExternalVision};
 use crate::ffi;
+use crate::image_head;
 use crate::vision_cache::{FeatureBuf, FeatureCache, Grid, Lookup, SourceId, FEATURE_DIM};
 use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;
@@ -26,6 +28,12 @@ pub const VISION_MIN_PIXELS: u32 = 295_936; // 544 * 544
 pub const MAX_IMAGES_PER_REQUEST: usize = 1024;
 /// Of them so many can lie behind the reused prefix, with `limits::new_vision_tokens` together.
 pub const MAX_NEW_IMAGES: usize = 128;
+pub const MAX_NEW_VISION_TOKENS: u32 = 26_214;
+/// Rows of 10 KiB in the 256 MiB native slab, and as many as the native feature cache holds.
+pub const MAX_VISION_TOKENS_PER_REQUEST: u32 = MAX_NEW_VISION_TOKENS;
+/// External DiskImageSpool per-request caps (ABI v7: 128 images / 131,072 visual rows).
+pub const MAX_SPOOL_IMAGES_PER_REQUEST: usize = 128;
+pub const MAX_SPOOL_VISION_TOKENS_PER_REQUEST: u32 = 131_072;
 /// Wire limit of `CMD_VISION_ENCODE_DP` (`ds41::vision::kVisionMaxTokensPerReq`).
 pub const MAX_DP_IMAGE_TOKENS_PER_REQ: u64 = 26_214;
 pub const MAX_CONCURRENT_IMAGE_DECODES: usize = 2;
@@ -34,6 +42,8 @@ pub const MAX_RAW_IMAGE_BYTES: usize = 18 * 1024 * 1024;
 pub const MAX_IMAGE_DIM: u32 = 16_384;
 pub const MAX_IMAGE_PIXELS: u64 = 32_000_000;
 const DECODE_MEM_BUDGET: usize = 192 * 1024 * 1024;
+/// Fixed 256 MiB aggregate host reservation ceiling for ExternalSpool / external vision staging.
+pub const MAX_OUTSTANDING_VISION_HOST_BYTES: usize = crate::limits::DEFAULT_HOST_PATCH_BYTES;
 /// What all decoders together take for a moment, whatever the format: 568 MiB. What goes above the default limits leaves them room.
 pub const DECODING_BYTES: usize = MAX_CONCURRENT_IMAGE_DECODES * (DECODE_MEM_BUDGET + 3 * MAX_IMAGE_PIXELS as usize);
 
@@ -125,6 +135,40 @@ pub fn prepare_images(files: &[&str], cache: &FeatureCache, request: &Preparing)
     }
     images.reverse();
     Ok(images)
+}
+
+/// Mode-aware request image preparation:
+/// - In `external_spool` (`img_spool`) or `--external-vision-url` mode, resolves forward via
+///   `resolve_image_for_mode` (preserving raw bytes for mid-flight encoder identity rekey recovery,
+///   zero-byte `dimension_only` for `count_only && img_spool`, and the 131,072-row Spool limit).
+/// - In native ViT mode, runs reverse-order `prepare_images` supporting up to 1,024 historical
+///   images while decoding at most the trailing `MAX_NEW_IMAGES` (128) / `limits::new_vision_tokens()`.
+pub fn prepare_images_for_mode(
+    files: &[&str],
+    cache: &FeatureCache,
+    request: &Preparing,
+    img_spool: bool,
+    count_only: bool,
+) -> Result<Vec<PreparedImage>, (usize, String)> {
+    if img_spool || external_vision::global().is_some() {
+        let (_, _, max_vis_tokens) = crate::xs_contract::vision_cap_limits(img_spool);
+        let mut images = Vec::with_capacity(files.len());
+        let mut total_tokens = 0u32;
+        for (i, file) in files.iter().enumerate() {
+            request.check().map_err(|e| (i, e))?;
+            let img = resolve_image_for_mode(file, cache, request, img_spool, count_only).map_err(|e| (i, e))?;
+            total_tokens = total_tokens.saturating_add(img.span_tokens);
+            if total_tokens > max_vis_tokens {
+                return Err((
+                    i,
+                    format!("total image tokens ({total_tokens}) exceeds per-request limit ({max_vis_tokens})"),
+                ));
+            }
+            images.push(img);
+        }
+        return Ok(images);
+    }
+    prepare_images(files, cache, request)
 }
 
 /// Do the pixels of these images fit into the budget at all? If not, the code for `never_fit_text`.
@@ -305,9 +349,21 @@ impl<'a> VisionHostGuard<'a> {
 }
 
 impl VisionHostReservation {
+    pub const fn zero() -> Self {
+        Self {
+            counter: &OUTSTANDING_HOST_PATCH_BYTES,
+            bytes: 0,
+        }
+    }
+
     pub fn try_reserve(bytes: usize) -> Result<Self, String> {
         let held = OUTSTANDING_HOST_PATCH_BYTES.load(Ordering::Acquire);
-        Self::try_reserve_in(&OUTSTANDING_HOST_PATCH_BYTES, bytes, free_ram_limit(held, bytes, crate::limits::host_patch_bytes()))
+        let cap = if external_vision::global().is_some() {
+            MAX_OUTSTANDING_VISION_HOST_BYTES
+        } else {
+            crate::limits::host_patch_bytes()
+        };
+        Self::try_reserve_in(&OUTSTANDING_HOST_PATCH_BYTES, bytes, free_ram_limit(held, bytes, cap))
     }
 }
 
@@ -452,7 +508,7 @@ pub struct ImageGridPlan {
 }
 
 impl ImageGridPlan {
-    fn grid(&self) -> Grid {
+    pub fn grid(&self) -> Grid {
         let ImageGridPlan { n_vit_h, n_vit_w, n_llm_h, n_llm_w, span_tokens, .. } = *self;
         Grid { n_vit_h, n_vit_w, n_llm_h, n_llm_w, span_tokens }
     }
@@ -470,6 +526,8 @@ pub struct PreparedImage {
     pub span_start: u32,
     /// Identity of the pixels (vision_cache); all-zero = unknown, never matches a cached prefix.
     pub source_id: SourceId,
+    /// External encoder `identity_sha256` under which `source_id` was computed (if bound during parse/rekey).
+    pub(crate) identity_sha256: Option<[u8; 32]>,
     /// Cached encoder output: the ViT is skipped.
     pub features: Option<Arc<FeatureBuf>>,
     /// Where the engine copies the encoder output for the cache.
@@ -481,8 +539,13 @@ pub struct PreparedImage {
     withhold_patches: bool,
     /// `features` come from an encoder job of this request, not from the cache.
     encoded: bool,
+    /// The encoder that has to make `features` from `raw`: this image never has patches (external_vision.rs).
+    external: Option<&'static ExternalVision>,
     /// DS41_IMAGE_* from the last submit.
     pub result: u32,
+    /// ABI v7 DiskImageSpool batch handle & file generation bound for Spool submission.
+    pub spool_batch_handle: u64,
+    pub spool_file_gen: u64,
     _host_reservation: VisionHostReservation,
 }
 
@@ -493,7 +556,7 @@ impl PreparedImage {
         std::mem::size_of_val(self.patches_f32.as_slice()) + self.raw.bytes.len() + rows.sum::<usize>()
     }
 
-    fn grid(&self) -> Grid {
+    pub(crate) fn grid(&self) -> Grid {
         Grid {
             n_vit_h: self.n_vit_h,
             n_vit_w: self.n_vit_w,
@@ -513,14 +576,114 @@ impl PreparedImage {
             span_tokens: g.span_tokens,
             span_start: 0,
             source_id,
+            identity_sha256: None,
             features,
             features_out: None,
             raw: KeptFile::new(raw)?,
             withhold_patches: false,
             encoded: false,
+            external: None,
             result: 0,
+            spool_batch_handle: 0,
+            spool_file_gen: 0,
             _host_reservation: VisionHostReservation::try_reserve(0)?,
         })
+    }
+
+    /// Deferred external image for Spool/streaming mode: reserves ONLY raw file bytes via `KeptFile`
+    /// (zero native patch slab reservation).
+    pub(crate) fn deferred_external(grid: Grid, id: SourceId, raw: Vec<u8>) -> Result<Self, String> {
+        let mut img = Self::from_grid(grid, id, None, raw)?;
+        img.external = external_vision::global();
+        Ok(img)
+    }
+
+    /// Dimension-only prepared image for `count_tokens`: holds zero raw bytes and consumes zero
+    /// host memory reservation.
+    pub(crate) fn dimension_only(grid: Grid, id: SourceId) -> Result<Self, String> {
+        Self::from_grid(grid, id, None, Vec::new())
+    }
+
+    /// Attach external features while RETAINING `self.raw` until `DS41_OK` so a generation
+    /// rekey or concurrent eviction can reconstruct/re-encode cleanly without losing pixels.
+    #[cfg(test)]
+    pub(crate) fn attach_external(&mut self, buf: Arc<FeatureBuf>) {
+        self.features = Some(buf);
+    }
+
+    pub fn raw_bytes(&self) -> &[u8] {
+        &self.raw.bytes
+    }
+
+    pub fn release_raw(&mut self) {
+        self.raw = KeptFile::none();
+        self._host_reservation = VisionHostReservation::zero();
+    }
+
+    pub fn reset_for_rekey(&mut self, new_source_id: SourceId) {
+        self.source_id = new_source_id;
+        self.identity_sha256 = None;
+        self.features = None;
+        self.features_out = None;
+        self.spool_batch_handle = 0;
+        self.spool_file_gen = 0;
+        self.result = 0;
+    }
+
+    pub fn set_spool_pin(&mut self, batch_handle: u64, file_gen: u64) {
+        self.spool_batch_handle = batch_handle;
+        self.spool_file_gen = file_gen;
+    }
+
+    pub fn clear_spool_pin(&mut self) {
+        self.spool_batch_handle = 0;
+        self.spool_file_gen = 0;
+    }
+
+    pub fn ffi_ref_spool(&self) -> ffi::Ds41ImageRef {
+        let has_pin = self.spool_batch_handle != 0 && self.spool_file_gen != 0;
+        ffi::Ds41ImageRef {
+            patches_f32: std::ptr::null(),
+            features_bf16: std::ptr::null(),
+            features_out: std::ptr::null_mut(),
+            source_id: self.source_id,
+            n_vit_h: self.n_vit_h,
+            n_vit_w: self.n_vit_w,
+            n_llm_h: self.n_llm_h,
+            n_llm_w: self.n_llm_w,
+            span_start: self.span_start,
+            span_len: self.span_tokens,
+            flags: if has_pin { ffi::DS41_IMAGE_FLAG_SPOOL } else { 0 },
+            result: 0,
+            spool_batch_handle: if has_pin { self.spool_batch_handle } else { 0 },
+            spool_file_gen: if has_pin { self.spool_file_gen } else { 0 },
+        }
+    }
+
+    /// Lightweight descriptor reconstructed from a `Ds41ImageRef` for crossing the
+    /// `EngineDriver` submission queue without duplicating pixel buffers.
+    pub fn from_spool_ref(r: &ffi::Ds41ImageRef) -> Self {
+        Self {
+            patches_f32: Vec::new(),
+            n_vit_h: r.n_vit_h,
+            n_vit_w: r.n_vit_w,
+            n_llm_h: r.n_llm_h,
+            n_llm_w: r.n_llm_w,
+            span_tokens: r.span_len,
+            span_start: r.span_start,
+            source_id: r.source_id,
+            identity_sha256: None,
+            features: None,
+            features_out: None,
+            raw: KeptFile::none(),
+            withhold_patches: true,
+            encoded: false,
+            external: external_vision::global(),
+            result: r.result,
+            spool_batch_handle: r.spool_batch_handle,
+            spool_file_gen: r.spool_file_gen,
+            _host_reservation: VisionHostReservation::zero(),
+        }
     }
 
     pub fn prepare_submit(&mut self, cache: &FeatureCache, jobs: bool) {
@@ -599,8 +762,13 @@ impl PreparedImage {
             } else {
                 self.patches_f32.as_ptr()
             },
-            // Left out while `raw` waits: so the engine asks for the pixels, unless the prefix holds the image.
-            features_bf16: self.features.as_ref().filter(|_| self.raw.bytes.is_empty() || !self.patches_f32.is_empty()).map_or(std::ptr::null(), |f| f.as_ptr()),
+            // Native verify mode withholds features while `raw` waits for deferred pixel comparison.
+            // External images retain `raw` for Spool generation rekey but still expose L1 `features_bf16`.
+            features_bf16: self
+                .features
+                .as_ref()
+                .filter(|_| self.external.is_some() || self.raw.bytes.is_empty() || !self.patches_f32.is_empty())
+                .map_or(std::ptr::null(), |f| f.as_ptr()),
             features_out: self.features_out.as_mut().map_or(std::ptr::null_mut(), FeatureBuf::as_mut_ptr),
             source_id: self.source_id,
             n_vit_h: self.n_vit_h,
@@ -611,6 +779,8 @@ impl PreparedImage {
             span_len: self.span_tokens,
             flags: if verify && self.features.is_some() { ffi::DS41_IMAGE_FLAG_VERIFY } else { 0 },
             result: 0,
+            spool_batch_handle: 0,
+            spool_file_gen: 0,
         }
     }
 }
@@ -623,16 +793,38 @@ pub struct Preparing<'a> {
     /// What the request holds, without files and pixels.
     bytes: Cell<usize>,
     rooms: RefCell<Vec<VisionHostReservation>>,
+    /// The first image that is left out and the one after the last (`leave_out`), and how many the request had so far.
+    left_out: Cell<(usize, usize)>,
+    seen: Cell<usize>,
 }
+
+/// What the model reads in the place of an image that is left out.
+pub const LEFT_OUT: &str = "[图已省略]";
 
 impl<'a> Preparing<'a> {
     pub fn new(disconnected: &'a dyn Fn() -> bool, bytes: usize) -> Self {
-        Self { disconnected, bytes: Cell::new(bytes), rooms: RefCell::default() }
+        Self { disconnected, bytes: Cell::new(bytes), rooms: RefCell::default(), left_out: Cell::default(), seen: Cell::default() }
     }
 
     /// The request has `bytes` more now, for example a message for the prompt.
     pub fn holds(&self, bytes: usize) {
         self.bytes.set(self.bytes.get().saturating_add(bytes));
+    }
+
+    /// The request has this many images. If that is more than the engine takes, the first 16 stay and the next ones are left
+    /// out, 32 at a time: so the prompts of many turns begin the same, and the engine finds their prefix again.
+    pub fn leave_out(&self, images: usize) {
+        use crate::xs_contract::{IMG_BATCH_B, IMG_MAX_H, IMG_PIN_P};
+        let n = (images.saturating_sub(IMG_MAX_H).div_ceil(IMG_BATCH_B) * IMG_BATCH_B).min(images.saturating_sub(IMG_PIN_P));
+        self.left_out.set((IMG_PIN_P, IMG_PIN_P + n));
+        crate::xs_contract::set_images_omitted(n);
+    }
+
+    /// Is the next image one of those that are left out?
+    pub fn leaves_out_next(&self) -> bool {
+        let at = self.seen.replace(self.seen.get() + 1);
+        let (from, to) = self.left_out.get();
+        (from..to).contains(&at)
     }
 
     /// Before every step that takes time.
@@ -663,6 +855,35 @@ impl<'a> Preparing<'a> {
 /// Resolve a file in base64 to an image: cached features, a deferred decode for an image of an earlier
 /// admitted request, or a full decode, unless the client is gone.
 pub fn resolve_image_until(base64: &str, cache: &FeatureCache, request: &Preparing) -> Result<PreparedImage, String> {
+    resolve_image_for_mode(base64, cache, request, false, false)
+}
+
+/// Mode-aware image resolution:
+/// - In `external_spool` `count_tokens` (`count_only && img_spool`), decodes base64 transiently under
+///   `LOOKS`, parses header dimensions only, drops raw bytes immediately, and returns a zero-byte
+///   `PreparedImage::dimension_only` (zero `KeptFile` reservation, zero L1 `Arc<FeatureBuf>`, zero RPCs).
+/// - In `external_spool` normal mode (`img_spool`), never eagerly clones/pins an L1 `Arc<FeatureBuf>`
+///   on `PreparedImage`; Phase A fetches L1 into a loop-local handle only when DiskImageSpool assigns
+///   `WRITER_OWNED` and drops it immediately after `spool_commit_key`.
+pub fn resolve_image_for_mode(
+    base64: &str,
+    cache: &FeatureCache,
+    request: &Preparing,
+    img_spool: bool,
+    count_only: bool,
+) -> Result<PreparedImage, String> {
+    if count_only && img_spool {
+        let look = request.place(&LOOKS)?;
+        let raw = look.file(base64)?;
+        let (w, h) = image_head::dimensions(&raw)?;
+        let grid = plan_image_grid_1214(w, h)?.grid();
+        drop(raw);
+        drop(look);
+        return PreparedImage::dimension_only(grid, [0; 32]);
+    }
+    if let Some(client) = external_vision::global() {
+        return resolve_external_for_mode(base64, client, cache, request, img_spool);
+    }
     if !cache.is_active() {
         let decoder = request.place(&DECODERS)?;
         return prepare_image_from_bytes_with_permit(decoder.file(base64)?, decoder);
@@ -695,6 +916,78 @@ pub fn resolve_image_until(base64: &str, cache: &FeatureCache, request: &Prepari
             Ok(img)
         }
     }
+}
+
+/// The same for an external encoder: only the size of the image is read here. The encoder gets the file when the engine asks
+/// for the image, so not for one in the reused prefix, and not to count tokens.
+#[cfg(test)]
+pub fn resolve_external(
+    base64: &str,
+    client: &'static ExternalVision,
+    cache: &FeatureCache,
+    request: &Preparing,
+) -> Result<PreparedImage, String> {
+    resolve_external_for_mode(base64, client, cache, request, false)
+}
+
+pub fn resolve_external_for_mode(
+    base64: &str,
+    client: &'static ExternalVision,
+    cache: &FeatureCache,
+    request: &Preparing,
+    img_spool: bool,
+) -> Result<PreparedImage, String> {
+    let look = request.place(&LOOKS)?;
+    let raw = look.file(base64)?;
+    let (id, ident_sha) = external_vision::source_id_with_identity(client, &raw);
+    let (grid, features) = match cache.lookup(&id) {
+        // In external_spool mode, drop the transient L1 Arc immediately: never pin L1 buffers
+        // across request parsing, queuing, prefix-hits, disk-hits, or duplicate images.
+        Lookup::Hit(grid, _) if img_spool => (grid, None),
+        Lookup::Hit(grid, features) => (grid, Some(features)),
+        Lookup::Known(grid) => (grid, None),
+        Lookup::Unknown => {
+            let (w, h) = image_head::dimensions(&raw)?;
+            (plan_image_grid_1214(w, h)?.grid(), None)
+        }
+    };
+    // Retain `raw` even on L1 cache hit until submission succeeds (DS41_OK) so external_spool
+    // can rekey/re-encode cleanly if the encoder identity advances mid-flight.
+    let mut img = PreparedImage::from_grid(grid, id, features, raw)?;
+    img.identity_sha256 = ident_sha;
+    img.external = Some(client);
+    Ok(img)
+}
+
+/// An image for the external encoder.
+#[derive(Clone, Copy)]
+pub struct Picture<'a> {
+    pub raw: &'a [u8],
+    pub grid: Grid,
+    pub source_id: SourceId,
+}
+
+/// Gets the rows of the images that the engine asked for. What is returned has to stay until the engine took them.
+fn encode_outside(
+    client: &ExternalVision,
+    cache: &FeatureCache,
+    images: &mut [PreparedImage],
+    deadline: Option<std::time::Instant>,
+    disconnected: &dyn Fn() -> bool,
+) -> Result<VisionHostReservation, SubmitResolveError> {
+    let asked: Vec<&mut PreparedImage> = images.iter_mut().filter(|i| i.result == ffi::DS41_IMAGE_NEEDED).collect();
+    let mut pictures: Vec<Picture> =
+        asked.iter().map(|i| Picture { raw: &i.raw.bytes, grid: i.grid(), source_id: i.source_id }).collect();
+    let (rows, room) = external_vision::provide(client, &mut pictures, deadline, disconnected)?;
+    let ids: Vec<SourceId> = pictures.iter().map(|p| p.source_id).collect();
+    for ((img, rows), id) in asked.into_iter().zip(rows).zip(ids) {
+        img.source_id = id;
+        img.raw = KeptFile::none();
+        cache.admit_shared(id, img.grid(), Some(Arc::clone(&rows)));
+        img.features = Some(rows);
+        img.encoded = true;
+    }
+    Ok(room)
 }
 
 /// The size and identity of an image, without rows, pixels or file. Of a new one only the header is read.
@@ -897,6 +1190,7 @@ pub fn submit_resolving_with<T>(
     mut encode: Option<&mut EncodeFn>,
     mut submit: impl FnMut(Vec<i32>, Vec<PreparedImage>) -> (i32, T, Vec<i32>, Vec<PreparedImage>),
 ) -> Result<T, SubmitResolveError> {
+    let mut held = Vec::new();
     let mut attempts = images.len() + 1;
     while attempts > 0 {
         attempts -= 1;
@@ -929,6 +1223,10 @@ pub fn submit_resolving_with<T>(
         }
         if rc != ffi::DS41_ERR_IMAGE_DATA {
             return Err(SubmitResolveError::Engine(rc));
+        }
+        if let Some(client) = images.iter().find_map(|i| i.external) {
+            held.push(encode_outside(client, cache, &mut images, deadline, disconnected)?);
+            continue;
         }
         // Nothing to decode if the images behind the reused prefix are too many.
         new_can_fit(images.iter().filter(|i| i.result != ffi::DS41_IMAGE_SKIPPED)).map_err(SubmitResolveError::Engine)?;
@@ -1145,18 +1443,22 @@ pub fn decode_base64(input: &str) -> Result<Vec<u8>, String> {
     Ok(out)
 }
 
-/// Validate supported image media types (`image/png`, `image/jpeg`, `image/jpg`, `image/webp`).
+/// Validate supported image media types (`image/png`, `image/jpeg`, `image/jpg`, `image/webp`, `image/gif`).
+/// Allocation-free so malformed multi-MiB media types never allocate temporary lowercase copies.
 pub fn is_supported_media_type(mt: &str) -> bool {
-    let norm = mt.trim().to_ascii_lowercase();
-    matches!(norm.as_str(), "image/png" | "image/jpeg" | "image/jpg" | "image/webp")
+    let t = mt.trim();
+    t.eq_ignore_ascii_case("image/png")
+        || t.eq_ignore_ascii_case("image/jpeg")
+        || t.eq_ignore_ascii_case("image/jpg")
+        || image_head::is_webp_or_gif(t)
 }
 
-/// The base64 text in an OpenAI `image_url` string. Strictly allows only `data:image/(png|jpeg|jpg|webp);base64,...`.
+/// The base64 text in an OpenAI `image_url` string. Strictly allows only `data:image/(png|jpeg|jpg|webp|gif);base64,...`.
 pub fn data_url_payload(url: &str) -> Result<&str, String> {
     let trimmed = url.trim();
     if !trimmed.starts_with("data:") {
         return Err(
-            "only inline data:image/(png|jpeg|webp);base64,... URLs are supported (remote/file URLs are disabled)"
+            "only inline data:image/(png|jpeg|webp|gif);base64,... URLs are supported (remote/file URLs are disabled)"
                 .to_string(),
         );
     }
@@ -1168,7 +1470,7 @@ pub fn data_url_payload(url: &str) -> Result<&str, String> {
     let media_type = parts.next().unwrap_or("");
     if !is_supported_media_type(media_type) {
         return Err(format!(
-            "unsupported image media type '{media_type}' (expected image/png, image/jpeg or image/webp)"
+            "unsupported image media type '{media_type}' (expected image/png, image/jpeg, image/webp, or static image/gif)"
         ));
     }
     let has_base64 = parts.any(|p| p.trim().eq_ignore_ascii_case("base64"));
@@ -1178,9 +1480,15 @@ pub fn data_url_payload(url: &str) -> Result<&str, String> {
     Ok(payload)
 }
 
-#[cfg(test)]
 pub fn parse_data_image_url(url: &str) -> Result<Vec<u8>, String> {
     decode_base64(data_url_payload(url)?)
+}
+
+#[allow(unused_imports)]
+pub use crate::image_head::parse_static_webp_dimensions;
+
+pub(crate) fn image_dimensions(raw: &[u8]) -> Result<(u32, u32), String> {
+    image_head::dimensions(raw)
 }
 
 /// Check PNG or JPEG magic bytes before invoking the C decoder.
@@ -1213,13 +1521,41 @@ fn jpeg_segment_len(raw: &[u8], i: usize) -> Option<usize> {
     Some(usize::from(u16::from_be_bytes([*raw.get(i + 2)?, *raw.get(i + 3)?])))
 }
 
-/// Width and height of PNG/JPEG/WebP bytes, within the limits. Only the header is read.
+/// Raw PNG/JPEG header dimensions (positive width and height). Callers apply their own mode limits:
+/// `image_head::dimensions` enforces the external encoder's 32,768 / 100 MP ceiling, whereas `image_size`
+/// enforces native ViT's 16,384 / 32 MP ceiling.
+pub fn png_or_jpeg_dimensions(raw: &[u8]) -> Result<(u32, u32), String> {
+    if raw.is_empty() {
+        return Err("empty image data".to_string());
+    }
+    if raw.len() > MAX_RAW_IMAGE_BYTES || raw.len() > i32::MAX as usize {
+        return Err("image payload too large".to_string());
+    }
+    if !has_valid_png_or_jpeg_magic(raw) {
+        return Err("image bytes are neither valid PNG nor valid JPEG".to_string());
+    }
+    let mut w: c_int = 0;
+    let mut h: c_int = 0;
+    let info_ok = unsafe { ds41_img_info(raw.as_ptr(), raw.len() as c_int, &mut w, &mut h, 2 * 1024 * 1024) };
+    if info_ok == 0 || w <= 0 || h <= 0 {
+        if jpeg_channels(raw) == Some(4) {
+            return Err("JPEG with four colour channels (CMYK) is not supported, save the picture as RGB".to_string());
+        }
+        return Err("failed to parse PNG/JPEG header".to_string());
+    }
+    Ok((w as u32, h as u32))
+}
+
+/// Width and height of PNG/JPEG/WebP bytes, within native ViT limits (16,384 dim / 32 MP). Only the header is read.
 fn image_size(raw: &[u8]) -> Result<(u32, u32), String> {
     if raw.is_empty() {
         return Err("empty image data".to_string());
     }
     if raw.len() > MAX_RAW_IMAGE_BYTES || raw.len() > i32::MAX as usize {
         return Err("image payload too large".to_string());
+    }
+    if image_head::is_gif_magic(raw) {
+        return Err("GIF decoding requires external vision backend".to_string());
     }
     let webp = is_webp_magic(raw);
     if !webp && !has_valid_png_or_jpeg_magic(raw) {
@@ -1693,12 +2029,16 @@ fn prepare_image_from_bytes_until(
         span_tokens: plan.span_tokens,
         span_start: 0,
         source_id: [0u8; 32],
+        identity_sha256: None,
         features: None,
         features_out: None,
         raw: KeptFile::none(),
         withhold_patches: false,
         encoded: false,
+        external: None,
         result: 0,
+        spool_batch_handle: 0,
+        spool_file_gen: 0,
         _host_reservation: host_reservation,
     })
 }
@@ -1729,12 +2069,16 @@ fn prepare_image_from_bytes_with_permit(raw: Vec<u8>, decode_permit: DecodePermi
         span_tokens: plan.span_tokens,
         span_start: 0,
         source_id: [0u8; 32],
+        identity_sha256: None,
         features: None,
         features_out: None,
         raw: KeptFile::none(),
         withhold_patches: false,
         encoded: false,
+        external: None,
         result: 0,
+        spool_batch_handle: 0,
+        spool_file_gen: 0,
         _host_reservation: host_reservation,
     })
 }
@@ -1801,15 +2145,16 @@ mod tests {
     fn webp_media_types_and_data_urls() {
         assert!(is_supported_media_type("image/webp"));
         assert!(is_supported_media_type(" IMAGE/WEBP "));
+        assert!(is_supported_media_type("image/gif"));
         assert!(!is_supported_media_type("image/webp2"));
-        assert!(!is_supported_media_type("image/gif"));
+        assert!(!is_supported_media_type("image/bmp"));
         let b64 = crate::tests::webp_lossless_base64();
         let raw = parse_data_image_url(&format!("data:image/webp;base64,{b64}")).expect("webp data URL");
         assert_eq!(&raw[..4], b"RIFF");
         assert_eq!(&raw[8..12], b"WEBP");
         // The rejection of an unsupported type names the formats now accepted.
-        let err = parse_data_image_url(&format!("data:image/gif;base64,{b64}")).unwrap_err();
-        assert_eq!(err, "unsupported image media type 'image/gif' (expected image/png, image/jpeg or image/webp)");
+        let err = parse_data_image_url(&format!("data:image/bmp;base64,{b64}")).unwrap_err();
+        assert_eq!(err, "unsupported image media type 'image/bmp' (expected image/png, image/jpeg, image/webp, or static image/gif)");
         assert!(parse_data_image_url("data:image/webp,notbase64").is_err());
     }
 
@@ -2049,12 +2394,16 @@ mod tests {
             span_tokens: 4,
             span_start: 0,
             source_id: [1u8; 32],
+            identity_sha256: None,
             features: None,
             features_out: None,
             raw: KeptFile::new(vec![0u8; 16]).unwrap(), // intentionally invalid image bytes: must NOT be decoded once expired/disconnected!
             withhold_patches: false,
             encoded: false,
+            external: None,
             result: ffi::DS41_IMAGE_NEEDED,
+            spool_batch_handle: 0,
+            spool_file_gen: 0,
             _host_reservation: VisionHostReservation::try_reserve(0).unwrap(),
         };
 

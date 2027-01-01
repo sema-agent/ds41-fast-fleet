@@ -130,12 +130,14 @@ static std::string write_synthetic_glp_v3_file(const std::string& tag, float alp
 
 static void test_abi_and_flag_resolution() {
     // 1. Backwards-compatible C ABI layout check
-    static_assert(DS41_ABI_VERSION == 6u, "a new ABI version needs a line in ds41_fast.h, and the same number in front/src/ffi.rs");
-    static_assert(sizeof(ds41_submit_opts_t) == 16u, "ds41_submit_opts_t size must remain 16");
+    static_assert(DS41_ABI_VERSION == 7u, "a new ABI version needs a line in ds41_fast.h, and the same number in front/src/ffi.rs");
+    static_assert(sizeof(ds41_submit_opts_t) == 24u, "ds41_submit_opts_t size must remain 24");
     static_assert(offsetof(ds41_submit_opts_t, cache_salt_hash) == 0u, "");
     static_assert(offsetof(ds41_submit_opts_t, ignore_eos) == 8u, "");
     static_assert(offsetof(ds41_submit_opts_t, flags) == 9u, "");
-    static_assert(offsetof(ds41_submit_opts_t, vision_host_mib) == 10u, "");
+    static_assert(offsetof(ds41_submit_opts_t, vision_mode) == 10u, "");
+    static_assert(offsetof(ds41_submit_opts_t, min_p) == 12u, "");
+    static_assert(offsetof(ds41_submit_opts_t, vision_host_mib) == 16u, "");
     static_assert((DS41_CAP_PER_REQ_GLP & (DS41_CAP_PER_REQ_GLP - 1ULL)) == 0ULL, "power of two");
 
     // 2. resolve_request_glp: stock engine (no --glp loaded)

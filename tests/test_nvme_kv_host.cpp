@@ -213,8 +213,11 @@ static void test_round_trip_and_restart() {
         auto bigger = sc;
         bigger.file_bytes += kBlockBytes;
         Tier v;
-        CHECK(v.up(bigger, id_of(1)) && v.fresh == "file size changed" && v.store->count() == 0);
+        CHECK(v.up(bigger, id_of(1)) && v.fresh.empty() && v.store->count() == 1);
         v.down();
+        Tier w; // smaller again: emptied
+        CHECK(w.up(sc, id_of(1)) && w.fresh == "file size changed" && w.store->count() == 0);
+        w.down();
     }
 }
 

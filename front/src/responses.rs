@@ -52,11 +52,6 @@ fn error(status: &str, kind: &str, param: Option<&str>, code: Option<&str>, mess
     if status.starts_with("503") { crate::try_again(status, &body) } else { http_json_error(status, &body) }
 }
 
-fn error_retry_after(status: &str, kind: &str, param: Option<&str>, code: Option<&str>, message: &str, secs: u32) -> String {
-    let body = error_body(kind, param, code, message);
-    crate::try_again_after(status, &body, secs)
-}
-
 fn invalid(param: &str, message: &str) -> String {
     error("400 Bad Request", "invalid_request_error", Some(param), Some("invalid_value"), message)
 }
@@ -128,8 +123,10 @@ struct Request {
     tool_choice: JsonVal,
     text_format: JsonVal,
     compiled_schema: Option<CompiledSchema>,
-    requested_model: Option<String>,
+    raw_model: Option<JsonVal>,
+    custom_params: Option<JsonVal>,
     resolved_model: String,
+    effective_lambda: f64,
     ignored: Vec<String>,
     advisory: Vec<String>,
 }
@@ -192,21 +189,31 @@ fn parse_request(root: JsonVal, store_enabled: bool) -> Result<Request, String> 
         tool_choice: s("auto"),
         text_format: obj([("type", s("text"))]),
         compiled_schema: None,
-        requested_model: None,
+        raw_model: None,
+        custom_params: None,
         resolved_model: MODEL.to_string(),
+        effective_lambda: 0.0,
         ignored: Vec::new(),
         advisory: Vec::new(),
     };
     let mut chat: Vec<(String, JsonVal)> = Vec::new();
     for (key, value) in entries {
+        match key.as_str() {
+            "model" => {
+                r.raw_model = if matches!(value, JsonVal::Null) { None } else { Some(value) };
+                continue;
+            }
+            "custom_params" => {
+                r.custom_params = if matches!(value, JsonVal::Null) { None } else { Some(value) };
+                continue;
+            }
+            _ => {}
+        }
         if matches!(value, JsonVal::Null) {
             continue;
         }
         let no = |message: &str| Err(unsupported(&key, message));
         match key.as_str() {
-            "model" => {
-                r.requested_model = Some(want_str(&key, value)?);
-            }
             "input" => {
                 r.input = match value {
                     JsonVal::Str(text) => {
@@ -570,6 +577,7 @@ struct Conversation<'a> {
     /// In the order of the prompt, once all messages are there.
     images: Vec<vision::PreparedImage>,
     vision_enabled: bool,
+    img_spool: bool,
     preparing: &'a vision::Preparing<'a>,
     /// The last message is an assistant turn that following assistant items extend.
     open_turn: bool,
@@ -618,10 +626,19 @@ impl<'a> Conversation<'a> {
                     };
                     self.ignored_detail |= field(part, "detail").is_some_and(|d| d.as_str() != Some("auto"));
                     // Same limits and errors as the chat API.
-                    let image = crate::add_image(self.vision_enabled, &mut self.files, || vision::data_url_payload(url));
-                    blocks.push(image.map_err(|e| invalid(&path, &e))?);
-                    self.preparing.holds(size_of::<String>() + path.capacity());
-                    self.paths.push(path);
+                    let image = crate::add_image(
+                        self.vision_enabled,
+                        self.img_spool,
+                        &mut self.files,
+                        self.preparing,
+                        || vision::data_url_payload(url),
+                    )
+                    .map_err(|e| invalid(&path, &e))?;
+                    if matches!(image, ContentBlock::Image(_)) {
+                        self.preparing.holds(size_of::<String>() + path.capacity());
+                        self.paths.push(path);
+                    }
+                    blocks.push(image);
                 }
                 "input_image" => return Err(unsupported(&path, "Images are only supported in user messages and tool outputs")),
                 kind => return Err(unsupported(&path, &format!("Content type '{kind}' is not supported"))),
@@ -728,11 +745,26 @@ fn reasoning_text(item: &JsonVal, path: &str) -> Result<String, String> {
 }
 
 /// Render the conversation. `known` is the number of leading items that come from the store.
+/// Counts ONLY `"input_image"` parts that `Conversation::item` / `Conversation::content` actually
+/// consume (user messages' `content` array and tool-output items' `output` array, with no descent
+/// into reasoning or unknown extension structures).
+fn count_responses_item_images(item: &JsonVal) -> usize {
+    let parts = match item_type(item) {
+        "message" if str_field(item, "role") == Some("user") => item.get("content"),
+        kind if is_output(kind) => item.get("output"),
+        _ => None,
+    };
+    parts
+        .and_then(JsonVal::as_arr)
+        .map_or(0, |arr| arr.iter().filter(|p| str_field(p, "type") == Some("input_image")).count())
+}
+
 fn build_conversation<'a>(
     items: Vec<&'a JsonVal>,
     known: usize,
     r: &Request,
     vision_enabled: bool,
+    img_spool: bool,
     preparing: &'a vision::Preparing<'a>,
 ) -> Result<Conversation<'a>, String> {
     let path = |i: usize| {
@@ -748,12 +780,16 @@ fn build_conversation<'a>(
         ));
     }
     check_tool_outputs(&items, &path)?;
+    if img_spool || crate::external_vision::global().is_some() {
+        preparing.leave_out(items.iter().map(|item| count_responses_item_images(item)).sum());
+    }
     let mut c = Conversation {
         messages: Vec::new(),
         files: Vec::new(),
         paths: Vec::new(),
         images: Vec::new(),
         vision_enabled,
+        img_spool,
         preparing,
         open_turn: false,
         ignored_detail: false,
@@ -790,9 +826,13 @@ fn build_conversation<'a>(
     let order = image_order(&c.messages);
     let files: Vec<_> = order.iter().map(|&i| c.files[i]).collect();
     // Same decoder and errors as the chat API.
-    c.images = vision::prepare_images(&files, crate::vision_cache::global(), preparing).map_err(|(i, e)| {
+    c.images = vision::prepare_images_for_mode(&files, crate::vision_cache::global(), preparing, img_spool, false).map_err(|(i, e)| {
         let path = &c.paths[order[i]];
-        if vision::is_overload(&e) { error("503 Service Unavailable", "server_error", Some(path), None, &e) } else { invalid(path, &e) }
+        if vision::is_overload(&e) {
+            error("503 Service Unavailable", "server_error", Some(path), Some("server_busy"), &e)
+        } else {
+            invalid(path, &e)
+        }
     })?;
     Ok(c)
 }
@@ -856,7 +896,8 @@ impl Envelope {
         let list = |v: &[String]| v.iter().map(|x| js(x)).collect::<Vec<_>>().join(",");
         let (error, incomplete) = match &status {
             Status::Failed(code, message) => (format!("{{\"code\":{},\"message\":{}}}", js(code), js(message)), "null"),
-            Status::Incomplete => ("null".to_string(), "{\"reason\":\"max_output_tokens\"}"),
+            Status::Incomplete(crate::loop_guard::REASON) => ("null".to_string(), "{\"reason\":\"repetition_guard\"}"),
+            Status::Incomplete(_) => ("null".to_string(), "{\"reason\":\"max_output_tokens\"}"),
             _ => ("null".to_string(), "null"),
         };
         let completed_at = match status {
@@ -887,7 +928,8 @@ impl Envelope {
 enum Status {
     InProgress,
     Completed,
-    Incomplete,
+    /// Why, as in `incomplete_details`.
+    Incomplete(&'static str),
     Failed(&'static str, String),
 }
 
@@ -896,7 +938,7 @@ impl Status {
         match self {
             Status::InProgress => "in_progress",
             Status::Completed => "completed",
-            Status::Incomplete => "incomplete",
+            Status::Incomplete(_) => "incomplete",
             Status::Failed(_, _) => "failed",
         }
     }
@@ -1230,6 +1272,7 @@ impl Output {
 
 struct Prepared {
     request: Request,
+    resolved_model: crate::ResolvedModel,
     params: ffi::Ds41ReqParams,
     history: History,
     prompt: Vec<i32>,
@@ -1242,9 +1285,11 @@ struct Prepared {
 
 fn prepare(
     root: JsonVal,
+    catalog: &crate::ModelCatalog,
     store: &ResponseStore,
     tokenizer: &BpeTokenizer1214,
     vision_enabled: bool,
+    img_spool: bool,
     token_filters: bool,
     max_model_len: usize,
     disconnected: &dyn Fn() -> bool,
@@ -1254,6 +1299,30 @@ fn prepare(
     let twice = root.other_fields(&["input", "instructions"]).map(heap_bytes).sum::<usize>();
     let preparing = vision::Preparing::new(disconnected, heap_bytes(&root) + twice);
     let mut request = parse_request(root, store.enabled())?;
+    let resolved_model = if catalog.rdp || catalog.strict {
+        crate::rdp::resolve_model(catalog, request.raw_model.as_ref(), request.custom_params.as_ref(), false)?
+    } else {
+        let _ = crate::rdp::parse_openai_rdp_lambda(catalog, request.custom_params.as_ref())?;
+        let req_str = match &request.raw_model {
+            None => None,
+            Some(JsonVal::Str(s)) => Some(crate::rdp::py_strip(s)),
+            Some(_) => return Err(invalid("model", "Expected a string")),
+        };
+        if req_str.is_some_and(str::is_empty) {
+            return Err(invalid("model", "model must be a non-empty string"));
+        }
+        if req_str.is_some_and(|s| s.strip_suffix(crate::rdp::ALIAS).unwrap_or(s).len() > crate::rdp::MAX_MODEL_NAME_BYTES) {
+            return Err(invalid("model", "model name is too long"));
+        }
+        if req_str.is_some_and(|s| s.ends_with(crate::rdp::ALIAS)) {
+            return Err(error("400 Bad Request", "invalid_request_error", Some("model"), Some("rdp_disabled"), "RDP is disabled"));
+        }
+        catalog
+            .resolve(req_str)
+            .map_err(|msg| error("404 Not Found", "invalid_request_error", Some("model"), Some("model_not_found"), &msg))?
+    };
+    request.resolved_model = resolved_model.model_id.clone();
+    request.effective_lambda = resolved_model.effective_lambda();
     let req_id = crate::NEXT_REQ_ID.fetch_add(1, Ordering::Relaxed);
     let mut params = crate::parse_chat_req_params(&request.chat, req_id)?;
     crate::check_token_filters(token_filters, &params, &mut Default::default())?; // the endpoint has no min_p
@@ -1262,27 +1331,51 @@ fn prepare(
     // An earlier conversation needs a byte: it may leave the store meanwhile and counts in full then (`History::release`),
     // so none is taken while the waiting requests already hold more than the limit.
     let kept = vision::reserve_kept(new.max(usize::from(request.previous.is_some())))
-        .map_err(|e| error("503 Service Unavailable", "server_error", Some("input"), None, &e))?;
+        .map_err(|e| crate::http_503_server_busy(&e))?;
     // The tools are there twice, as they came and in chat form. A new image may wait for its decoder below.
     let kept_fields = vision::reserve_kept(above_free_part(request.own_bytes()) + above_free_part(heap_bytes(&request.chat)))
-        .map_err(|e| error("503 Service Unavailable", "server_error", None, None, &e))?;
+        .map_err(|e| crate::http_503_server_busy(&e))?;
     let history = match &request.previous {
         None => History::default(),
-        Some(id) => store.history(id).ok_or_else(|| {
-            error(
-                "400 Bad Request",
-                "invalid_request_error",
-                Some("previous_response_id"),
-                Some("previous_response_not_found"),
-                &format!("Previous response with id '{id}' not found."),
-            )
-        })?,
+        Some(id) => {
+            let Some((h, lam_opt)) = store.history_with_steering(id) else {
+                return Err(error(
+                    "400 Bad Request",
+                    "invalid_request_error",
+                    Some("previous_response_id"),
+                    Some("previous_response_not_found"),
+                    &format!("Previous response with id '{id}' not found."),
+                ));
+            };
+            let Some(prev_lam) = lam_opt else {
+                return Err(error(
+                    "400 Bad Request",
+                    "invalid_request_error",
+                    Some("previous_response_id"),
+                    Some("previous_response_not_found"),
+                    &format!("RDP steering metadata for previous response '{id}' is unavailable."),
+                ));
+            };
+            if prev_lam != request.effective_lambda {
+                return Err(error(
+                    "400 Bad Request",
+                    "invalid_request_error",
+                    Some("previous_response_id"),
+                    Some("invalid_value"),
+                    &format!(
+                        "Cannot change RDP steering (rdp_lambda={prev_lam} vs {}) on previous_response_id continuation",
+                        request.effective_lambda
+                    ),
+                ));
+            }
+            h
+        }
     };
     let mut items = history.items();
     let known = items.len();
     items.extend(request.input.iter());
     preparing.holds(items.capacity() * size_of::<&JsonVal>());
-    let Conversation { messages, mut images, ignored_detail, .. } = build_conversation(items, known, &request, vision_enabled, &preparing)?;
+    let Conversation { messages, mut images, ignored_detail, .. } = build_conversation(items, known, &request, vision_enabled, img_spool, &preparing)?;
     drop(preparing);
     if ignored_detail {
         request.ignored.push("input_image.detail".to_string());
@@ -1290,6 +1383,9 @@ fn prepare(
     let encoded = encode_normalized(&messages, params.thinking_mode != 0, params.reasoning_effort as u32)
         .map_err(|e| invalid("input", &e))?;
     params.thinking_mode = u8::from(encoded.opens_thinking());
+    if let Some(resp) = crate::body_budget::prompt_too_long(&encoded, false) {
+        return Err(resp);
+    }
     let prompt = if images.is_empty() {
         tokenizer.encode_prompt(&encoded)
     } else {
@@ -1306,10 +1402,13 @@ fn prepare(
         return Err(error("400 Bad Request", "invalid_request_error", Some("input"), Some("context_length_exceeded"), &message));
     }
     params.max_tokens = params.max_tokens.min(remaining.min(i32::MAX as usize) as i32);
-    Ok(Prepared { request, params, history, prompt, images, kept, kept_fields })
+    Ok(Prepared { request, resolved_model, params, history, prompt, images, kept, kept_fields })
 }
 
-fn submit_error(rc: i32) -> String {
+pub(crate) fn submit_error(rc: i32) -> String {
+    if let Some(answer) = crate::external_vision::refused(rc, false) {
+        return answer;
+    }
     if let Some(text) = crate::vision::never_fit_text(rc) {
         return error("400 Bad Request", "invalid_request_error", None, None, &text);
     }
@@ -1318,14 +1417,7 @@ fn submit_error(rc: i32) -> String {
             error("400 Bad Request", "invalid_request_error", None, None, "The engine rejected the request parameters")
         }
         ffi::DS41_ERR_ADMISSION | ffi::DS41_ERR_OOM_FLOOR => {
-            error_retry_after(
-                "503 Service Unavailable",
-                "server_error",
-                None,
-                Some("server_is_overloaded"),
-                crate::refused_text(rc, "Engine busy or admission rejected"),
-                crate::retry_after_secs(rc),
-            )
+            crate::http_503_server_busy(crate::refused_text(rc, "Engine busy or admission rejected"))
         }
         _ => error("500 Internal Server Error", "server_error", None, None, &format!("Engine submit failed (rc={rc})")),
     }
@@ -1349,6 +1441,7 @@ fn generate(
     let keepalive: Option<Duration> = if out.streaming { crate::sse_keepalive_interval() } else { None };
     let mut filter = PostThinkStopFilter::new(thinking, Vec::new());
     let mut parser = StreamingDsmlSseState::new(thinking, has_tools);
+    let mut repeats = crate::loop_guard::StreamLoopTracker::active();
     let (mut pending, mut ids) = (Vec::new(), Vec::new());
     let (mut raw, mut text) = (MarkedText::default(), MarkedText::default());
     let mut events = Vec::new();
@@ -1412,6 +1505,21 @@ fn generate(
                 status = Some(Status::Failed("server_error", "The model produced a malformed tool call".to_string()));
                 break;
             }
+            let last = token.is_finished != 0;
+            let looped = if token.token_id != crate::EOS_TOKEN_ID && !(last && token.finish_reason == 3) {
+                repeats
+                    .watch_step(token.token_id, text.as_str(), parser.in_tool_call(), last)
+                    .is_some()
+            } else if last {
+                repeats.finish_watch(parser.in_tool_call()).is_some()
+            } else {
+                false
+            };
+            if looped {
+                finish = done;
+                status = Some(Status::Incomplete(crate::loop_guard::REASON));
+                break;
+            }
             if let Some(code) = done {
                 finish = Some(code);
                 parser.push(&MarkedText::default(), true, &crate::format_non_string_param_json, &mut events);
@@ -1429,7 +1537,7 @@ fn generate(
                 status = Some(if out.stopped {
                     Status::Completed
                 } else if code != 1 {
-                    Status::Incomplete
+                    Status::Incomplete("max_output_tokens")
                 } else if malformed {
                     Status::Failed("server_error", "The model produced a malformed tool call".to_string())
                 } else {
@@ -1468,13 +1576,10 @@ fn create<B: EngineBackend>(
 ) -> Result<(), String> {
     let budget = Budget::from_request(&root, tokenizer)
         .map_err(|e| invalid(crate::think_budget::FIELD, &e))?;
-    let p = prepare(root, store, tokenizer, backend.vision_enabled(), backend.token_filters(), backend.max_model_len(), disconnected)?;
-    let Prepared { mut request, params, mut history, prompt, images, kept, kept_fields } = p;
-    let resolved_model = backend
-        .model_catalog()
-        .resolve(request.requested_model.as_deref())
-        .map_err(|msg| error("404 Not Found", "invalid_request_error", Some("model"), Some("model_not_found"), &msg))?;
-    request.resolved_model = resolved_model.model_id;
+    let catalog = backend.model_catalog();
+    let p = prepare(root, &catalog, store, tokenizer, backend.vision_enabled(), backend.img_spool_enabled(), backend.token_filters(), backend.max_model_len(), disconnected)?;
+    let Prepared { mut request, resolved_model, params, mut history, prompt, images, kept, kept_fields } = p;
+    let effective_lambda = request.effective_lambda;
     let submit_opts = ffi::Ds41SubmitOpts {
         flags: resolved_model.glp_flag,
         ..Default::default()
@@ -1518,7 +1623,7 @@ fn create<B: EngineBackend>(
     crate::waitlist::also_holds(input + input / 2 + envelope.kept_bytes(&out.custom_tools, &out.namespaced_tools));
     // Held until the end: the last event has the envelope, too.
     let _kept_envelope = kept_fields.resize_kept(above_free_part(envelope.kept_bytes(&out.custom_tools, &out.namespaced_tools)))
-        .map_err(|e| error("503 Service Unavailable", "server_error", None, None, &e))?;
+        .map_err(|e| crate::http_503_server_busy(&e))?;
     let mut stream = match backend.submit_request_full_cancellable(
         &params,
         prompt,
@@ -1534,6 +1639,15 @@ fn create<B: EngineBackend>(
             eprintln!("ds41-serve submit failed: rc={rc} req={} prompt_len={} (responses)", params.request_id, usage.input);
             return Err(submit_error(rc));
         }
+        Err(GenerationError::VisionUnavailable(msg)) => {
+            return Err(crate::external_vision::unavailable(&msg, false));
+        }
+        Err(GenerationError::VisionBadRequest(msg)) => {
+            return Err(error("400 Bad Request", "invalid_request_error", None, Some("invalid_image"), &msg));
+        }
+        Err(ref err @ GenerationError::VisionPrePublishFault(_)) => {
+            return Err(crate::vision_503_response(false, err.code(), &err.message()));
+        }
         Err(other) => {
             return Err(error(
                 "504 Gateway Timeout",
@@ -1544,6 +1658,7 @@ fn create<B: EngineBackend>(
             ));
         }
     };
+    backend.record_request_shape(has_tools, params.top_p < 1.0, params.temperature == 0.0);
     usage.cached = crate::cached_prompt_tokens(stream.prefix(), usage.input);
 
     if out.streaming {
@@ -1567,17 +1682,36 @@ fn create<B: EngineBackend>(
     let status = match result {
         Ok(status) => status,
         Err(GenerationError::Disconnected) => return Ok(()),
+        Err(GenerationError::VisionUnavailable(msg)) if !out.streaming => {
+            return Err(crate::external_vision::unavailable(&msg, false));
+        }
+        Err(GenerationError::VisionBadRequest(msg)) if !out.streaming => {
+            return Err(error("400 Bad Request", "invalid_request_error", None, Some("invalid_image"), &msg));
+        }
+        Err(ref err @ GenerationError::VisionPrePublishFault(_)) if !out.streaming => {
+            return Err(crate::vision_503_response(false, err.code(), &err.message()));
+        }
         Err(e) if !out.streaming => {
             return Err(error("500 Internal Server Error", "server_error", None, Some(e.code()), &e.message()));
         }
         Err(e) => {
             out.close_text("incomplete"); // what was sent so far gets its end, and a place in `output`
-            let code = if matches!(e, GenerationError::GrammarFault) { e.code() } else { "server_error" };
+            let code = if matches!(
+                e,
+                GenerationError::GrammarFault
+                    | GenerationError::VisionPrePublishFault(_)
+                    | GenerationError::VisionUnavailable(_)
+                    | GenerationError::VisionBadRequest(_)
+            ) {
+                e.code()
+            } else {
+                "server_error"
+            };
             Status::Failed(code, e.message())
         }
     };
 
-    let full = if envelope.store && matches!(status, Status::Completed | Status::Incomplete) {
+    let full = if envelope.store && matches!(status, Status::Completed | Status::Incomplete(_)) {
         items.extend(out.items.iter().cloned());
         Some(history.append(items))
     } else {
@@ -1588,7 +1722,7 @@ fn create<B: EngineBackend>(
     let mut body = envelope.render(status.clone(), &out.items, Some(&usage));
     if let Some(full) = full {
         if store.fits(&full, body.len()) {
-            store.insert(&envelope.id, Arc::from(body.as_str()), full);
+            store.insert_with_steering(&envelope.id, Arc::from(body.as_str()), full, effective_lambda);
         } else {
             envelope.store = false;
             envelope.ignored.push("store".to_string());
@@ -1634,6 +1768,7 @@ pub fn serve<B: EngineBackend>(
         ("POST", []) => {
             match crate::parse_body(req) {
                 Ok(root) => create(backend, tokenizer, store, root, writer, disconnected).err(),
+                Err(e) if e.starts_with(crate::body_budget::TOO_MANY_NODES) => Some(crate::body_budget::bad_json(&e, false)),
                 Err(e) => Some(error("400 Bad Request", "invalid_request_error", None, Some("invalid_json"), &format!("Invalid JSON: {e}"))),
             }
         }

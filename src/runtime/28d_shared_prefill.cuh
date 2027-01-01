@@ -202,7 +202,8 @@ const char* Ds41Tp4Runtime::share_reject_reason(const std::vector<SharedPrefillP
     if (pending_force_prefill_class_) return "forced class";
     if (kv_pool_.has_active_fork()) return "fork";
     for (int l = 0; l < kNumLayers; ++l) {
-        if (glp_post_layer_active(l) || glp_hc_fold_layer_active(l)) return "GLP";
+        if (glp_post_layer_active(l) || glp_hc_fold_layer_active(l) ||
+            rdp_attn_layer_active(l) || rdp_ffn_layer_active(l)) return "GLP";
         if (!mhc_onthefly_fp32_ && d_hc_ffn_hilo_[l] == nullptr) return "no split mHC weights";
     }
     int rows = 0;

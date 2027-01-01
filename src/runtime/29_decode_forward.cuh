@@ -110,7 +110,7 @@ bool Ds41Tp4Runtime::run_decode_graph_segment(
         }
         prev_tap_captured = false;
         const bool glp_breaks_fusion =
-            glp_post_layer_active(L) ||
+            glp_post_layer_active(L) || rdp_ffn_layer_active(L) ||
             (L + 1 < seg_end && glp_hc_fold_layer_active(L));
         const LayerWeights* next_lw =
             (!glp_breaks_fusion && L + 1 < seg_end && weights_->has_layer(L + 1) && !is_engram_layer(L + 1))
@@ -1771,6 +1771,7 @@ bool Ds41Tp4Runtime::forward_tokens(
             auto prearmed_bundle = (allow_graph_cache && !decode_graphs_.is_disabled_by_error())
                 ? decode_graphs_.prearm_step(gkey_base)
                 : DecodeGraphCache::PreArmedBundle{};
+            if (d_rdp_audit_rec_ && !rdp_audit_begin(cfg_.start_layer, cfg_.end_layer, {{0, M}}, err_out)) return false;
             auto exec_decode_segment = [&](uint8_t segment, uint8_t cur_engram_bits) -> bool {
                 cudaGraphExec_t exec = nullptr;
                 bool launched_graph = false;
@@ -2038,6 +2039,7 @@ bool Ds41Tp4Runtime::forward_tokens(
             // A batch with more rows than the split path takes ran as a prefill sweep, so its reads end here as they do in the
             // forward below. No read is open after any other batch.
             if (!finish_tp2_prefill_reads(err_out)) return false;
+            if (d_rdp_audit_rec_ && !rdp_audit_end("decode", {{0, M}}, glp_step_active_, err_out)) return false;
             if (do_head && !skip_target_sample_eff && sample_params && M <= lmhead_g16_max_rows_ &&
                 (weights_->world_size() <= 1 || use_graph_ring_argmax) && // then the winners on the GPU are those of all ranks
                 lm_head_path(M, keep_full_logits_graph_ok) == ds41::lmhead_g16::HeadPath::kG16 &&
@@ -3641,6 +3643,18 @@ bool Ds41Tp4Runtime::forward_tokens(
         return false;
     }
 
+    // A CED crop can change the query row plan even within the decoder.
+    // Close the preceding phase before a crop, a new shard layout, or nested decode.
+    int audit_rows = -1, audit_off = -1, audit_layout = -1;
+    bool audit_steered = false;
+    auto finish_audit = [&]() {
+        if (audit_rows < 0) return true;
+        const int rows = audit_rows;
+        audit_rows = -1;
+        const char* phase = ced_active ? (rdp_first_ < 20 ? "ced-encoder" : "ced-decoder") :
+                            (gin.is_prefill ? "prefill" : "decode-eager");
+        return rdp_audit_end(phase, {{0, rows}}, audit_steered, err_out);
+    };
     for (int L = loop_start_layer; L < cfg_.end_layer; ++L) {
         // DS41_PREFILL_SLICE: the uncropped Block-SP encoder owns one contiguous residual shard. When
         // layer L-1 fused layer L's attention preamble, its outputs are live as well.
@@ -3663,6 +3677,7 @@ bool Ds41Tp4Runtime::forward_tokens(
                 live.push_back({d_mhc_rsqrt_ + ro, n * sizeof(float), d_mhc_rsqrt_, sizeof(float)});
             }
             append_prefill_common_live(M, live);
+            if (d_rdp_audit_rec_ && !finish_audit()) return false;
             if (!prefill_slice_point(L, M, live, err_out)) return false;
         }
         bool kv_src_written = (L == 20 && l20_kv_prewritten);
@@ -4017,7 +4032,7 @@ bool Ds41Tp4Runtime::forward_tokens(
         }
 
         bool suppress_next_fusion =
-            glp_post_layer_active(L) ||
+            glp_post_layer_active(L) || rdp_ffn_layer_active(L) ||
             (L + 1 < cfg_.end_layer && glp_hc_fold_layer_active(L)) ||
             // Ping-pong prefill ends after layer 19 and computes the input of layer 20 with
             // unfused BF16 h4_a. The fused layer 19 -> 20 kernel rounds a few elements differently,
@@ -4121,6 +4136,23 @@ bool Ds41Tp4Runtime::forward_tokens(
                 positions[M - 1] + 1 == static_cast<int32_t>(prompt_total_len) && env_l39_prefill_tail_trim(),
             sp_active, !out || out->keep_full_logits || out->h_streams4_bf16_out ||
                 out->h_final_hidden_bf16_out || out->h_local_logits_out);
+        if (d_rdp_audit_rec_) {
+            const int layout = !sp_active ? 0 : sp_cyclic4 ? 2 : 1;
+            const int queries = !cur_M_q ? 0 : !sp_active ? cur_M_q :
+                sp_cyclic4 ? ds41::cyclic4_ced::c4_count(off_q_layer, M, weights_->rank(), sp_ranks()) :
+                             sp_count(cur_M);
+            const auto plan = ds41::rdp::audit_query_plan(cur_M, queries, glp_step_active_);
+            if (plan.rows != audit_rows || plan.steered != audit_steered || audit_off != off_q_layer ||
+                layout != audit_layout || (ced_active && L == 20) || last_moe_only || cur_M_q == 0) {
+                if (!finish_audit() || !rdp_audit_begin(L, L + 1, {{0, plan.rows}}, err_out)) return false;
+                audit_rows = plan.rows;
+                audit_steered = plan.steered;
+                audit_layout = layout;
+                audit_off = off_q_layer;
+                rdp_first_ffn_only_ = last_moe_only;
+            }
+            rdp_end_ = L + 1;
+        }
         last_prefill_diag_.sp_layers += sp_active ? 1 : 0;
         last_prefill_diag_.c4_layers += (sp_active && sp_cyclic4) ? 1 : 0;
         ds41::ced_tail::Rows tail_rows{};
@@ -4159,6 +4191,7 @@ bool Ds41Tp4Runtime::forward_tokens(
     // Also when the layers ended early: a read ahead that failed fails this forward. A shared pass ends its reads itself,
     // the other prompts still use them.
     if (share_part_ == nullptr && !finish_tp2_prefill_reads(err_out)) return false;
+    if (d_rdp_audit_rec_ && !finish_audit()) return false;
     // Each combination of parts says once on rank 0 what its chunk did, every chunk with DS41_PP_PROFILE=2.
     const bool short_first = short_prefill_ && weights_->rank() == 0 && !(short_prefill_said_ >> short_prefill_ & 1);
     if (short_first) short_prefill_said_ |= 1 << short_prefill_;

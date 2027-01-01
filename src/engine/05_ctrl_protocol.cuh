@@ -102,8 +102,14 @@ struct WireNvmeKvCmd {
     uint32_t n_supersede;
     uint32_t reserved;
     uint64_t supersede[kNvmeKvMaxSupersede];
+    uint8_t  vision_meta_sha256[32];
+    uint32_t vision_meta_bytes;
+    uint16_t prov_seg_count;     // segmented provenance entry count (agreed across all 4 ranks)
+    uint8_t  prov_seg_overflow;  // segmented provenance overflow bit (agreed across all 4 ranks)
+    uint8_t  prov_seg_pad;
+    uint8_t  prov_segs_sha256[32]; // canonical SHA-256 commitment over segmented provenance table
 };
-static_assert(sizeof(WireNvmeKvCmd) == 96u && std::is_trivially_copyable<WireNvmeKvCmd>::value);
+static_assert(sizeof(WireNvmeKvCmd) == 168u && std::is_trivially_copyable<WireNvmeKvCmd>::value);
 using WireNvmeKvLive = ds41::nvme_kv::Store::Live;
 static_assert(sizeof(WireNvmeKvLive) == 16u && std::is_trivially_copyable<WireNvmeKvLive>::value);
 

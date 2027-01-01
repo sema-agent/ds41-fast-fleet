@@ -36,26 +36,76 @@ struct DeviceVisionSlab {
         ptr = nullptr;
         nbytes = 0u;
     }
-    bool alloc(size_t bytes, bool* oom_out = nullptr) {
+    // Bounded CUDA event wait guarded by fwd_guard::Scope so a stalled GPU or peer collective
+    // NEVER hangs forever holding engine->mu. Returns false on CUDA error or deadline timeout.
+    static bool sync_cuda_event_bounded(cudaEvent_t ev, const char* kind = "vis_fence") noexcept {
+        if (ev == nullptr) return false;
+        ds41::fwd_guard::Scope scope{kind, 1};
+        uint64_t limit_ms = ds41::fwd_guard::limit_ms(std::getenv("DS41_FWD_DEADLINE_MS"));
+        if (limit_ms == 0u) limit_ms = ds41::fwd_guard::kDefaultLimitMs;
+        if (const char* ov = std::getenv("DS41_VIS_FENCE_TIMEOUT_MS"); ov && ov[0] != '\0') {
+            char* end = nullptr;
+            const unsigned long long v = std::strtoull(ov, &end, 10);
+            if (end && end != ov && *end == '\0' && v > 0ULL && v <= ds41::fwd_guard::kMaxLimitMs) {
+                limit_ms = static_cast<uint64_t>(v);
+            }
+        }
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(limit_ms);
+        for (;;) {
+            const cudaError_t q = cudaEventQuery(ev);
+            if (q == cudaSuccess) return true;
+            if (q != cudaErrorNotReady) return false;
+            if (std::chrono::steady_clock::now() >= deadline) return false;
+            std::this_thread::sleep_for(std::chrono::microseconds(100));
+        }
+    }
+
+    // Safe reallocation: allocates replacement buffer FIRST, synchronizes completion event
+    // `done_ev` BEFORE releasing the old buffer so OOM never drops an active slab.
+    bool ensure_capacity_safe(
+        size_t bytes,
+        cudaEvent_t done_ev = nullptr,
+        bool* oom_out = nullptr,
+        bool* fence_failed_out = nullptr) {
         if (oom_out) *oom_out = false;
+        if (fence_failed_out) *fence_failed_out = false;
         if (bytes == 0u) {
+            if (ptr && done_ev != nullptr) {
+                if (!sync_cuda_event_bounded(done_ev, "vis_slab_fence")) {
+                    if (fence_failed_out) *fence_failed_out = true;
+                    leak_for_quarantine();
+                    return false;
+                }
+            }
             reset();
             return true;
         }
         if (ptr && nbytes >= bytes) return true;
-        reset();
-        const cudaError_t cerr = cudaMalloc(&ptr, bytes);
+        void* new_ptr = nullptr;
+        const cudaError_t cerr = cudaMalloc(&new_ptr, bytes);
         if (cerr != cudaSuccess) {
             if (cerr == cudaErrorMemoryAllocation) {
                 (void)cudaGetLastError();
                 if (oom_out) *oom_out = true;
             }
-            ptr = nullptr;
-            nbytes = 0u;
             return false;
         }
+        if (ptr && done_ev != nullptr) {
+            if (!sync_cuda_event_bounded(done_ev, "vis_slab_fence")) {
+                if (fence_failed_out) *fence_failed_out = true;
+                leak_for_quarantine();
+                return false;
+            }
+        }
+        if (ptr) {
+            cudaFree(ptr);
+        }
+        ptr = new_ptr;
         nbytes = bytes;
         return true;
+    }
+    bool alloc(size_t bytes, bool* oom_out = nullptr) {
+        return ensure_capacity_safe(bytes, nullptr, oom_out, nullptr);
     }
 };
 
@@ -221,14 +271,42 @@ struct ActiveReq {
     }
     ds41::propcal_p19c::PerRequestPropCal5x4 propcal_p19c{};     // per-request causal 5x4 (c_B, c_M)[j][H] (BINV=1)
     ds41::propcal_p19c::PerRequestSamCalibrator sam_cal_p19c{};  // per-request causal Beta SAM calibrator (BINV=1)
-    // v0.7 Native Vision: rank-0 encoded image span embeddings [vis_positions.size(), 5120] BF16.
-    // Freed immediately once prefill passes vis_positions.back() (zero overhead on text-only!).
-    DeviceVisionSlab      vis_embeds;
-    std::vector<uint32_t> vis_positions;
-    bool                  has_vision = false;
+    // Native Vision & External Spool Vision (ABI v7):
+    //   - kNativeDevice: rank-0 encoded embeddings [vis_positions.size(), 5120] BF16 in vis_embeds.
+    //   - kExternalSpool: zero submission-time GPU VRAM; streamed per prefill chunk from DiskImageSpool.
+    DeviceVisionSlab                          vis_embeds;
+    std::vector<uint32_t>                     vis_positions;
+    ds41::vision_tx::VisionStorageKind        vis_storage = ds41::vision_tx::VisionStorageKind::kNone;
+    std::vector<ds41::vision_tx::SpoolPinRef> vis_spool_pins;
+    std::array<uint8_t, 32>                   vis_identity_sha256{};
+    bool                                      has_vis_identity = false;
+    uint32_t                                  vis_peak_chunk_rows = 0u;
+    uint32_t                                  vis_last_image_end = 0u;
+    uint8_t                                   vis_prepublish_fault_subcode = 0u; // DS41_FAULT_VIS_* (4..6)
+    bool                                      has_vision = false;
     // DS41_PREFIX_XMODAL: every image span of the prompt (also those inside a reused prefix).
     ds41::prefix_image::Marks images;
     bool                  vision_no_park = false; // image request with DS41_PREFIX_XMODAL=0
+
+    void release_vis_spool_pins(ds41::img_spool::DiskImageSpool* spool) noexcept {
+        if (spool) {
+            for (const auto& p : vis_spool_pins) {
+                if (p.valid()) spool->release_engine_pin(p.key, p.file_gen);
+            }
+        }
+        vis_spool_pins.clear();
+    }
+
+    void refresh_vis_peak_chunk_rows(uint32_t window_w) noexcept {
+        if (!has_vision || vis_positions.empty()) {
+            vis_peak_chunk_rows = 0u;
+            return;
+        }
+        const uint32_t eff_w = std::min<uint32_t>(
+            std::max<uint32_t>(1u, window_w), ds41::vision_tx::kVisionChunkMaxRows);
+        const uint32_t done = static_cast<uint32_t>(prefill_done > 0 ? prefill_done : 0);
+        vis_peak_chunk_rows = ds41::vision_submit::compute_peak_chunk_rows(vis_positions, done, eff_w);
+    }
     // Per-request constrained JSON-schema grammar controller (inactive / zero overhead by default).
     ds41::grammar::GrammarController grammar;
     // top_p, top_k and min_p. `params` does not hold them: the pass and the drafter work as without them.

@@ -154,6 +154,7 @@ pub fn above_free_part(bytes: usize) -> usize {
 struct Entry {
     body: Arc<str>,
     history: History,
+    effective_lambda: Option<f64>,
     last_used: Instant,
     tick: u64,
 }
@@ -225,10 +226,37 @@ impl ResponseStore {
     }
 
     pub fn insert(&self, id: &str, body: Arc<str>, history: History) {
-        self.insert_at(id, body, history, Instant::now());
+        self.insert_with_steering_at(id, body, history, Some(0.0), Instant::now());
+    }
+
+    pub fn insert_with_steering(&self, id: &str, body: Arc<str>, history: History, effective_lambda: f64) {
+        self.insert_with_steering_at(id, body, history, Some(effective_lambda), Instant::now());
     }
 
     pub fn insert_at(&self, id: &str, body: Arc<str>, history: History, now: Instant) {
+        self.insert_with_steering_at(id, body, history, Some(0.0), now);
+    }
+
+    #[cfg(test)]
+    pub fn insert_at_with_steering(
+        &self,
+        id: &str,
+        body: Arc<str>,
+        history: History,
+        effective_lambda: Option<f64>,
+        now: Instant,
+    ) {
+        self.insert_with_steering_at(id, body, history, effective_lambda, now);
+    }
+
+    pub fn insert_with_steering_at(
+        &self,
+        id: &str,
+        body: Arc<str>,
+        history: History,
+        effective_lambda: Option<f64>,
+        now: Instant,
+    ) {
         if !self.fits(&history, body.len()) {
             return;
         }
@@ -243,7 +271,7 @@ impl ResponseStore {
         let (new, kept) = history.retain();
         g.bytes += body.len() + new;
         let tick = g.tick;
-        g.entries.insert(id.to_string(), Entry { body, history, last_used: now, tick });
+        g.entries.insert(id.to_string(), Entry { body, history, effective_lambda, last_used: now, tick });
         // The new response is the most recent one and fits on its own, so it is never the victim.
         while g.entries.len() > self.limits.max_responses || (g.bytes > limit && g.entries.len() > 1) {
             let Some(oldest) = g.entries.iter().min_by_key(|(_, e)| e.tick).map(|(id, _)| id.clone()) else {
@@ -270,12 +298,20 @@ impl ResponseStore {
 
     /// The conversation up to and including a stored response. Refreshes its idle time.
     pub fn history(&self, id: &str) -> Option<History> {
-        let now = Instant::now();
+        self.history_with_steering_at(id, Instant::now()).map(|(h, _)| h)
+    }
+
+    /// The conversation and its stored steering lambda, atomically under the store lock. Refreshes idle time.
+    pub fn history_with_steering(&self, id: &str) -> Option<(History, Option<f64>)> {
+        self.history_with_steering_at(id, Instant::now())
+    }
+
+    pub fn history_with_steering_at(&self, id: &str, now: Instant) -> Option<(History, Option<f64>)> {
         let mut g = self.lock();
         let _dropped = self.expire(&mut g, now);
-        let history = g.touch(id, now).map(|e| e.history.clone());
+        let out = g.touch(id, now).map(|e| (e.history.clone(), e.effective_lambda));
         drop(g);
-        history
+        out
     }
 
     pub fn delete(&self, id: &str) -> bool {

@@ -23,6 +23,7 @@
 #include "ds41_oco_sam_hfd.hpp"
 #include "ds41_ot_fork_exact.hpp"
 #include "ds41_prefill_ctrl.hpp"
+#include "ds41_rdp.hpp"
 #include "ds41_prefill_paired_32k.hpp"
 #include "ds41_prefill_slice.hpp"
 #include "ds41_prefix_resume.hpp"

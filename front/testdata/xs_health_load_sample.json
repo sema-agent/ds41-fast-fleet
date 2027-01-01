@@ -1,0 +1,18 @@
+{
+  "schema_version": 2,
+  "engine_load_supported": true,
+  "maint": false,
+  "engine_gen": "00c0ffee12345678",
+  "max_slots": 16,
+  "active_slots": 3,
+  "queued_reqs": 1,
+  "hosts": [
+    {"host": "rank0", "mem_avail_gib": 96, "mem_credit_gib": 88, "at": 1798156800.25, "fresh": true},
+    {"host": "rank1", "mem_avail_gib": 88.5, "mem_credit_gib": 80.5, "at": 1798156800.5, "fresh": true},
+    {"host": "rank2", "mem_avail_gib": 90.25, "mem_credit_gib": 82.25, "at": 1798156800.75, "fresh": true},
+    {"host": "rank3", "mem_avail_gib": 101, "mem_credit_gib": 93, "at": 1798156801, "fresh": true}
+  ],
+  "min_mem_credit_gib": 80.5,
+  "router_seq_causal_v1": false,
+  "frontend": "ds41-serve"
+}

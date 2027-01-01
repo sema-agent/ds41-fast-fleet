@@ -66,11 +66,26 @@ enum StartupSettings : uint32_t {
     STARTUP_SETTING_DRAFT_VOCAB        = 1u << 5, // DS41_DRAFT_VOCAB=0
     STARTUP_SETTING_DRAFT_VOCAB_PICK   = 1u << 6, // DS41_DRAFT_VOCAB=2
     STARTUP_SETTING_PRE_THINK_CKPT     = 1u << 7, // DS41_PRE_THINK_CKPT=0
+    STARTUP_SETTING_CFG_REUSE_EXACT    = 1u << 10, // ds41_init_cfg_t.reuse_exact
+    STARTUP_SETTING_REUSE_EXACT_POLICY_V1 = 1u << 11, // Unconditionally set on new ranks
 };
 inline constexpr uint32_t kStartupSettingsValidMask =
     STARTUP_SETTING_ATTN_DECODER_WHOLE | STARTUP_SETTING_DEC_CQSP64_OFF | STARTUP_SETTING_DEC_CQSP64_TP2 | STARTUP_SETTING_DENSE_RAW |
     STARTUP_SETTING_NO_ROW_LOGITS | STARTUP_SETTING_DRAFT_VOCAB | STARTUP_SETTING_DRAFT_VOCAB_PICK |
-    STARTUP_SETTING_PRE_THINK_CKPT;
+    STARTUP_SETTING_PRE_THINK_CKPT | STARTUP_SETTING_CFG_REUSE_EXACT | STARTUP_SETTING_REUSE_EXACT_POLICY_V1;
+
+// High bits of StartupAgreement::settings (offset 16) carry RDP state without colliding
+// with StartupSettings or changing the 64-byte wire layout.
+enum StartupRdpBits : uint32_t {
+    STARTUP_FLAG_RDP_ON  = 1u << 16,
+    STARTUP_FLAG_RDP_ERR = 1u << 17,
+    STARTUP_RDP_AUDIT    = 1u << 18,
+    STARTUP_RDP_PP       = 1u << 19,
+    STARTUP_RDP_AG       = 1u << 20,
+};
+inline constexpr uint32_t kStartupRdpBitsMask =
+    STARTUP_FLAG_RDP_ON | STARTUP_FLAG_RDP_ERR | STARTUP_RDP_AUDIT | STARTUP_RDP_PP | STARTUP_RDP_AG;
+static_assert((kStartupSettingsValidMask & kStartupRdpBitsMask) == 0u, "StartupSettings and RDP bits must be disjoint");
 
 inline std::string format_startup_settings(uint32_t bits) {
     std::string out;
@@ -85,6 +100,8 @@ inline std::string format_startup_settings(uint32_t bits) {
     }
     if (bits & (STARTUP_SETTING_DRAFT_VOCAB | STARTUP_SETTING_DRAFT_VOCAB_PICK)) out += out.empty() ? "DS41_DRAFT_VOCAB" : ", DS41_DRAFT_VOCAB";
     if (bits & STARTUP_SETTING_PRE_THINK_CKPT) out += out.empty() ? "DS41_PRE_THINK_CKPT" : ", DS41_PRE_THINK_CKPT";
+    if (bits & STARTUP_SETTING_CFG_REUSE_EXACT) out += out.empty() ? "ds41_init_cfg_t.reuse_exact" : ", ds41_init_cfg_t.reuse_exact";
+    if (bits & STARTUP_SETTING_REUSE_EXACT_POLICY_V1) out += out.empty() ? "reuse_exact_policy_v1" : ", reuse_exact_policy_v1";
     return out.empty() ? "unknown" : out;
 }
 
@@ -157,7 +174,9 @@ inline constexpr uint32_t kStartupFlagsValidMask =
 // rank, and a mix was never run.
 // 31: CMD_VISION_QUANTUM (30) for L5-Rebal Rank-1 lazy Vision on W=2, compact 268 B Engram exchange on W=2, and
 // WireKvVmmCmd::flags (kKvVmmFlagProtectLazyVision) for per-rank lazy-Vision reserve enforcement during KV VMM growth.
-inline constexpr uint64_t kStartupProtocolRev = 31ULL;
+// 32 (ds41-fast-fleet on v0.22.1): mandatory rank_status_exchange (nonces, deployment tuple, UDP status ports) +
+// WireNvmeKvCmd 168 B v3 multimodal provenance + RDP startup bits.
+inline constexpr uint64_t kStartupProtocolRev = 32ULL;
 
 // DS41_DSPARK_MOE_M3_PDL & frozen DSpark control startup agreement tag (folded into
 // StartupAgreement proto_fields via FNV-1a). Unconditionally folds the requested flag and
@@ -361,7 +380,7 @@ inline uint64_t startup_runtime_config_digest_u64(
     return h;
 }
 
-inline std::string format_startup_flags(uint32_t flags) {
+inline std::string format_startup_flags(uint32_t flags, uint32_t rdp_ext = 0u) {
     struct NamedBit {
         uint32_t bit;
         const char* name;
@@ -409,6 +428,26 @@ inline std::string format_startup_flags(uint32_t flags) {
     if (unknown != 0u) {
         char buf[32];
         std::snprintf(buf, sizeof(buf), "unknown(0x%08x)", unknown);
+        if (!out.empty()) out.push_back('|');
+        out += buf;
+    }
+    static constexpr NamedBit kRdpBits[] = {
+        {STARTUP_FLAG_RDP_ON,  "rdp_on"},
+        {STARTUP_FLAG_RDP_ERR, "rdp_err"},
+        {STARTUP_RDP_AUDIT,    "rdp_audit"},
+        {STARTUP_RDP_PP,       "rdp_pp"},
+        {STARTUP_RDP_AG,       "rdp_ag"},
+    };
+    for (const auto& nb : kRdpBits) {
+        if ((rdp_ext & nb.bit) != 0u) {
+            if (!out.empty()) out.push_back('|');
+            out += nb.name;
+        }
+    }
+    const uint32_t unknown_rdp = rdp_ext & ~kStartupRdpBitsMask;
+    if (unknown_rdp != 0u) {
+        char buf[32];
+        std::snprintf(buf, sizeof(buf), "unknown_rdp(0x%08x)", unknown_rdp);
         if (!out.empty()) out.push_back('|');
         out += buf;
     }
@@ -504,22 +543,26 @@ inline bool verify_cluster_agreement(const StartupAgreement* ranks, int world_si
             detail::append_err(report, detail::fmt_u32_mismatch(r, "max_graph_m", r0.max_graph_m, rr.max_graph_m));
             field_diff = true;
         }
-        if (rr.flags != r0.flags) {
+        const uint32_t r0_rdp = r0.settings & kStartupRdpBitsMask;
+        const uint32_t rr_rdp = rr.settings & kStartupRdpBitsMask;
+        if (rr.flags != r0.flags || rr_rdp != r0_rdp) {
             const uint32_t diff_bits = r0.flags ^ rr.flags;
-            char buf[384];
+            const uint32_t diff_rdp  = r0_rdp ^ rr_rdp;
+            char buf[2048];
             std::snprintf(buf, sizeof(buf),
                           "rank %d flags mismatch (rank0=0x%08x[%s], rank%d=0x%08x[%s], diff=[%s])",
                           r,
-                          r0.flags, format_startup_flags(r0.flags).c_str(),
+                          r0.flags, format_startup_flags(r0.flags, r0_rdp).c_str(),
                           r,
-                          rr.flags, format_startup_flags(rr.flags).c_str(),
-                          format_startup_flags(diff_bits).c_str());
+                          rr.flags, format_startup_flags(rr.flags, rr_rdp).c_str(),
+                          format_startup_flags(diff_bits, diff_rdp).c_str());
             detail::append_err(report, buf);
             field_diff = true;
         }
-        if (rr.settings != r0.settings) {
+        const uint32_t diff_settings = (r0.settings ^ rr.settings) & kStartupSettingsValidMask;
+        if (diff_settings != 0u) {
             detail::append_err(report, "rank " + std::to_string(r) + " and rank 0 have different values of " +
-                                           format_startup_settings(r0.settings ^ rr.settings) +
+                                           format_startup_settings(diff_settings) +
                                            ": set it to the same value on every node");
             field_diff = true;
         }
@@ -599,11 +642,19 @@ inline bool verify_cluster_agreement(const StartupAgreement* ranks, int world_si
                           r, rr.flags & ~kStartupFlagsValidMask);
             detail::append_err(report, buf);
         }
-        if ((rr.settings & ~kStartupSettingsValidMask) != 0u) {
+        if ((rr.settings & ~(kStartupSettingsValidMask | kStartupRdpBitsMask)) != 0u) {
             std::snprintf(buf, sizeof(buf), "rank %d unknown settings bits=0x%08x", r,
-                          rr.settings & ~kStartupSettingsValidMask);
+                          rr.settings & ~(kStartupSettingsValidMask | kStartupRdpBitsMask));
             detail::append_err(report, buf);
         }
+        const uint32_t rdp_bits = rr.settings & kStartupRdpBitsMask;
+        if (rdp_bits != 0u && rdp_bits != STARTUP_FLAG_RDP_ERR &&
+            (!(rdp_bits & STARTUP_FLAG_RDP_ON) || (rdp_bits & STARTUP_FLAG_RDP_ERR) ||
+             !(rr.flags & STARTUP_FLAG_GLP_ENABLED))) {
+            std::snprintf(buf, sizeof(buf), "rank %d invalid rdp settings bits=0x%08x", r, rdp_bits);
+            detail::append_err(report, buf);
+        }
+        if (rdp_bits & STARTUP_FLAG_RDP_ERR) continue;
         const bool glp_on = (rr.flags & STARTUP_FLAG_GLP_ENABLED) != 0u;
         if (glp_on && rr.glp_digest_u64 == 0u) {
             std::snprintf(buf, sizeof(buf), "rank %d glp_enabled flag set but glp_digest_u64=0", r);
@@ -627,6 +678,19 @@ inline bool verify_cluster_agreement(const StartupAgreement* ranks, int world_si
 // DS41_GLP_FUSED: the AG part changes the attention AllReduce op (FP32 vs BF16-AG) on GLP
 // layers, so every rank must run the same effective switches. Pass the EFFECTIVE values
 // (after GLP-active gating). Both off leaves the digest unchanged (same as before the flag).
+inline uint64_t fold_rdp_startup_agreement(uint64_t h, uint32_t parts, bool audit, bool pp, bool ag) noexcept {
+    const uint8_t bytes[] = {'R','D','P','1', uint8_t(parts), uint8_t(parts >> 8),
+        uint8_t(parts >> 16), uint8_t(parts >> 24), uint8_t(audit), uint8_t(pp), uint8_t(ag)};
+    for (auto b : bytes) h = (h ^ b) * 0x100000001b3ULL;
+    return h;
+}
+
+// Startup guard: RDP and L20 checkpoints may be combined only when RDP uses attention-only
+// projection with ping-pong GLP enabled; all other combinations fail closed.
+inline constexpr bool rdp_l20_startup_config_valid(
+    bool rdp_enabled, bool l20_ckpt_enabled, bool rdp_attn_pp_glp_supported = false) noexcept {
+    return !(rdp_enabled && l20_ckpt_enabled) || rdp_attn_pp_glp_supported;
+}
 inline uint64_t fold_glp_fused_startup_agreement(
     uint64_t binary_digest_u64,
     bool fused_ffn_effective,

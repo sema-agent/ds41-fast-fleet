@@ -70,7 +70,10 @@ impl FeatureBuf {
     pub fn bytes(&self) -> u64 {
         self.elems as u64 * 2
     }
-    #[cfg(test)]
+    #[allow(dead_code)]
+    pub fn len_elems(&self) -> usize {
+        self.elems
+    }
     pub fn as_slice(&self) -> &[u16] {
         unsafe { std::slice::from_raw_parts(self.ptr, self.elems) }
     }
@@ -277,6 +280,11 @@ impl FeatureCache {
         }
         let held = self.lock().bytes;
         (need <= self.target(held)).then(|| FeatureBuf::zeroed(elems)).flatten()
+    }
+
+    /// The same for the images of an external encoder, whose weights can change while this process runs.
+    pub fn source_id_for_identity(identity_sha256: &[u8; 32], raw: &[u8]) -> SourceId {
+        sha256::digest(&[PREPROCESS_VERSION, b"ext-id-sha256/v2\0", identity_sha256, raw])
     }
 
     /// Record an image of an admitted request; `features` are the rows the engine returned.

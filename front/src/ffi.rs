@@ -1,10 +1,16 @@
-//! Zero-dependency POSIX `dlopen` FFI bridge to `libds41_fast.{so,dylib}` (`ds41_fast.h` ABI v2).
+//! Zero-dependency POSIX `dlopen` FFI bridge to `libds41_fast.{so,dylib}` (`ds41_fast.h` ABI v7).
 
 use crate::tokenizer1214::BpeTokenizer1214;
 use std::ffi::{c_char, c_int, c_void, CString};
 use std::sync::{Arc, OnceLock};
 
-pub const DS41_ABI_VERSION: u32 = 6;
+#[path = "ffi_prod.rs"]
+mod prod;
+pub use prod::*;
+
+pub const DS41_ABI_VERSION: u32 = 7;
+#[allow(dead_code)]
+pub const DS41_SUBMIT_OPTS_ABI_VERSION: u32 = DS41_ABI_VERSION;
 
 /// `library`: its ABI version, if it got far enough to report one.
 pub fn abi_mismatch(library: Option<u32>) -> String {
@@ -25,10 +31,35 @@ pub const DS41_CAP_PER_REQ_GLP: u64 = 1u64 << 11;
 pub const DS41_CAP_TOKEN_FILTER: u64 = 1u64 << 13;
 /// Idle-cluster multi-image Vision DP coexists with `DS41_CAP_VISION_ASYNC`.
 pub const DS41_CAP_VISION_DP_AUTO: u64 = 1u64 << 14;
+/// Zero-restart per-request runtime RDP (`:nsfw` / `DS41_RDP`).
+pub const DS41_CAP_RDP: u64 = 1u64 << 15;
+/// 16 GiB SSD DiskImageSpool + per-chunk streaming (128 imgs / 131,072 rows).
+pub const DS41_CAP_IMG_SPOOL: u64 = 1u64 << 16;
+/// `/dev/shm/dsgb10-mem-credit.shm` aggregate leases.
+#[allow(dead_code)]
+pub const DS41_CAP_HOST_CREDIT_SHM: u64 = 1u64 << 17;
 pub const DS41_REQ_FLAG_GLP_DISABLE: u8 = 1u8 << 0;
 pub const DS41_REQ_FLAG_GLP_ENABLE: u8 = 1u8 << 1;
 #[allow(dead_code)]
 pub const DS41_REQ_FLAG_KNOWN_MASK: u8 = DS41_REQ_FLAG_GLP_DISABLE | DS41_REQ_FLAG_GLP_ENABLE;
+/// Per-request vision storage selector for `ds41_submit_opts_t::vision_mode` (ABI v7).
+#[allow(dead_code)]
+pub const DS41_REQ_VISION_DEFAULT: u8 = 0;
+pub const DS41_REQ_VISION_SPOOL: u8 = 1;
+/// Vision startup / active mode values for `ds41_init_cfg_t::enable_vision` & `ds41_engine_info_t::vision_active`.
+pub const DS41_VISION_MODE_OFF: u8 = 0;
+pub const DS41_VISION_MODE_NATIVE: u8 = 1;
+pub const DS41_VISION_MODE_EXTERNAL_SPOOL: u8 = 2;
+/// Per-request fault subcodes carried in `ds41_step_token_t::reserved` when `finish_reason == 4`.
+#[allow(dead_code)]
+pub const DS41_FAULT_NUMERIC_NAN: u8 = 1;
+#[allow(dead_code)]
+pub const DS41_FAULT_UNCERTIFIED: u8 = 2;
+#[allow(dead_code)]
+pub const DS41_FAULT_GRAMMAR: u8 = 3;
+pub const DS41_FAULT_VIS_SPOOL_CORRUPT: u8 = 4;
+pub const DS41_FAULT_VIS_IO_TIMEOUT: u8 = 5;
+pub const DS41_FAULT_VIS_OOM: u8 = 6;
 pub const DS41_GLP_ALPHA_MAX: f32 = 8.0;
 #[allow(dead_code)]
 pub const DS41_GLP_HOOK_NONE: u8 = 0;
@@ -36,6 +67,38 @@ pub const DS41_GLP_HOOK_NONE: u8 = 0;
 pub const DS41_GLP_HOOK_POST_LAYER_RESIDUAL: u8 = 1;
 #[allow(dead_code)]
 pub const DS41_GLP_HOOK_HC_FOLD_PRE_ENGRAM: u8 = 2;
+pub const DS41_ERR_CONFIG: i32 = -10;
+pub const DS41_GLP_HOOK_RDP_ATTN: u8 = 3;
+pub const DS41_GLP_HOOK_RDP_ATTN_FFN: u8 = 4;
+pub const CONFIG_ERR_PREFIX: &str = "rdp_config_error";
+
+#[repr(C)]
+#[derive(Default, Clone, Copy, Debug)]
+pub struct Ds41RdpInfo {
+    pub rdp_on: u32,
+    pub n_allow: u32,
+    pub allow: [f32; 6],
+    pub digest8: [u8; 8],
+    pub parts_mask: u32,
+    pub n_attn: u32,
+    pub n_ffn: u32,
+    pub audit: u32,
+    pub file_sha8: [u8; 8],
+    pub audit_checked: u64,
+    pub audit_errors: u64,
+}
+
+const _: () = {
+    use std::mem::{offset_of, size_of};
+    assert!(size_of::<Ds41RdpInfo>() == 80);
+    assert!(offset_of!(Ds41RdpInfo, allow) == 8);
+    assert!(offset_of!(Ds41RdpInfo, digest8) == 32);
+    assert!(offset_of!(Ds41RdpInfo, parts_mask) == 40);
+    assert!(offset_of!(Ds41RdpInfo, file_sha8) == 56);
+    assert!(offset_of!(Ds41RdpInfo, audit_checked) == 64);
+    assert!(offset_of!(Ds41RdpInfo, audit_errors) == 72);
+};
+type FnRdpInfo = unsafe extern "C" fn(*const c_void, *mut Ds41RdpInfo) -> i32;
 pub const DS41_OK: i32 = 0;
 pub const DS41_ERR_ABI_MISMATCH: i32 = -2;
 pub const DS41_ERR_INVALID_ARG: i32 = -1;
@@ -54,7 +117,12 @@ pub const DS41_IMAGE_SKIPPED: u32 = 1;
 pub const DS41_IMAGE_CACHED: u32 = 2;
 pub const DS41_IMAGE_ENCODED: u32 = 3;
 pub const DS41_IMAGE_NEEDED: u32 = 4;
+#[allow(dead_code)]
+pub const DS41_IMAGE_SPOOLED: u32 = 5;
 pub const DS41_IMAGE_FLAG_VERIFY: u32 = 1;
+pub const DS41_IMAGE_FLAG_SPOOL: u32 = 1 << 1;
+#[allow(dead_code)]
+pub const DS41_IMAGE_FLAG_KNOWN_MASK: u32 = DS41_IMAGE_FLAG_VERIFY | DS41_IMAGE_FLAG_SPOOL;
 
 #[repr(C)]
 pub struct Ds41InitCfg {
@@ -171,9 +239,12 @@ pub struct Ds41SubmitOpts {
     pub cache_salt_hash: u64,
     pub ignore_eos: u8,
     pub flags: u8,
+    pub vision_mode: u8,
+    pub reserved: u8,
+    pub min_p: f32,
     /// MiB of pixels that a request brings at most. 0 = 256
     pub vision_host_mib: u16,
-    pub min_p: f32,
+    pub reserved2: [u8; 6],
 }
 
 impl Ds41SubmitOpts {
@@ -181,19 +252,39 @@ impl Ds41SubmitOpts {
         self.cache_salt_hash == 0
             && self.ignore_eos == 0
             && self.flags == 0
-            && self.vision_host_mib == 0
+            && self.vision_mode == 0
+            && self.reserved == 0
             && self.min_p == 0.0
+            && self.vision_host_mib == 0
+            && self.reserved2 == [0u8; 6]
+    }
+
+    pub fn is_valid(&self, allow_spool_mode: bool) -> bool {
+        let max_vmode = if allow_spool_mode {
+            DS41_REQ_VISION_SPOOL
+        } else {
+            DS41_REQ_VISION_DEFAULT
+        };
+        self.ignore_eos <= 1
+            && self.vision_mode <= max_vmode
+            && self.reserved == 0
+            && (0.0..=1.0).contains(&self.min_p)
+            && self.vision_host_mib <= 1024
+            && self.reserved2 == [0u8; 6]
     }
 }
 
 const _: () = {
-    assert!(std::mem::size_of::<Ds41SubmitOpts>() == 16);
+    assert!(std::mem::size_of::<Ds41SubmitOpts>() == 24);
     assert!(std::mem::align_of::<Ds41SubmitOpts>() == 8);
     assert!(std::mem::offset_of!(Ds41SubmitOpts, cache_salt_hash) == 0);
     assert!(std::mem::offset_of!(Ds41SubmitOpts, ignore_eos) == 8);
     assert!(std::mem::offset_of!(Ds41SubmitOpts, flags) == 9);
-    assert!(std::mem::offset_of!(Ds41SubmitOpts, vision_host_mib) == 10);
+    assert!(std::mem::offset_of!(Ds41SubmitOpts, vision_mode) == 10);
+    assert!(std::mem::offset_of!(Ds41SubmitOpts, reserved) == 11);
     assert!(std::mem::offset_of!(Ds41SubmitOpts, min_p) == 12);
+    assert!(std::mem::offset_of!(Ds41SubmitOpts, vision_host_mib) == 16);
+    assert!(std::mem::offset_of!(Ds41SubmitOpts, reserved2) == 18);
 };
 
 #[repr(C)]
@@ -208,7 +299,7 @@ pub struct Ds41ImageInput {
     pub span_len: u32,
 }
 
-/// `ds41_image_ref_t` (optional symbol `ds41_engine_submit_images`).
+/// `ds41_image_ref_t` (ABI v7, 104 B).
 #[repr(C)]
 #[derive(Copy, Clone, Debug)]
 pub struct Ds41ImageRef {
@@ -224,8 +315,81 @@ pub struct Ds41ImageRef {
     pub span_len: u32,
     pub flags: u32,
     pub result: u32,
+    pub spool_batch_handle: u64,
+    pub spool_file_gen: u64,
 }
-const _: () = assert!(std::mem::size_of::<Ds41ImageRef>() == 88);
+const _: () = {
+    assert!(std::mem::size_of::<Ds41ImageRef>() == 104);
+    assert!(std::mem::align_of::<Ds41ImageRef>() == 8);
+    assert!(std::mem::offset_of!(Ds41ImageRef, patches_f32) == 0);
+    assert!(std::mem::offset_of!(Ds41ImageRef, features_bf16) == 8);
+    assert!(std::mem::offset_of!(Ds41ImageRef, features_out) == 16);
+    assert!(std::mem::offset_of!(Ds41ImageRef, source_id) == 24);
+    assert!(std::mem::offset_of!(Ds41ImageRef, n_vit_h) == 56);
+    assert!(std::mem::offset_of!(Ds41ImageRef, n_vit_w) == 60);
+    assert!(std::mem::offset_of!(Ds41ImageRef, n_llm_h) == 64);
+    assert!(std::mem::offset_of!(Ds41ImageRef, n_llm_w) == 68);
+    assert!(std::mem::offset_of!(Ds41ImageRef, span_start) == 72);
+    assert!(std::mem::offset_of!(Ds41ImageRef, span_len) == 76);
+    assert!(std::mem::offset_of!(Ds41ImageRef, flags) == 80);
+    assert!(std::mem::offset_of!(Ds41ImageRef, result) == 84);
+    assert!(std::mem::offset_of!(Ds41ImageRef, spool_batch_handle) == 88);
+    assert!(std::mem::offset_of!(Ds41ImageRef, spool_file_gen) == 96);
+};
+
+#[allow(dead_code)]
+pub const DS41_SPOOL_KEY_NONE: u32 = 0;
+pub const DS41_SPOOL_KEY_HIT_PINNED: u32 = 1;
+pub const DS41_SPOOL_KEY_WRITER_OWNED: u32 = 2;
+pub const DS41_SPOOL_KEY_WAITER_INFLIGHT: u32 = 3;
+
+#[repr(C)]
+#[derive(Copy, Clone, Default, Debug)]
+pub struct Ds41SpoolKeyReq {
+    pub spool_key: [u8; 32],
+    pub rows: u32,
+    pub reserved: u32,
+}
+
+#[repr(C)]
+#[derive(Copy, Clone, Default, Debug)]
+pub struct Ds41SpoolKeyRes {
+    pub state: u32,
+    pub reserved: u32,
+    pub file_gen: u64,
+}
+
+#[repr(C)]
+#[derive(Copy, Clone, Default, Debug)]
+#[allow(dead_code)]
+pub struct Ds41SpoolStats {
+    pub cap_bytes: u64,
+    pub committed_bytes: u64,
+    pub pinned_bytes: u64,
+    pub evictable_bytes: u64,
+    pub temp_bytes: u64,
+    pub reserved_bytes: u64,
+    pub hits_total: u64,
+    pub misses_total: u64,
+    pub evictions_total: u64,
+    pub corrupt_drops_total: u64,
+    pub enospc_total: u64,
+}
+
+const _: () = {
+    assert!(std::mem::size_of::<Ds41SpoolKeyReq>() == 40);
+    assert!(std::mem::align_of::<Ds41SpoolKeyReq>() == 4);
+    assert!(std::mem::offset_of!(Ds41SpoolKeyReq, spool_key) == 0);
+    assert!(std::mem::offset_of!(Ds41SpoolKeyReq, rows) == 32);
+    assert!(std::mem::offset_of!(Ds41SpoolKeyReq, reserved) == 36);
+    assert!(std::mem::size_of::<Ds41SpoolKeyRes>() == 16);
+    assert!(std::mem::align_of::<Ds41SpoolKeyRes>() == 8);
+    assert!(std::mem::offset_of!(Ds41SpoolKeyRes, state) == 0);
+    assert!(std::mem::offset_of!(Ds41SpoolKeyRes, reserved) == 4);
+    assert!(std::mem::offset_of!(Ds41SpoolKeyRes, file_gen) == 8);
+    assert!(std::mem::size_of::<Ds41SpoolStats>() == 88);
+    assert!(std::mem::align_of::<Ds41SpoolStats>() == 8);
+};
 
 pub const DS41_VISION_JOB_DONE: u32 = 3;
 pub const DS41_VISION_JOB_FAILED: u32 = 4;
@@ -271,6 +435,15 @@ pub struct Ds41StepToken {
     pub from_sam: u8,
     pub reserved: u8,
 }
+const _: () = {
+    assert!(std::mem::size_of::<Ds41StepToken>() == 16);
+    assert!(std::mem::offset_of!(Ds41StepToken, request_id) == 0);
+    assert!(std::mem::offset_of!(Ds41StepToken, token_id) == 8);
+    assert!(std::mem::offset_of!(Ds41StepToken, is_finished) == 12);
+    assert!(std::mem::offset_of!(Ds41StepToken, finish_reason) == 13);
+    assert!(std::mem::offset_of!(Ds41StepToken, from_sam) == 14);
+    assert!(std::mem::offset_of!(Ds41StepToken, reserved) == 15);
+};
 
 #[repr(C)]
 #[derive(Copy, Clone, Default, Debug)]
@@ -321,7 +494,7 @@ type FnPromptLogprobs = unsafe extern "C" fn(
     *mut i32,
     *mut f32,
 ) -> i32;
-type FnCancelCheck = unsafe extern "C" fn(*mut c_void) -> c_int;
+pub type FnCancelCheck = unsafe extern "C" fn(*mut c_void) -> c_int;
 type FnPromptLogprobsCancellable = unsafe extern "C" fn(
     *mut c_void,
     *const i32,
@@ -383,6 +556,37 @@ type FnPrefixInfo = unsafe extern "C" fn(*const c_void, u64, *mut Ds41PrefixInfo
 type FnSetStreamSlack = unsafe extern "C" fn(*mut c_void, i64) -> i32;
 type FnPrefixStats = unsafe extern "C" fn(*const c_void, *mut Ds41PrefixStats) -> i32;
 type FnIdleTick = unsafe extern "C" fn(*mut c_void, *mut u32) -> i32;
+type FnSpoolAcquireBatch = unsafe extern "C" fn(
+    *mut c_void,
+    *const Ds41SpoolKeyReq,
+    usize,
+    u32,
+    Option<FnCancelCheck>,
+    *mut c_void,
+    *mut u64,
+    *mut Ds41SpoolKeyRes,
+) -> i32;
+type FnSpoolCommitKey = unsafe extern "C" fn(
+    *mut c_void,
+    u64,
+    *const u8,
+    *const u8,
+    u32,
+    *const u16,
+    *mut u64,
+) -> i32;
+type FnSpoolAbortKey = unsafe extern "C" fn(*mut c_void, u64, *const u8) -> i32;
+type FnSpoolWaitInflight = unsafe extern "C" fn(
+    *mut c_void,
+    u64,
+    u32,
+    Option<FnCancelCheck>,
+    *mut c_void,
+    *mut Ds41SpoolKeyRes,
+    usize,
+) -> i32;
+type FnSpoolReleaseBatch = unsafe extern "C" fn(*mut c_void, u64);
+type FnSpoolStats = unsafe extern "C" fn(*const c_void, *mut Ds41SpoolStats) -> i32;
 type FnBuildVerifyMasks = unsafe extern "C" fn(
     *mut c_void,
     *const i32,
@@ -547,6 +751,7 @@ pub struct EngineLoadConfig {
     pub glp_path: Option<String>,
     pub glp_alpha: Option<f32>,
     pub enable_vision: bool,
+    pub external_vision_spool: bool,
     pub vision_pack_path: Option<String>,
 }
 
@@ -568,6 +773,7 @@ impl Default for EngineLoadConfig {
             glp_path: None,
             glp_alpha: None,
             enable_vision: false,
+            external_vision_spool: false,
             vision_pack_path: None,
         }
     }
@@ -595,6 +801,10 @@ impl Default for MockVision {
 }
 
 pub struct LoadedEngine {
+    /// Cached capabilities bitmask reported by `ds41_engine_info` at startup.
+    capabilities: u64,
+    /// With `--rdp` only.
+    fn_rdp_info: Option<FnRdpInfo>,
     lib: *mut c_void,
     eng: *mut c_void,
     world_size: u32,
@@ -608,6 +818,7 @@ pub struct LoadedEngine {
     fn_prompt_logprobs_ex: Option<FnPromptLogprobsEx>,
     fn_submit_vl: FnSubmitVl,
     fn_cancel: FnCancel,
+    fn_cancel_async: Option<FnCancel>,
     fn_abort_all: FnAbortAll,
     fn_step: FnStep,
     // Optional (resolved with dlsym, absent in older libraries).
@@ -628,6 +839,13 @@ pub struct LoadedEngine {
     fn_set_request_grammar: Option<FnSetRequestGrammar>,
     fn_set_request_grammar_v2: Option<FnSetRequestGrammarV2>,
     fn_set_tokenizer: Option<FnSetTokenizer>,
+    fn_spool_acquire_batch: Option<FnSpoolAcquireBatch>,
+    fn_spool_commit_key: Option<FnSpoolCommitKey>,
+    fn_spool_abort_key: Option<FnSpoolAbortKey>,
+    fn_spool_wait_inflight: Option<FnSpoolWaitInflight>,
+    fn_spool_release_batch: Option<FnSpoolReleaseBatch>,
+    fn_spool_stats: Option<FnSpoolStats>,
+    pub prod: ProdFns,
     // The engine keeps a pointer to it.
     tokenizer: OnceLock<Box<TokenizerCtx>>,
     // Keep CString buffers alive across the entire lifetime of `eng` since C/CUDA engines copy Ds41InitCfg by value.
@@ -735,6 +953,8 @@ impl LoadedEngine {
                     .map(|p| std::mem::transmute::<*mut c_void, FnPromptLogprobsEx>(p));
             let fn_submit_vl: FnSubmitVl = std::mem::transmute(sym("ds41_engine_submit_vl")?);
             let fn_cancel: FnCancel = std::mem::transmute(sym("ds41_engine_cancel")?);
+            let fn_cancel_async: Option<FnCancel> =
+                sym("ds41_engine_cancel_async").ok().map(|p| std::mem::transmute::<*mut c_void, FnCancel>(p));
             let fn_abort_all: FnAbortAll = std::mem::transmute(sym("ds41_engine_abort_all")?);
             let fn_step: FnStep = std::mem::transmute(sym("ds41_engine_step")?);
             let fn_step_early: Option<FnStepEarly> =
@@ -766,6 +986,26 @@ impl LoadedEngine {
                 sym("ds41_engine_set_request_grammar_v2").ok().map(|p| std::mem::transmute::<*mut c_void, FnSetRequestGrammarV2>(p));
             let fn_set_tokenizer: Option<FnSetTokenizer> =
                 sym("ds41_engine_set_tokenizer").ok().map(|p| std::mem::transmute::<*mut c_void, FnSetTokenizer>(p));
+            let fn_spool_acquire_batch: Option<FnSpoolAcquireBatch> =
+                sym("ds41_engine_spool_acquire_batch").ok().map(|p| std::mem::transmute::<*mut c_void, FnSpoolAcquireBatch>(p));
+            let fn_spool_commit_key: Option<FnSpoolCommitKey> =
+                sym("ds41_engine_spool_commit_key").ok().map(|p| std::mem::transmute::<*mut c_void, FnSpoolCommitKey>(p));
+            let fn_spool_abort_key: Option<FnSpoolAbortKey> =
+                sym("ds41_engine_spool_abort_key").ok().map(|p| std::mem::transmute::<*mut c_void, FnSpoolAbortKey>(p));
+            let fn_spool_wait_inflight: Option<FnSpoolWaitInflight> =
+                sym("ds41_engine_spool_wait_inflight").ok().map(|p| std::mem::transmute::<*mut c_void, FnSpoolWaitInflight>(p));
+            let fn_spool_release_batch: Option<FnSpoolReleaseBatch> =
+                sym("ds41_engine_spool_release_batch").ok().map(|p| std::mem::transmute::<*mut c_void, FnSpoolReleaseBatch>(p));
+            let fn_spool_stats: Option<FnSpoolStats> =
+                sym("ds41_engine_spool_stats").ok().map(|p| std::mem::transmute::<*mut c_void, FnSpoolStats>(p));
+
+            let vision_mode = if load_cfg.external_vision_spool && !load_cfg.enable_vision {
+                DS41_VISION_MODE_EXTERNAL_SPOOL
+            } else if load_cfg.enable_vision {
+                DS41_VISION_MODE_NATIVE
+            } else {
+                DS41_VISION_MODE_OFF
+            };
 
             let cfg = Ds41InitCfg {
                 abi_version: DS41_ABI_VERSION,
@@ -786,25 +1026,39 @@ impl LoadedEngine {
                 vision_pack_path: c_vision_pack.as_ref().map_or(std::ptr::null(), |s| s.as_ptr()),
                 glp_alpha,
                 glp_has_alpha,
-                enable_vision: u8::from(load_cfg.enable_vision),
+                enable_vision: vision_mode,
                 reserved_flags: [0u8; 2],
             };
             let mut eng: *mut c_void = std::ptr::null_mut();
             let rc = fn_create(&cfg, &mut eng);
+            if rc == DS41_ERR_CONFIG {
+                return Err(CONFIG_ERR_PREFIX.into());
+            }
             if rc == DS41_ERR_ABI_MISMATCH {
                 return Err(abi_mismatch(None));
             }
             if rc != DS41_OK || eng.is_null() {
                 return Err(format!("ds41_engine_create failed: rc={rc}"));
             }
-            // Fail-closed ABI version & GLP activation verification
+            // Fail-closed ABI version & GLP/RDP/vision activation verification
             let mut info: Ds41EngineInfo = std::mem::zeroed();
             let irc = fn_info(eng, &mut info);
             if irc != DS41_OK || info.abi_version != DS41_ABI_VERSION {
                 fn_destroy(eng);
                 return Err(abi_mismatch(Some(info.abi_version)));
             }
-            if c_glp.is_some() {
+            let mut fn_rdp_info = None;
+            if std::env::var_os("DS41_RDP").is_some_and(|s| !s.is_empty()) {
+                fn_rdp_info = sym("ds41_engine_rdp_info").ok().map(|p| std::mem::transmute::<*mut c_void, FnRdpInfo>(p));
+                let rdp_info = fn_rdp_info.and_then(|f| {
+                    let mut out = Ds41RdpInfo::default();
+                    (f(eng, &mut out) == DS41_OK).then_some(out)
+                });
+                if !crate::rdp::engine_ok(&info, rdp_info.as_ref()) {
+                    fn_destroy(eng);
+                    return Err(format!("{CONFIG_ERR_PREFIX} bad_switch"));
+                }
+            } else if c_glp.is_some() {
                 if (info.capabilities & DS41_CAP_WEIGHTLESS_GLP) == 0
                     || info.glp_enabled == 0
                     || info.cache_namespace_id == 0
@@ -816,13 +1070,36 @@ impl LoadedEngine {
                 fn_destroy(eng);
                 return Err("engine reported non-stock GLP state while --glp was not requested".to_string());
             }
-            if load_cfg.enable_vision {
-                if (info.capabilities & DS41_CAP_VISION_PACK_1214) == 0 || info.vision_active == 0 {
+            if vision_mode == DS41_VISION_MODE_NATIVE {
+                if (info.capabilities & DS41_CAP_VISION_PACK_1214) == 0 || info.vision_active != DS41_VISION_MODE_NATIVE {
                     fn_destroy(eng);
                     return Err("engine failed to activate native 1214 vision".to_string());
                 }
+            } else if vision_mode == DS41_VISION_MODE_EXTERNAL_SPOOL {
+                let is_rank0 = load_cfg.rank == 0;
+                let spool_syms_ok = !is_rank0
+                    || (fn_submit_images_ex.is_some()
+                        && fn_cancel_async.is_some()
+                        && fn_spool_acquire_batch.is_some()
+                        && fn_spool_commit_key.is_some()
+                        && fn_spool_abort_key.is_some()
+                        && fn_spool_wait_inflight.is_some()
+                        && fn_spool_release_batch.is_some()
+                        && fn_spool_stats.is_some());
+                let rank_caps_ok = (info.capabilities & DS41_CAP_VISION_PACK_1214) != 0
+                    && (!is_rank0 || (info.capabilities & DS41_CAP_IMG_SPOOL) != 0);
+                if !rank_caps_ok
+                    || info.vision_active != DS41_VISION_MODE_EXTERNAL_SPOOL
+                    || !spool_syms_ok
+                {
+                    fn_destroy(eng);
+                    return Err(format!(
+                        "rank {} engine failed to activate external spool vision mode or missing required capabilities/symbols",
+                        load_cfg.rank
+                    ));
+                }
             } else if (info.capabilities & DS41_CAP_VISION_PACK_1214) != 0
-                || info.vision_active != 0
+                || info.vision_active != DS41_VISION_MODE_OFF
                 || info.vision_weights_zero_copy != 0
             {
                 fn_destroy(eng);
@@ -830,6 +1107,8 @@ impl LoadedEngine {
             }
             guard.0 = std::ptr::null_mut(); // ownership transferred to LoadedEngine
             Ok(Self {
+                capabilities: info.capabilities,
+                fn_rdp_info,
                 lib,
                 eng,
                 world_size: load_cfg.world_size,
@@ -842,6 +1121,7 @@ impl LoadedEngine {
                 fn_prompt_logprobs_ex,
                 fn_submit_vl,
                 fn_cancel,
+                fn_cancel_async,
                 fn_abort_all,
                 fn_step,
                 fn_step_early,
@@ -859,6 +1139,13 @@ impl LoadedEngine {
                 fn_set_request_grammar,
                 fn_set_request_grammar_v2,
                 fn_set_tokenizer,
+                fn_spool_acquire_batch,
+                fn_spool_commit_key,
+                fn_spool_abort_key,
+                fn_spool_wait_inflight,
+                fn_spool_release_batch,
+                fn_spool_stats,
+                prod: ProdFns::find(|name| dlsym(lib, name.as_ptr())),
                 tokenizer: OnceLock::new(),
                 _pack_path: c_pack,
                 _peers: c_peers,
@@ -894,6 +1181,9 @@ impl LoadedEngine {
         prompt: &[i32],
         opts: &Ds41SubmitOpts,
     ) -> Result<u32, i32> {
+        if !opts.is_valid(false) {
+            return Err(DS41_ERR_INVALID_ARG);
+        }
         if let Some(f) = self.fn_submit_ex {
             let mut cached: u32 = 0;
             let rc = unsafe {
@@ -951,6 +1241,9 @@ impl LoadedEngine {
             }
             let flag = unsafe { &*(user as *const std::sync::atomic::AtomicBool) };
             c_int::from(flag.load(std::sync::atomic::Ordering::Acquire))
+        }
+        if !opts.is_valid(false) {
+            return Err(DS41_ERR_INVALID_ARG);
         }
         if !opts.is_default() && self.fn_prompt_logprobs_ex.is_none() {
             return Err(DS41_ERR_NOT_FOUND);
@@ -1058,6 +1351,251 @@ impl LoadedEngine {
         self.fn_submit_images_ex.is_some()
     }
 
+    pub fn rdp_info(&self) -> Option<Ds41RdpInfo> {
+        let mut out = Ds41RdpInfo::default();
+        (unsafe { self.fn_rdp_info?(self.eng, &mut out) } == DS41_OK).then_some(out)
+    }
+
+    #[cfg(test)]
+    pub fn fake_for_submit_ex_only(
+        capabilities: u64,
+        submit_images_ex: Option<
+            unsafe extern "C" fn(
+                *mut c_void,
+                *const Ds41ReqParams,
+                *const i32,
+                usize,
+                *mut Ds41ImageRef,
+                usize,
+                *const Ds41SubmitOpts,
+                *mut u32,
+            ) -> i32,
+        >,
+    ) -> Self {
+        unsafe extern "C" fn noop_destroy(_: *mut c_void) {}
+        unsafe extern "C" fn noop_info(_: *const c_void, out: *mut Ds41EngineInfo) -> i32 {
+            if !out.is_null() {
+                *out = std::mem::zeroed();
+            }
+            DS41_OK
+        }
+        unsafe extern "C" fn noop_submit(_: *mut c_void, _: *const Ds41ReqParams, _: *const i32, _: usize) -> i32 {
+            DS41_ERR_NOT_FOUND
+        }
+        unsafe extern "C" fn noop_submit_vl(
+            _: *mut c_void,
+            _: *const Ds41ReqParams,
+            _: *const i32,
+            _: usize,
+            _: *const Ds41ImageInput,
+            _: usize,
+        ) -> i32 {
+            DS41_ERR_NOT_FOUND
+        }
+        unsafe extern "C" fn noop_cancel(_: *mut c_void, _: u64) -> i32 {
+            DS41_OK
+        }
+        unsafe extern "C" fn noop_abort(_: *mut c_void) -> i32 {
+            DS41_OK
+        }
+        unsafe extern "C" fn noop_step(_: *mut c_void, _: *mut Ds41StepToken, _: usize, out: *mut usize) -> i32 {
+            if !out.is_null() {
+                *out = 0;
+            }
+            DS41_OK
+        }
+        unsafe extern "C" fn noop_health(_: *mut c_void, _: u32) -> i32 {
+            DS41_OK
+        }
+        unsafe extern "C" fn noop_metrics(_: *const c_void, out: *mut Ds41Metrics) -> i32 {
+            if !out.is_null() {
+                *out = Ds41Metrics::default();
+            }
+            DS41_OK
+        }
+        Self {
+            capabilities,
+            fn_rdp_info: None,
+            lib: std::ptr::null_mut(),
+            eng: std::ptr::null_mut(),
+            world_size: 4,
+            fn_destroy: noop_destroy,
+            fn_info: noop_info,
+            fn_submit: noop_submit,
+            fn_submit_ex: None,
+            fn_prompt_logprobs: None,
+            fn_prompt_logprobs_cancellable: None,
+            fn_prompt_logprobs_ex: None,
+            fn_submit_vl: noop_submit_vl,
+            fn_cancel: noop_cancel,
+            fn_cancel_async: None,
+            fn_abort_all: noop_abort,
+            fn_step: noop_step,
+            fn_step_early: None,
+            fn_health: noop_health,
+            fn_metrics: noop_metrics,
+            fn_prefix_info: None,
+            fn_prefix_stats: None,
+            fn_submit_images: None,
+            fn_submit_images_ex: submit_images_ex,
+            fn_vision_begin: None,
+            fn_vision_poll: None,
+            fn_vision_cancel: None,
+            fn_idle_tick: None,
+            fn_set_stream_slack: None,
+            fn_set_request_grammar: None,
+            fn_set_request_grammar_v2: None,
+            fn_set_tokenizer: None,
+            fn_spool_acquire_batch: None,
+            fn_spool_commit_key: None,
+            fn_spool_abort_key: None,
+            fn_spool_wait_inflight: None,
+            fn_spool_release_batch: None,
+            fn_spool_stats: None,
+            prod: ProdFns::default(),
+            tokenizer: OnceLock::new(),
+            _pack_path: None,
+            _peers: None,
+            _verbs: None,
+            _glp_path: None,
+            _vision_pack_path: None,
+        }
+    }
+
+    #[cfg(test)]
+    pub fn fake_with_destroy_hook(
+        eng: *mut c_void,
+        on_destroy: unsafe extern "C" fn(*mut c_void),
+    ) -> Self {
+        let mut s = Self::fake_for_submit_ex_only(0, None);
+        s.eng = eng;
+        s.fn_destroy = on_destroy;
+        s
+    }
+
+    #[cfg(test)]
+    #[allow(clippy::too_many_arguments)]
+    pub fn fake_with_driver_hooks(
+        eng: *mut c_void,
+        on_destroy: unsafe extern "C" fn(*mut c_void),
+        on_submit: Option<unsafe extern "C" fn(*mut c_void, *const Ds41ReqParams, *const i32, usize) -> i32>,
+        on_step: Option<unsafe extern "C" fn(*mut c_void, *mut Ds41StepToken, usize, *mut usize) -> i32>,
+        on_cancel_async: Option<unsafe extern "C" fn(*mut c_void, u64) -> i32>,
+        on_prompt_logprobs: Option<
+            unsafe extern "C" fn(
+                *mut c_void,
+                *const i32,
+                usize,
+                *mut f32,
+                *mut i32,
+                *mut f32,
+                Option<FnCancelCheck>,
+                *mut c_void,
+            ) -> i32,
+        >,
+        on_spool_release: Option<unsafe extern "C" fn(*mut c_void, u64)>,
+    ) -> Self {
+        let mut s = Self::fake_with_destroy_hook(eng, on_destroy);
+        if let Some(f) = on_submit {
+            s.fn_submit = f;
+        }
+        if let Some(f) = on_step {
+            s.fn_step = f;
+        }
+        s.fn_cancel_async = on_cancel_async;
+        s.fn_prompt_logprobs_cancellable = on_prompt_logprobs;
+        s.fn_spool_release_batch = on_spool_release;
+        s
+    }
+
+    #[cfg(test)]
+    pub fn fake_with_vision_mode_and_spool_symbols(
+        vision_active: u8,
+        capabilities: u64,
+        eng: *mut c_void,
+        on_info: unsafe extern "C" fn(*const c_void, *mut Ds41EngineInfo) -> i32,
+        on_submit: Option<unsafe extern "C" fn(*mut c_void, *const Ds41ReqParams, *const i32, usize) -> i32>,
+        on_step: Option<unsafe extern "C" fn(*mut c_void, *mut Ds41StepToken, usize, *mut usize) -> i32>,
+        on_cancel_async: Option<unsafe extern "C" fn(*mut c_void, u64) -> i32>,
+    ) -> Self {
+        let _ = vision_active;
+        unsafe extern "C" fn noop_destroy(_: *mut c_void) {}
+        unsafe extern "C" fn dummy_submit_ex(
+            _: *mut c_void,
+            _: *const Ds41ReqParams,
+            _: *const i32,
+            _: usize,
+            _: *mut Ds41ImageRef,
+            _: usize,
+            _: *const Ds41SubmitOpts,
+            _: *mut u32,
+        ) -> i32 {
+            DS41_OK
+        }
+        unsafe extern "C" fn dummy_cancel_async(_: *mut c_void, _: u64) -> i32 {
+            DS41_OK
+        }
+        unsafe extern "C" fn dummy_acq(
+            _: *mut c_void,
+            _: *const Ds41SpoolKeyReq,
+            _: usize,
+            _: u32,
+            _: Option<FnCancelCheck>,
+            _: *mut c_void,
+            _: *mut u64,
+            _: *mut Ds41SpoolKeyRes,
+        ) -> i32 {
+            DS41_OK
+        }
+        unsafe extern "C" fn dummy_commit(
+            _: *mut c_void,
+            _: u64,
+            _: *const u8,
+            _: *const u8,
+            _: u32,
+            _: *const u16,
+            _: *mut u64,
+        ) -> i32 {
+            DS41_OK
+        }
+        unsafe extern "C" fn dummy_abort(_: *mut c_void, _: u64, _: *const u8) -> i32 {
+            DS41_OK
+        }
+        unsafe extern "C" fn dummy_wait(
+            _: *mut c_void,
+            _: u64,
+            _: u32,
+            _: Option<FnCancelCheck>,
+            _: *mut c_void,
+            _: *mut Ds41SpoolKeyRes,
+            _: usize,
+        ) -> i32 {
+            DS41_OK
+        }
+        unsafe extern "C" fn dummy_rel(_: *mut c_void, _: u64) {}
+        unsafe extern "C" fn dummy_stats(_: *const c_void, _: *mut Ds41SpoolStats) -> i32 {
+            DS41_OK
+        }
+        let mut s = Self::fake_with_driver_hooks(
+            eng,
+            noop_destroy,
+            on_submit,
+            on_step,
+            on_cancel_async.or(Some(dummy_cancel_async)),
+            None,
+            Some(dummy_rel),
+        );
+        s.capabilities = capabilities;
+        s.fn_info = on_info;
+        s.fn_submit_images_ex = Some(dummy_submit_ex);
+        s.fn_spool_acquire_batch = Some(dummy_acq);
+        s.fn_spool_commit_key = Some(dummy_commit);
+        s.fn_spool_abort_key = Some(dummy_abort);
+        s.fn_spool_wait_inflight = Some(dummy_wait);
+        s.fn_spool_stats = Some(dummy_stats);
+        s
+    }
+
     pub fn supports_per_req_glp(&self) -> bool {
         self.fn_submit_ex.is_some() && (self.info().capabilities & DS41_CAP_PER_REQ_GLP) != 0
     }
@@ -1080,6 +1618,9 @@ impl LoadedEngine {
         images: &mut [Ds41ImageRef],
         opts: &Ds41SubmitOpts,
     ) -> Result<u32, i32> {
+        if !opts.is_valid(!images.is_empty()) {
+            return Err(DS41_ERR_INVALID_ARG);
+        }
         if let Some(f) = self.fn_submit_images_ex {
             let mut cached: u32 = 0;
             let rc = unsafe {
@@ -1243,6 +1784,134 @@ impl LoadedEngine {
         unsafe { (self.fn_cancel)(self.eng, req_id) }
     }
 
+    pub fn cancel_async(&self, request_id: u64) -> i32 {
+        match self.fn_cancel_async {
+            Some(f) => unsafe { f(self.eng, request_id) },
+            None => DS41_ERR_NOT_FOUND,
+        }
+    }
+
+    pub fn supports_img_spool(&self) -> bool {
+        (self.capabilities & DS41_CAP_IMG_SPOOL) != 0
+            && self.fn_submit_images_ex.is_some()
+            && self.fn_cancel_async.is_some()
+            && self.fn_spool_acquire_batch.is_some()
+            && self.fn_spool_commit_key.is_some()
+            && self.fn_spool_abort_key.is_some()
+            && self.fn_spool_wait_inflight.is_some()
+            && self.fn_spool_release_batch.is_some()
+            && self.fn_spool_stats.is_some()
+    }
+
+    pub fn spool_acquire_batch(
+        &self,
+        reqs: &[Ds41SpoolKeyReq],
+        timeout_ms: u32,
+        should_cancel: Option<FnCancelCheck>,
+        cancel_user: *mut c_void,
+        out_res: &mut [Ds41SpoolKeyRes],
+    ) -> Result<u64, i32> {
+        let Some(f) = self.fn_spool_acquire_batch else {
+            return Err(DS41_ERR_NOT_FOUND);
+        };
+        if out_res.len() < reqs.len() {
+            return Err(DS41_ERR_INVALID_ARG);
+        }
+        let mut handle: u64 = 0;
+        let rc = unsafe {
+            f(
+                self.eng,
+                reqs.as_ptr(),
+                reqs.len(),
+                timeout_ms,
+                should_cancel,
+                cancel_user,
+                &mut handle,
+                out_res.as_mut_ptr(),
+            )
+        };
+        if rc == DS41_OK { Ok(handle) } else { Err(rc) }
+    }
+
+    pub fn spool_commit_key(
+        &self,
+        batch_handle: u64,
+        spool_key: &[u8; 32],
+        vision_identity_sha256: &[u8; 32],
+        rows: u32,
+        bf16_rows: &[u16],
+    ) -> Result<u64, i32> {
+        let Some(f) = self.fn_spool_commit_key else {
+            return Err(DS41_ERR_NOT_FOUND);
+        };
+        let Some(expected_elems) = (rows as usize).checked_mul(crate::vision_cache::FEATURE_DIM) else {
+            return Err(DS41_ERR_INVALID_ARG);
+        };
+        if bf16_rows.len() != expected_elems {
+            return Err(DS41_ERR_INVALID_ARG);
+        }
+        let mut file_gen: u64 = 0;
+        let rc = unsafe {
+            f(
+                self.eng,
+                batch_handle,
+                spool_key.as_ptr(),
+                vision_identity_sha256.as_ptr(),
+                rows,
+                bf16_rows.as_ptr(),
+                &mut file_gen,
+            )
+        };
+        if rc == DS41_OK { Ok(file_gen) } else { Err(rc) }
+    }
+
+    pub fn spool_abort_key(&self, batch_handle: u64, spool_key: &[u8; 32]) -> i32 {
+        let Some(f) = self.fn_spool_abort_key else {
+            return DS41_ERR_NOT_FOUND;
+        };
+        unsafe { f(self.eng, batch_handle, spool_key.as_ptr()) }
+    }
+
+    pub fn spool_wait_inflight(
+        &self,
+        batch_handle: u64,
+        timeout_ms: u32,
+        should_cancel: Option<FnCancelCheck>,
+        cancel_user: *mut c_void,
+        inout_res: &mut [Ds41SpoolKeyRes],
+    ) -> i32 {
+        let Some(f) = self.fn_spool_wait_inflight else {
+            return DS41_ERR_NOT_FOUND;
+        };
+        unsafe {
+            f(
+                self.eng,
+                batch_handle,
+                timeout_ms,
+                should_cancel,
+                cancel_user,
+                inout_res.as_mut_ptr(),
+                inout_res.len(),
+            )
+        }
+    }
+
+    pub fn spool_release_batch(&self, batch_handle: u64) {
+        if let Some(f) = self.fn_spool_release_batch {
+            unsafe { f(self.eng, batch_handle) }
+        }
+    }
+
+    #[allow(dead_code)]
+    pub fn spool_stats(&self) -> Result<Ds41SpoolStats, i32> {
+        let Some(f) = self.fn_spool_stats else {
+            return Err(DS41_ERR_NOT_FOUND);
+        };
+        let mut out = Ds41SpoolStats::default();
+        let rc = unsafe { f(self.eng, &mut out) };
+        if rc == DS41_OK { Ok(out) } else { Err(rc) }
+    }
+
     pub fn abort_all(&self) -> i32 {
         unsafe { (self.fn_abort_all)(self.eng) }
     }
@@ -1392,7 +2061,9 @@ impl Drop for LoadedEngine {
     fn drop(&mut self) {
         unsafe {
             (self.fn_destroy)(self.eng);
-            dlclose(self.lib);
+            if !self.lib.is_null() {
+                dlclose(self.lib);
+            }
         }
     }
 }

@@ -566,7 +566,6 @@ public:
     void clear() noexcept { jobs_.clear(); }
     size_t size() const noexcept { return jobs_.size(); }
 
-private:
     // Rows that queued jobs will still allocate.
     size_t pending_row_bytes() const noexcept {
         size_t n = 0u;
@@ -576,6 +575,7 @@ private:
         return n;
     }
 
+private:
     std::list<Job> jobs_;
     uint64_t last_id_ = 0u; // ids are never reused
 };

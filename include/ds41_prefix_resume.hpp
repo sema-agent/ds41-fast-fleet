@@ -195,6 +195,25 @@ inline int32_t common_prefix_len(const int32_t* a, size_t na, const int32_t* b, 
     return static_cast<int32_t>(std::min<size_t>(i, static_cast<size_t>(INT32_MAX)));
 }
 
+inline constexpr uint16_t kMaxProvSegs = 64u;
+inline constexpr uint32_t kVisClassUnspecified = 0u;
+inline constexpr uint32_t kVisClassText        = 1u;
+inline constexpr uint32_t kVisClassVision      = 2u;
+inline constexpr uint32_t kSmallPrefillClassBit = 1u << 16;
+inline constexpr uint8_t  kProvReplayUnset    = 0u;
+inline constexpr uint8_t  kProvReplayOff      = 1u;
+inline constexpr uint8_t  kProvReplayOn       = 2u;
+inline constexpr uint8_t  kProvReplayConflict = 3u;
+
+// One contiguous provenance segment [prev_end, end) recording dispatch & vision class (12 B for NVMe KV v3).
+struct ChunkProvSeg {
+    int32_t  end        = 0;
+    uint32_t disp_class = 0u;
+    uint32_t vis_class  = kVisClassUnspecified;
+};
+static_assert(sizeof(ChunkProvSeg) == 12u, "ChunkProvSeg must be 12 bytes");
+static_assert(std::is_trivially_copyable_v<ChunkProvSeg>, "ChunkProvSeg must be trivially copyable");
+
 // Which positions of a slot hold compressed entries whose bytes provably equal
 // what a cold prefill (of any prompt sharing those tokens) would write.
 struct Provenance {
@@ -209,8 +228,41 @@ struct Provenance {
     // DS41_PREFIX_MICRO_CONT: a chunk of <= 1024 rows that ran the prefill kernels counts as such a
     // chunk. Those are the forced continuations and every other text chunk (see kBinvSmallMaxM).
     int32_t relaxed_end   = 0;
+    // Segmented provenance table (per-chunk class tracking for NVMe KV v3 & multimodal persistence).
+    uint16_t seg_count      = 0u;
+    uint8_t  seg_overflow   = 0u;
+    uint8_t  ced_replay_128 = kProvReplayUnset;
+    std::array<ChunkProvSeg, kMaxProvSegs> segs{};
 
     void reset() noexcept { *this = Provenance{}; }
+
+    int32_t segs_covered_end() const noexcept {
+        return (seg_count > 0u && seg_count <= kMaxProvSegs) ? segs[seg_count - 1u].end : 0;
+    }
+
+    void clip_segs(int32_t len) noexcept {
+        if (len <= 0) {
+            seg_count = 0u;
+            seg_overflow = 0u;
+            return;
+        }
+        const uint16_t n = std::min<uint16_t>(seg_count, static_cast<uint16_t>(kMaxProvSegs));
+        seg_count = n;
+        if (seg_overflow && seg_count > 0u && len <= segs[seg_count - 1u].end) {
+            seg_overflow = 0u;
+        }
+        while (seg_count > 0u) {
+            const int32_t prev_end = (seg_count >= 2u) ? segs[seg_count - 2u].end : 0;
+            if (prev_end >= len) {
+                --seg_count;
+            } else {
+                if (segs[seg_count - 1u].end > len) segs[seg_count - 1u].end = len;
+                break;
+            }
+        }
+    }
+
+    void truncate(int32_t len) noexcept { adopt_checkpoint(len); }
 
     // After an existing PREFIX_PARK checkpoint adoption at `len` (or any
     // truncation): entries below len are untouched, the next chunk starts at
@@ -220,6 +272,7 @@ struct Provenance {
         strict_end = std::min(strict_end, floor_to(len, std::max(1, strict_chunk)));
         relaxed_end = std::min(relaxed_end, len);
         strict_frozen = true;
+        clip_segs(len);
     }
 
     // Called on rank 0 after every successful single-slot prefill forward. `small_prefill_class`:
@@ -227,7 +280,8 @@ struct Provenance {
     // every layer (forced or a text chunk). Larger chunks ignore it.
     void observe_prefill_chunk(int32_t pos0, int32_t m, int32_t prompt_total_len, int32_t chunk_c,
                                const DispatchThresholds& th = DispatchThresholds{},
-                               bool small_prefill_class = false) noexcept {
+                               bool small_prefill_class = false,
+                               uint32_t vis_class = kVisClassUnspecified) noexcept {
         if (pos0 < 0 || m <= 0) return;
         const int64_t end = static_cast<int64_t>(pos0) + m;
         // Level 1.
@@ -244,6 +298,26 @@ struct Provenance {
             : small_prefill_class;
         if (full_class && pos0 <= relaxed_end && end > relaxed_end) {
             relaxed_end = static_cast<int32_t>(std::min<int64_t>(end, INT32_MAX));
+        }
+        // Segmented provenance (NVMe KV v3).
+        if (!seg_overflow) {
+            const int32_t prev_end = segs_covered_end();
+            if (pos0 <= prev_end) {
+                if (pos0 < prev_end) clip_segs(pos0);
+                const int32_t end32 = static_cast<int32_t>(std::min<int64_t>(end, INT32_MAX));
+                const uint32_t dc = dispatch_class(m, th) |
+                    ((m <= kBinvSmallMaxM && small_prefill_class) ? kSmallPrefillClassBit : 0u);
+                if (seg_count > 0u && segs[seg_count - 1u].disp_class == dc &&
+                    segs[seg_count - 1u].vis_class == vis_class) {
+                    segs[seg_count - 1u].end = end32;
+                } else if (seg_count < kMaxProvSegs) {
+                    segs[seg_count++] = ChunkProvSeg{end32, dc, vis_class};
+                } else {
+                    seg_overflow = 1u;
+                }
+            } else {
+                seg_overflow = 1u;
+            }
         }
     }
 };

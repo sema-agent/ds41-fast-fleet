@@ -22,6 +22,7 @@
 // ============================================================================
 
 #include "ds41_kv_nvme_l2.hpp" // CRC32C (software), SHA-256, private directory and exact I/O helpers
+#include "ds41_prefix_resume.hpp"
 
 #include <array>
 #include <cerrno>
@@ -52,7 +53,7 @@ inline constexpr uint32_t kMaxRecords   = 512u;
 inline constexpr uint32_t kMaxBlocks    = 1024u; // per record: 1M tokens need about 920
 inline constexpr uint64_t kDirOffset    = kBlockBytes;
 inline constexpr uint64_t kDataOffset   = kDirOffset + static_cast<uint64_t>(kMaxRecords) * kEntryBytes;
-inline constexpr uint32_t kFormatVersion = 2u;
+inline constexpr uint32_t kFormatVersion = 3u;
 inline constexpr uint64_t kUsageOffset  = kSectorBytes;                 // kMaxRecords x UsageSlot
 inline constexpr uint64_t kTtlOffset    = kUsageOffset + 4u * kSectorBytes; // one UsageSlot: {1, TTL seconds}
 inline constexpr uint64_t kBitmapOffset = 65536u;
@@ -91,6 +92,13 @@ struct SnapMeta {
     int32_t dspark_num_layers = 0, dspark_win_last_pos = -1, dspark_win_valid_count = 0;
 };
 
+// RecordMeta::reserved bit 0: ckpt_len checkpoint stands on decode-written rows (DS41_PREFIX_REUSE_DECODE_CKPT=1).
+inline constexpr uint32_t kRecordFlagDecodeDerived = 1u;
+// RecordMeta::reserved bit 1: record was produced under DS41_CED_REPLAY_128=1 (isolated from OFF).
+inline constexpr uint32_t kRecordFlagCedReplay128      = 2u;
+// RecordMeta::reserved bit 2: record provenance experienced mixed OFF/ON conflict (matches neither mode).
+inline constexpr uint32_t kRecordFlagCedReplayConflict = 4u;
+
 struct RecordMeta {
     uint64_t uid = 0;           // chosen by rank 0, same on every rank
     uint64_t token_digest = 0;  // token_hash of the stored tokens [0, len)
@@ -105,9 +113,39 @@ struct RecordMeta {
     uint32_t n_blocks = 0;
     uint32_t reserved = 0;
     SnapMeta snap{};
+    // Format v3: vision metadata integrity digest + segmented provenance + 4-rank commitment digest (M08).
+    uint8_t  vision_meta_sha256[32]{};
+    uint32_t vision_meta_bytes = 0u;
+    uint16_t prov_seg_count = 0u;
+    uint8_t  prov_seg_overflow = 0u;
+    uint8_t  v3_pad = 0u;
+    uint8_t  prov_segs_sha256[32]{};
+    prefix_resume::ChunkProvSeg prov_segs[prefix_resume::kMaxProvSegs]{};
 };
 static_assert(std::is_trivially_copyable<RecordMeta>::value, "RecordMeta is written as bytes");
-static_assert(sizeof(RecordMeta) == 136u, "scripts/nvme_kv_ctl.py reads this layout");
+static_assert(sizeof(RecordMeta) == 976u, "scripts/nvme_kv_ctl.py reads this layout");
+
+// Canonical digest of NVMe v3 segmented provenance table (agreed by all 4 ranks on spill & restore).
+inline Digest compute_prov_segs_sha256(
+    const prefix_resume::ChunkProvSeg* segs,
+    uint16_t count,
+    uint8_t overflow
+) noexcept {
+    kv_l2::Sha256 h;
+    static constexpr char kTag[] = "ds41-nvme-prov-v3";
+    h.update(kTag, sizeof(kTag)); // includes trailing '\0'
+    const uint16_t n = std::min<uint16_t>(count, static_cast<uint16_t>(prefix_resume::kMaxProvSegs));
+    h.update_le32(static_cast<uint32_t>(n));
+    h.update_le32(static_cast<uint32_t>(overflow ? 1u : 0u));
+    if (segs != nullptr) {
+        for (uint16_t i = 0u; i < n; ++i) {
+            h.update_le32(static_cast<uint32_t>(segs[i].end));
+            h.update_le32(segs[i].disp_class);
+            h.update_le32(segs[i].vis_class);
+        }
+    }
+    return h.finish();
+}
 
 struct DiskEntry {
     char       magic[8];
@@ -214,7 +252,12 @@ public:
         if (!buf_.ensure(kEntryBytes)) return fail("out of memory");
         std::string reason = "new file";
         bool reuse = false;
-        if (st.st_size > 0) reuse = check_super(static_cast<uint64_t>(st.st_size), identity, &reason);
+        const uint64_t on_disk = static_cast<uint64_t>(st.st_size);
+        uint64_t laid_out = 0;
+        if (on_disk > 0) reuse = check_super(on_disk, identity, &laid_out, &reason);
+        if (reuse && (laid_out != size_ || on_disk != size_) && !extend(laid_out, identity)) {
+            return fail("cannot extend " + path_ + ": " + std::strerror(errno));
+        }
         if (!reuse) {
             if (!format(identity)) return fail("cannot preallocate " + path_ + ": " + std::strerror(errno));
             if (fresh) *fresh = reason;
@@ -264,6 +307,7 @@ public:
     const std::string& path() const noexcept { return path_; }
     uint32_t total_blocks() const noexcept { return n_blocks_; }
     uint32_t free_blocks() const { std::lock_guard<std::mutex> lk(mu_); return free_blocks_; }
+    uint32_t used_blocks() const { std::lock_guard<std::mutex> lk(mu_); return n_blocks_ - free_blocks_; }
     size_t count() const { std::lock_guard<std::mutex> lk(mu_); return recs_.size(); }
     std::vector<uint64_t> uids() const {
         std::lock_guard<std::mutex> lk(mu_);
@@ -764,12 +808,13 @@ private:
         const Digest d = kv_l2::sha256_bytes(sb, offsetof(Superblock, sha));
         return std::memcmp(sb->magic, kSuperMagic, 8u) == 0 && std::memcmp(d.data(), sb->sha, 32u) == 0;
     }
-    bool check_super(uint64_t file_size, const Digest& identity, std::string* why) {
+    bool check_super(uint64_t file_size, const Digest& identity, uint64_t* laid_out, std::string* why) {
         Superblock sb;
-        if (file_size != size_) { *why = "file size changed"; return false; }
         if (!read_super(&sb)) { *why = "bad superblock"; return false; }
-        if (sb.version != kFormatVersion || sb.entry_bytes != kEntryBytes || sb.file_bytes != size_ ||
+        if (sb.version != kFormatVersion || sb.entry_bytes != kEntryBytes ||
             sb.max_records != kMaxRecords || sb.block_bytes != kBlockBytes) { *why = "other format"; return false; }
+        if (file_size < sb.file_bytes || sb.file_bytes > size_) { *why = "file size changed"; return false; }
+        *laid_out = sb.file_bytes;
         if (std::memcmp(sb.identity, identity.data(), 32u) != 0) {
             *why = "engine, weights or settings changed";
             return false;
@@ -777,17 +822,25 @@ private:
         return true;
     }
     // Empty the file (its old extents are freed), preallocate it and write the superblock last.
-    bool format(const Digest& identity) {
-        if (::ftruncate(fd_, 0) != 0) return false;
+    bool format(const Digest& identity) { return preallocate(0) && write_super(identity); }
+    bool extend(uint64_t laid_out, const Digest& identity) {
+        if (laid_out == size_) return ::ftruncate(fd_, static_cast<off_t>(size_)) == 0;
+        return preallocate(laid_out) && write_super(identity);
+    }
+    bool preallocate(uint64_t from) {
+        if (::ftruncate(fd_, static_cast<off_t>(from)) != 0) return false;
 #if defined(__linux__)
-        if (const int e = ::posix_fallocate(fd_, 0, static_cast<off_t>(size_)); e != 0) {
-            if (::ftruncate(fd_, 0) != 0) { /* keep the first error */ }
+        if (const int e = ::posix_fallocate(fd_, static_cast<off_t>(from), static_cast<off_t>(size_ - from)); e != 0) {
+            if (::ftruncate(fd_, static_cast<off_t>(from)) != 0) { /* keep the first error */ }
             errno = e;
             return false;
         }
 #else
         if (::ftruncate(fd_, static_cast<off_t>(size_)) != 0) return false;
 #endif
+        return true;
+    }
+    bool write_super(const Digest& identity) {
         Superblock sb;
         std::memset(static_cast<void*>(&sb), 0, sizeof(sb));
         std::memcpy(sb.magic, kSuperMagic, 8u);

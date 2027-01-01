@@ -39,8 +39,16 @@ $(BUILD)/host/%.o: %.cpp
 	@mkdir -p $(@D)
 	$(CXX) $(CXXFLAGS) -fPIC -pthread -c $< -o $@
 
-$(BUILD)/libds41_mock.$(SHLIB_EXT): src/mock_engine.cpp $(BUILD)/host/src/ds41_glp.o include/ds41_tp2_idle_load.hpp include/ds41_fast.h include/ds41_config.h include/ds41_glp.hpp include/ds41_dual_glp.hpp include/ds41_grammar_mask.hpp include/ds41_numeric_guard.hpp include/ds41_sampler.hpp include/ds41_spec_oracle.hpp include/ds41_kv_state.hpp include/ds41_kv_layout.hpp include/ds41_c1_decode.hpp include/ds41_moe_tetris.hpp include/ds41_predraft_compact.hpp include/ds41_spec.hpp include/ds41_sched.hpp include/ds41_vision_inject.hpp include/ds41_prefix_image.hpp include/ds41_prefix_resume.hpp include/ds41_force_prefill_fast.hpp include/ds41_vision_job.hpp include/ds41_vision_tp.hpp | $(BUILD)
-	$(CXX) $(CXXFLAGS) $(SHLIB_FLG) src/mock_engine.cpp $(BUILD)/host/src/ds41_glp.o -o $@
+$(BUILD)/libds41_mock.$(SHLIB_EXT): src/mock_engine.cpp $(BUILD)/host/src/ds41_rdp.o $(BUILD)/host/src/ds41_glp.o include/ds41_tp2_idle_load.hpp include/ds41_fast.h include/ds41_prod_abi.h include/ds41_config.h include/ds41_rdp.hpp include/ds41_glp.hpp include/ds41_dual_glp.hpp include/ds41_grammar_mask.hpp include/ds41_numeric_guard.hpp include/ds41_sampler.hpp include/ds41_spec_oracle.hpp include/ds41_kv_state.hpp include/ds41_kv_layout.hpp include/ds41_c1_decode.hpp include/ds41_moe_tetris.hpp include/ds41_predraft_compact.hpp include/ds41_spec.hpp include/ds41_sched.hpp include/ds41_vision_inject.hpp include/ds41_prefix_image.hpp include/ds41_prefix_resume.hpp include/ds41_force_prefill_fast.hpp include/ds41_vision_job.hpp include/ds41_vision_tp.hpp include/ds41_img_spool.hpp include/ds41_vision_submit_helper.hpp | $(BUILD)
+	$(CXX) $(CXXFLAGS) $(SHLIB_FLG) src/mock_engine.cpp $(BUILD)/host/src/ds41_rdp.o $(BUILD)/host/src/ds41_glp.o -o $@
+	@syms=$$(nm $(if $(filter Darwin,$(UNAME_S)),-gU,-D --defined-only) $@); \
+	for sym in ds41_engine_rdp_info ds41_engine_cluster_mem_mib ds41_engine_cancel_async ds41_engine_math_prov_sig \
+	           ds41_engine_spool_acquire_batch ds41_engine_spool_commit_key \
+	           ds41_engine_spool_abort_key ds41_engine_spool_wait_inflight \
+	           ds41_engine_spool_release_batch ds41_engine_spool_stats \
+	           ds41_engine_sched_switches; do \
+	  printf '%s\n' "$$syms" | grep -Eq " T _?$${sym}$$" || { echo "ERROR: missing ABI v7 symbol $$sym in $@" >&2; exit 1; }; \
+	done
 
 $(BUILD)/test_core: tests/test_core.cpp $(BUILD)/host/src/cpu_ref_layer.o include/ds41_config.h include/ds41_sampler.hpp include/ds41_kv_state.hpp include/ds41_spec.hpp include/ds41_sched.hpp include/ds41_cpu_ref.hpp | $(BUILD)
 	$(CXX) $(CXXFLAGS) tests/test_core.cpp $(BUILD)/host/src/cpu_ref_layer.o -o $@
@@ -78,12 +86,54 @@ test-engram-hot-cache-tsan: tests/test_engram_hot_cache.cpp include/ds41_engram_
 $(BUILD)/test_engram_hot_cache: tests/test_engram_hot_cache.cpp include/ds41_engram_hot_cache.hpp include/ds41_engram_rowcache_4way.hpp include/ds41_host_worker_pool.hpp include/ds41_engram_uring.hpp include/ds41_engram_stall_log.hpp include/ds41_config.h | $(BUILD)
 	$(CXX) $(CXXFLAGS) -pthread tests/test_engram_hot_cache.cpp -o $@
 
+$(BUILD)/gen/face1_spool_validate.inc: src/engine/14_c_api.cuh tests/extract_methods.py Makefile
+	@mkdir -p $(@D)
+	python3 -B tests/extract_methods.py $< $@ 'static bool validate_spool_image_spans('
+
+FACE1_VISION_SPOOL_DEPS := tests/test_face1_vision_spool_host.cpp $(BUILD)/gen/face1_spool_validate.inc \
+	include/ds41_fast.h include/ds41_vision_submit_helper.hpp include/ds41_img_spool.hpp include/ds41_vision_inject.hpp
+$(BUILD)/test_face1_vision_spool_host: $(FACE1_VISION_SPOOL_DEPS) | $(BUILD)
+	$(CXX) $(CXXFLAGS) -I$(BUILD)/gen -pthread $< -o $@
+test-host: $(BUILD)/test_face1_vision_spool_host
+
+FACE2_SPOOL_STREAMING_DEPS := tests/test_face2_spool_and_streaming_host.cpp \
+	include/ds41_fast.h include/ds41_img_spool.hpp include/ds41_vision_submit_helper.hpp \
+	include/ds41_vision_inject.hpp include/ds41_vision_dp.hpp include/ds41_vision_roce_bcast.hpp \
+	include/ds41_gpu_direct_ring.hpp $(BUILD)/host/src/gpu_direct_ring.o
+$(BUILD)/test_face2_spool_and_streaming_host: $(FACE2_SPOOL_STREAMING_DEPS) | $(BUILD)
+	$(CXX) $(CXXFLAGS) -pthread $< $(BUILD)/host/src/gpu_direct_ring.o -o $@
+test-host: $(BUILD)/test_face2_spool_and_streaming_host
+
+FACE1_NVME_V3_DEPS := tests/test_face1_nvme_v3_host.cpp \
+	include/ds41_nvme_kv_store.hpp include/ds41_nvme_kv_tier.hpp \
+	include/ds41_prefix_image.hpp include/ds41_prefix_resume.hpp \
+	include/ds41_img_spool.hpp include/ds41_vision_submit_helper.hpp \
+	src/engine/05_ctrl_protocol.cuh scripts/nvme_kv_ctl.py
+$(BUILD)/test_face1_nvme_v3_host: $(FACE1_NVME_V3_DEPS) | $(BUILD)
+	$(CXX) $(CXXFLAGS) -pthread $< -o $@
+test-host: $(BUILD)/test_face1_nvme_v3_host
+
+$(BUILD)/test_rdp_math_host: tests/test_rdp_math_host.cpp $(BUILD)/host/src/ds41_rdp.o $(BUILD)/host/src/ds41_glp.o | $(BUILD)
+	$(CXX) $(CXXFLAGS) -ffp-contract=off -pthread $(filter %.cpp %.o,$^) -o $@
+$(BUILD)/test_rdp_loader_host: tests/test_rdp_loader_host.cpp $(BUILD)/host/src/ds41_rdp.o $(BUILD)/host/src/ds41_glp.o $(BUILD)/host/src/mock_engine.o | $(BUILD)
+	$(CXX) $(CXXFLAGS) -ffp-contract=off -pthread $(filter %.cpp %.o,$^) -o $@
+$(BUILD)/test_rdp_exit78_host: tests/test_rdp_exit78_host.cpp $(BUILD)/host/src/ds41_rdp.o $(BUILD)/host/src/ds41_glp.o $(BUILD)/host/src/mock_engine.o | $(BUILD)
+	$(CXX) $(CXXFLAGS) -ffp-contract=off -pthread $(filter %.cpp %.o,$^) -o $@
+$(BUILD)/test_img_spool_host: tests/test_img_spool_host.cpp include/ds41_img_spool.hpp include/ds41_fast.h | $(BUILD)
+	$(CXX) $(CXXFLAGS) -pthread $< -o $@
+RANK_STATUS_HOST_DEPS := tests/test_rank_status_host.cpp include/ds41_rank_status.hpp include/ds41_prod_abi.h include/ds41_fast.h include/ds41_kv_vmm.hpp include/ds41_spec_memory.hpp include/ds41_config.h
+$(BUILD)/test_rank_status_host: $(RANK_STATUS_HOST_DEPS) | $(BUILD)
+	$(CXX) $(CXXFLAGS) -pthread $< -o $@
+$(BUILD)/test_fwd_guard_host: tests/test_fwd_guard_host.cpp include/ds41_fwd_guard.hpp | $(BUILD)
+	$(CXX) $(CXXFLAGS) -pthread $< -o $@
+test-host: $(BUILD)/test_rdp_math_host $(BUILD)/test_rdp_loader_host $(BUILD)/test_rdp_exit78_host $(BUILD)/test_img_spool_host $(BUILD)/test_rank_status_host $(BUILD)/test_fwd_guard_host
+
 $(BUILD)/test_glp_and_embed_host: tests/test_glp_and_embed_host.cpp $(BUILD)/host/src/ds41_glp.o include/ds41_glp.hpp include/ds41_sharded_embed.hpp include/ds41_spec.hpp include/ds41_startup_agree.hpp | $(BUILD)
 	$(CXX) $(CXXFLAGS) tests/test_glp_and_embed_host.cpp $(BUILD)/host/src/ds41_glp.o -o $@
 
 DUAL_GLP_HOST_DEPS := tests/test_dual_glp_host.cpp include/ds41_dual_glp.hpp include/ds41_fast.h include/ds41_glp.hpp include/ds41_decode_graph.hpp include/ds41_prefix_resume.hpp include/ds41_sched.hpp include/ds41_spec.hpp include/ds41_config.h
-$(BUILD)/test_dual_glp_host: $(DUAL_GLP_HOST_DEPS) $(BUILD)/host/src/mock_engine.o $(BUILD)/host/src/ds41_glp.o | $(BUILD)
-	$(CXX) $(CXXFLAGS) -pthread tests/test_dual_glp_host.cpp $(BUILD)/host/src/mock_engine.o $(BUILD)/host/src/ds41_glp.o -o $@
+$(BUILD)/test_dual_glp_host: $(DUAL_GLP_HOST_DEPS) $(BUILD)/host/src/mock_engine.o $(BUILD)/host/src/ds41_rdp.o $(BUILD)/host/src/ds41_glp.o | $(BUILD)
+	$(CXX) $(CXXFLAGS) -pthread tests/test_dual_glp_host.cpp $(BUILD)/host/src/mock_engine.o $(BUILD)/host/src/ds41_rdp.o $(BUILD)/host/src/ds41_glp.o -o $@
 test-host: $(BUILD)/test_dual_glp_host
 
 $(BUILD)/test_startup_agree_host: tests/test_startup_agree_host.cpp include/ds41_startup_agree.hpp include/ds41_decode_m32_fast.hpp include/ds41_decode_m192_fast.hpp include/ds41_c1_decode.hpp include/ds41_c1_opt_tree.hpp include/ds41_c1_tree_cost_v2.hpp include/ds41_conc_unify.hpp include/ds41_predraft_compact.hpp include/ds41_ced_w2_tiled.cuh include/ds41_decode_graph.hpp include/ds41_tp_layout.hpp include/ds41_dspark_svd_head.cuh include/ds41_lmhead_g16.hpp include/ds41_lmhead_g16_rt.hpp include/ds41_tp_layout.hpp include/ds41_pdl_fused_epilogue.cuh include/ds41_prefill_superbatch.cuh | $(BUILD)
@@ -92,8 +142,8 @@ $(BUILD)/test_startup_agree_host: tests/test_startup_agree_host.cpp include/ds41
 $(BUILD)/test_spec_oracle_host: tests/test_spec_oracle_host.cpp include/ds41_config.h include/ds41_spec.hpp include/ds41_spec_oracle.hpp | $(BUILD)
 	$(CXX) $(CXXFLAGS) -pthread tests/test_spec_oracle_host.cpp -o $@
 
-$(BUILD)/test_json_grammar_spec_host: tests/test_json_grammar_spec_host.cpp $(BUILD)/host/src/mock_engine.o $(BUILD)/host/src/ds41_glp.o include/ds41_fast.h include/ds41_config.h include/ds41_glp.hpp include/ds41_dual_glp.hpp include/ds41_grammar_mask.hpp include/ds41_numeric_guard.hpp include/ds41_sampler.hpp include/ds41_spec_oracle.hpp include/ds41_kv_state.hpp include/ds41_kv_layout.hpp include/ds41_c1_decode.hpp include/ds41_moe_tetris.hpp include/ds41_predraft_compact.hpp include/ds41_spec.hpp include/ds41_sched.hpp include/ds41_vision_inject.hpp include/ds41_prefix_image.hpp include/ds41_prefix_resume.hpp include/ds41_force_prefill_fast.hpp include/ds41_vision_job.hpp | $(BUILD)
-	$(CXX) $(CXXFLAGS) -pthread tests/test_json_grammar_spec_host.cpp $(BUILD)/host/src/mock_engine.o $(BUILD)/host/src/ds41_glp.o -o $@
+$(BUILD)/test_json_grammar_spec_host: tests/test_json_grammar_spec_host.cpp $(BUILD)/host/src/mock_engine.o $(BUILD)/host/src/ds41_rdp.o $(BUILD)/host/src/ds41_glp.o include/ds41_fast.h include/ds41_config.h include/ds41_rdp.hpp include/ds41_glp.hpp include/ds41_dual_glp.hpp include/ds41_grammar_mask.hpp include/ds41_numeric_guard.hpp include/ds41_sampler.hpp include/ds41_spec_oracle.hpp include/ds41_kv_state.hpp include/ds41_kv_layout.hpp include/ds41_c1_decode.hpp include/ds41_moe_tetris.hpp include/ds41_predraft_compact.hpp include/ds41_spec.hpp include/ds41_sched.hpp include/ds41_vision_inject.hpp include/ds41_prefix_image.hpp include/ds41_prefix_resume.hpp include/ds41_force_prefill_fast.hpp include/ds41_vision_job.hpp | $(BUILD)
+	$(CXX) $(CXXFLAGS) -pthread tests/test_json_grammar_spec_host.cpp $(BUILD)/host/src/mock_engine.o $(BUILD)/host/src/ds41_rdp.o $(BUILD)/host/src/ds41_glp.o -o $@
 
 test-host: $(BUILD)/test_json_grammar_spec_host
 
@@ -1183,8 +1233,8 @@ $(BUILD)/test_vision_tp_host: tests/test_vision_tp_host.cpp src/engine/04_net_he
 $(BUILD)/test_vision_vit_mma_host: tests/test_vision_vit_mma_host.cpp include/ds41_fast.h include/ds41_vision_vit_mma.hpp include/ds41_vision_inject.hpp include/ds41_vision_tp.hpp include/ds41_vision_dp.hpp include/ds41_startup_agree.hpp include/ds41_config.h | $(BUILD)
 	$(CXX) $(CXXFLAGS) tests/test_vision_vit_mma_host.cpp -o $@
 
-$(BUILD)/test_vision_async_host: tests/test_vision_async_host.cpp src/engine/10c_vision_async.cuh src/engine/12_step_tp4.cuh src/engine/14_c_api.cuh src/runtime/37_early_work.cuh $(BUILD)/host/src/mock_engine.o $(BUILD)/host/src/ds41_glp.o vision/ds41_vision.hpp vision/ds41_vision_cpu_ref.hpp include/ds41_sched.hpp include/ds41_vision_job.hpp include/ds41_spec.hpp include/ds41_kv_make_room.hpp include/ds41_vision_inject.hpp include/ds41_vision_tp.hpp include/ds41_startup_agree.hpp include/ds41_fast.h include/ds41_config.h | $(BUILD)
-	$(CXX) $(CXXFLAGS) tests/test_vision_async_host.cpp $(BUILD)/host/src/mock_engine.o $(BUILD)/host/src/ds41_glp.o -lpthread -o $@
+$(BUILD)/test_vision_async_host: tests/test_vision_async_host.cpp src/engine/10c_vision_async.cuh src/engine/12_step_tp4.cuh src/engine/14_c_api.cuh src/runtime/37_early_work.cuh $(BUILD)/host/src/mock_engine.o $(BUILD)/host/src/ds41_rdp.o $(BUILD)/host/src/ds41_glp.o vision/ds41_vision.hpp vision/ds41_vision_cpu_ref.hpp include/ds41_sched.hpp include/ds41_vision_job.hpp include/ds41_spec.hpp include/ds41_kv_make_room.hpp include/ds41_vision_inject.hpp include/ds41_vision_tp.hpp include/ds41_startup_agree.hpp include/ds41_fast.h include/ds41_config.h | $(BUILD)
+	$(CXX) $(CXXFLAGS) tests/test_vision_async_host.cpp $(BUILD)/host/src/mock_engine.o $(BUILD)/host/src/ds41_rdp.o $(BUILD)/host/src/ds41_glp.o -lpthread -o $@
 
 $(BUILD)/test_vision_dp_auto_host: tests/test_vision_dp_auto_host.cpp include/ds41_vision_dp.hpp include/ds41_vision_job.hpp include/ds41_vision_tp.hpp include/ds41_vision_inject.hpp include/ds41_tp_layout.hpp include/ds41_startup_agree.hpp include/ds41_fast.h include/ds41_config.h | $(BUILD)
 	$(CXX) $(CXXFLAGS) tests/test_vision_dp_auto_host.cpp -o $@
@@ -1293,10 +1343,10 @@ $(BUILD)/gen/startup_mesh_methods.inc: src/engine/06_cluster_mesh.cuh tests/extr
 		'bool idle_control_ok(' \
 		'bool exchange_and_verify_startup_agreement('
 
-STARTUP_SOCKETS_DEPS := tests/test_startup_sockets_host.cpp $(BUILD)/gen/startup_mesh_methods.inc src/engine/04_net_helpers.cuh src/engine/05_ctrl_protocol.cuh include/ds41_startup_agree.hpp include/ds41_mesh3.hpp include/ds41_config.h
+STARTUP_SOCKETS_DEPS := tests/test_startup_sockets_host.cpp $(BUILD)/gen/startup_mesh_methods.inc src/engine/04_net_helpers.cuh src/engine/05_ctrl_protocol.cuh include/ds41_startup_agree.hpp include/ds41_mesh3.hpp include/ds41_rdp.hpp include/ds41_config.h
 
-$(BUILD)/test_startup_sockets_host: $(STARTUP_SOCKETS_DEPS) | $(BUILD)
-	$(CXX) $(CXXFLAGS) -I$(BUILD)/gen -pthread $< -o $@
+$(BUILD)/test_startup_sockets_host: $(STARTUP_SOCKETS_DEPS) $(BUILD)/host/src/ds41_rdp.o $(BUILD)/host/src/ds41_glp.o | $(BUILD)
+	$(CXX) $(CXXFLAGS) -I$(BUILD)/gen -pthread $< $(BUILD)/host/src/ds41_rdp.o $(BUILD)/host/src/ds41_glp.o -o $@
 
 test-host: $(BUILD)/test_startup_sockets_host
 # DS41_ROCE_PREFILL_CTRL and DS41_PREFILL_MULTI_PAIR_CMD. The test runs the control-channel code of the engine, cut out of the CUDA unit.
@@ -2712,6 +2762,7 @@ cuda-check: cuda-check-offload | $(BUILD)
 	$(NVCC) $(NVCC_FLAGS) -c kernels/ds41_drafter_svd_head.cu -o $(BUILD)/ds41_drafter_svd_head.o
 	$(NVCC) $(NVCC_FLAGS) -c kernels/ds41_cert_int8_lmhead.cu -o $(BUILD)/ds41_cert_int8_lmhead.o
 	$(NVCC) $(NVCC_FLAGS) -c kernels/ds41_comm_direct4.cu -o $(BUILD)/ds41_comm_direct4.o
+	$(NVCC) $(NVCC_FLAGS) -Xptxas=--warn-on-spills -c kernels/ds41_rdp.cu -o $(BUILD)/kernel_ds41_rdp.o
 	$(NVCC) $(NVCC_FLAGS) -c kernels/ds41_glp.cu -o $(BUILD)/kernel_ds41_glp.o
 	$(NVCC) $(NVCC_FLAGS) -c vision/ds41_vision_kernels.cu -o $(BUILD)/ds41_vision_kernels.o
 
@@ -2822,7 +2873,7 @@ LIB_CUDA_DEFS := -DDS41_CUDA_MALLOC_SLAB=1 -DDS41_USE_CUDART=1 -DDS41_ENABLE_CUD
 ifeq ($(strip $(PREFIX_RESUME_VALIDATION)),1)
   LIB_CUDA_DEFS += -DDS41_PREFIX_RESUME_VALIDATION=1
 endif
-LIB_CUDA_OBJS := $(BUILD)/ds41_engine.o $(BUILD)/ds41_tp4_runtime.o $(BUILD)/ds41_page_kinds.o $(BUILD)/pack_vmm_loader.o $(BUILD)/tp2_expert_offload.o $(BUILD)/gb10_display_carveout.o $(BUILD)/vision_nvme_offload.o $(BUILD)/ds41_glp.o $(BUILD)/rdma_direct4.o $(BUILD)/gpu_direct_ring.o $(BUILD)/ds41_vision_loader.o $(BUILD)/ds41_vision_kernels.o
+LIB_CUDA_OBJS := $(BUILD)/ds41_engine.o $(BUILD)/ds41_tp4_runtime.o $(BUILD)/ds41_page_kinds.o $(BUILD)/pack_vmm_loader.o $(BUILD)/tp2_expert_offload.o $(BUILD)/gb10_display_carveout.o $(BUILD)/vision_nvme_offload.o $(BUILD)/ds41_glp.o $(BUILD)/ds41_rdp.o $(BUILD)/rdma_direct4.o $(BUILD)/gpu_direct_ring.o $(BUILD)/ds41_vision_loader.o $(BUILD)/ds41_vision_kernels.o
 
 # Optional dgx-spark-networking (sparknet) native C/CUDA transport (strict opt-in; pass SPARKNET_DIR=/path/to/dgx-spark-networking).
 SPARKNET_DIR ?=
@@ -2838,7 +2889,7 @@ $(BUILD)/sparknet_roce_proxy.o: $(SPARKNET_DIR)/sparknet/oneshot/_roce_proxy.c |
 $(BUILD)/%.o: src/%.cu $(LIB_CUDA_HDRS) | $(BUILD)
 	$(NVCC) $(NVCC_FLAGS) $(LIB_CUDA_DEFS) -Xcompiler -fPIC -c $< -o $@
 
-$(BUILD)/ds41_tp4_runtime.o: $(wildcard src/runtime/*.cuh)
+$(BUILD)/ds41_tp4_runtime.o: $(wildcard src/runtime/*.cuh) kernels/ds41_rdp.cu
 $(BUILD)/ds41_engine.o: $(wildcard src/engine/*.cuh) include/ds41_phase_stats.hpp
 
 $(BUILD)/%.o: src/%.cpp $(LIB_CUDA_HDRS) | $(BUILD)
@@ -2852,6 +2903,16 @@ $(BUILD)/ds41_vision_kernels.o: vision/ds41_vision_kernels.cu $(LIB_CUDA_HDRS) |
 
 lib-cuda: $(LIB_CUDA_OBJS)
 	$(NVCC) $(NVCC_FLAGS) --cudart=static --shared -Xlinker -z -Xlinker nodelete $(LIB_CUDA_OBJS) -libverbs -lcuda -lpthread -ldl -o $(BUILD)/libds41_fast.so
+	@syms=$$(nm -D --defined-only $(BUILD)/libds41_fast.so); \
+	for sym in ds41_engine_rdp_info ds41_engine_cancel_async ds41_engine_math_prov_sig \
+	           ds41_engine_spool_acquire_batch ds41_engine_spool_commit_key \
+	           ds41_engine_spool_abort_key ds41_engine_spool_wait_inflight \
+	           ds41_engine_spool_release_batch ds41_engine_spool_stats \
+	           ds41_engine_cluster_mem_v2 ds41_engine_runtime_stats \
+	           ds41_engine_cluster_identity ds41_engine_verify_cluster_release \
+	           ds41_engine_sched_switches; do \
+	  printf '%s\n' "$$syms" | grep -Eq " T $${sym}$$" || { echo "ERROR: missing ABI v7 symbol $$sym in $(BUILD)/libds41_fast.so" >&2; exit 1; }; \
+	done
 
 # Run it on every library before a release and after a change of the CUDA version: no kernel in the check's list may
 # read its predecessor's output before its wait. What it cannot judge may not have grown since the last release.
@@ -3004,7 +3065,7 @@ test-page-kinds-postload-gpu: $(BUILD)/test_page_kinds_gpu
 
 # Compiles the runtime TU into the test; the other library objects satisfy its host references.
 .PHONY: test-numeric-quarantine-gpu
-QUARANTINE_GPU_OBJS := $(BUILD)/ds41_page_kinds.o $(BUILD)/pack_vmm_loader.o $(BUILD)/tp2_expert_offload.o $(BUILD)/gb10_display_carveout.o $(BUILD)/ds41_glp.o $(BUILD)/rdma_direct4.o $(BUILD)/gpu_direct_ring.o
+QUARANTINE_GPU_OBJS := $(BUILD)/ds41_page_kinds.o $(BUILD)/pack_vmm_loader.o $(BUILD)/tp2_expert_offload.o $(BUILD)/gb10_display_carveout.o $(BUILD)/ds41_glp.o $(BUILD)/ds41_rdp.o $(BUILD)/rdma_direct4.o $(BUILD)/gpu_direct_ring.o
 $(BUILD)/test_numeric_quarantine_gpu: tests/test_numeric_quarantine_gpu.cu $(QUARANTINE_GPU_OBJS) $(wildcard src/runtime/*.cuh) $(LIB_CUDA_HDRS) | $(BUILD)
 	$(NVCC) $(NVCC_FLAGS) $(LIB_CUDA_DEFS) $(QUARANTINE_GPU_DEFS) $< $(QUARANTINE_GPU_OBJS) -libverbs -lcuda -lpthread -ldl -o $@
 

@@ -33,6 +33,7 @@ struct PrefillSliceRun {
     bool has_vision_roce_tx = false; // A4: active published vision chunk across slice suspend/resume
     bool vision_tx_is_roce = false;  // A4: true when suspended vision chunk used RoCE Direct-MR (5s timer vs 60s legacy TCP)
     std::chrono::steady_clock::time_point vision_tx_tp{}; // A4: deadline anchor for suspended vision slice
+    ds41::vision_tx::VisionChunkTx vis_tx{}; // H06: direct engine-owned slice vision tx (zero sidecar map)
     int layer = 0; // next layer of the suspended chunk, an encoder layer unless several prompts share the pass
     std::vector<Part> parts;
     bool shared = false;     // forward_tokens_shared() runs the parts, also a single one
@@ -45,6 +46,7 @@ struct PrefillSliceRun {
     int next_rows = 0;  // prompt rows after this chunk
     int prefill_burst_passes = 0; // consecutive decode-deferred burst prefill passes (bounded by kBurstMaxPasses)
     int held = 0;       // consecutive decode-only steps while prefill work waits
+    std::atomic<int> held_atomic{0}; // race-free mirror of `held` for lockless sched_switches snapshot
     int slices = 0;
     int decode_steps = 0;
     double park_ms = 0.0;
@@ -138,7 +140,7 @@ struct ds41_engine_t {
 
     // Real 40-layer TP4 runtime path
     bool use_tp4_runtime = false;
-    bool fatal_faulted = false; // Latched on fatal distributed teardown so direct C ABI callers fail closed.
+    std::atomic<bool> fatal_faulted{false}; // Latched on fatal distributed teardown so direct C ABI callers fail closed.
     int num_bound_layers = 0;
     int max_prefill_chunk = 4096;
     ds41::PrefillFairness prefill_fairness{};
@@ -320,7 +322,7 @@ struct ds41_engine_t {
     // Default on: reuses KV across requests of the same cache namespace. Cross-request state
     // is meant for single-tenant deployments; set DS41_PREFIX_PARK=0 for multi-tenant serving.
     bool prefix_park_enabled = ds41::default_on_unless_zero("DS41_PREFIX_PARK");
-    bool terminal_fault = false;     // latched on fatal cluster teardown to block subsequent graph/step execution
+    std::atomic<bool> terminal_fault{false};     // latched on fatal cluster teardown to block subsequent graph/step execution
     bool step_committed_mutation = false; // set once a step irreversibly mutates request/output state or starts to draft
     bool end_early_enabled = true;   // DS41_END_EARLY (default 1) — immediate DONE flush & slot release!
     // Opt-in live W=128 <think> trace collector (`DS41_TRACE_DUMP_PATH`, strictly OFF by default!)
@@ -340,6 +342,8 @@ struct ds41_engine_t {
     // slot_history (include/ds41_prefix_image.hpp). Empty for text prompts.
     bool prefix_xmodal_enabled = ds41::prefix_image::enabled_from_env();
     std::vector<ds41::prefix_image::Marks> slot_images;
+    std::vector<std::array<uint8_t, 32>> slot_vision_identity;
+    std::vector<uint8_t> slot_vision_identity_valid;
     uint64_t prefix_resume_hits = 0;
     uint64_t prefix_resume_saved_tokens = 0;
     // DS41_PREFIX_CANCEL_PARK (default 1): a cancelled request parks whatever exact state its
@@ -372,6 +376,7 @@ struct ds41_engine_t {
     int  followup_max_rows = ds41::followup_pass::kMaxRows;
     // DS41_L20_CKPT: resume from Layer-20 checkpoints below a prompt end (default on for W in {2, 4}). Set at init.
     bool l20_ckpt_enabled = false;
+    bool evict_spare = ds41::evict_spare::enabled_from_env(); // DS41_PREFIX_EVICT_SPARE, rank 0 decides
     // TP4 prompt-end SWA tail checkpoints (window_0..39): resume directly before prompt end. Set at init.
     bool kept_end_enabled = false;
     // DS41_PRE_THINK_CKPT: continuation-only checkpoint at (P - 1) before trailing <think>.
@@ -394,7 +399,7 @@ struct ds41_engine_t {
     // DS41_KV_VMM (default off): elastic CUDA VMM KV pool grow/shrink timing & terminal fault latch.
     bool startup_complete = false;
     bool kv_vmm_enabled = false;
-    bool kv_vmm_faulted = false;
+    std::atomic<bool> kv_vmm_faulted{false};
     bool kv_vmm_worker_pressure = false;
     uint32_t kv_vmm_next_tx_id = 1u;
     std::chrono::steady_clock::time_point kv_vmm_last_grow{};
@@ -411,6 +416,9 @@ struct ds41_engine_t {
     // 128) so the replay is deliberately too short; outputs are then EXPECTED to diverge.
     int32_t prefix_resume_unsafe_shift = 0;
     ds41::GlpFile glp_file{};
+    ds41::rdp::Switch rdp_sw;
+    ds41::rdp::File rdp_file;
+    ds41::rdp::Err rdp_boot_err = ds41::rdp::Err::Ok;
     uint16_t glp_steered_layers = 0u;
     uint64_t cache_namespace_id = ds41::glp::kStockCacheNamespaceId;
     ds41::pack::PackVmmLoader vmm_loader;
@@ -526,6 +534,20 @@ struct ds41_engine_t {
     // Rank-0 binds 266 BF16 weights zero-copy from vmm_loader (0 extra MiB!) and pre-reserves
     // encoder scratch (~211.3 MiB) BEFORE Engram cache sizing.
     bool                            vision_enabled = false;
+    uint8_t                         vision_mode = DS41_VISION_MODE_OFF;
+    ds41::img_spool::DiskImageSpool img_spool;
+    ds41::HostWorkerPool            spool_assemble_pool{
+        static_cast<int>(ds41::vision_submit::kSpoolParallelAssembleLanes)};
+    ds41::vision_submit::AsyncCancelTable async_cancel;
+    ds41::vision_roce::VisionTransportByteCounters vision_transport_counters;
+    DeviceVisionSlab                rank0_vis_chunk_slab;
+    ds41::vision_tx::VisionChunkTx  rank0_vis_tx;
+    ds41::vision_tx::VisionChunkTx  worker_vis_tx;
+    std::vector<uint32_t>           rank0_vis_chunk_positions;
+    cudaEvent_t                     rank0_vis_done_ev = nullptr;
+    cudaEvent_t                     worker_vis_done_ev = nullptr;
+    DeviceVisionSlab*               rank0_leased_vis_slab = nullptr;
+    DeviceVisionSlab*               slice_leased_vis_slab = nullptr;
     bool                            vision_tp_enabled = false;
     bool                            vision_dp_enabled = false;
     ds41::vision_dp::Mode           vision_dp_mode = ds41::vision_dp::Mode::Off;
@@ -632,5 +654,7 @@ struct ds41_engine_t {
     std::string engine_name = "ds41-fast-sm121a-v0.5-bringup";
     int pin_cpu_core = -1;
     std::atomic<bool> step_thread_pinned{false};
+    ds41::fwd_guard::Watcher fwd_guard;
+    mutable ds41::rank_status::EngineSide rank_status; // 10d_rank_status.cuh. Last: its thread ends first
 };
 

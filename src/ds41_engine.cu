@@ -14,6 +14,9 @@
 // ============================================================================
 
 #include "ds41_fast.h"
+#include "ds41_fwd_guard.hpp"
+#include "ds41_early_guards.hpp"
+#include "ds41_reuse_exact_policy.hpp"
 #include "ds41_arm64_wfet.hpp"
 #include "ds41_attn_shard_load.hpp"
 #include "ds41_block_verify.hpp"
@@ -94,6 +97,8 @@ static_assert(ds41::pre_think_ckpt::kCkptId == ds41::ParkedSlotPrefixManager::kC
 #include "ds41_prefix_cancel_park.hpp"
 #include "ds41_prefix_limits.hpp"
 #include "ds41_prefix_image.hpp"
+#include "ds41_img_spool.hpp"
+#include "ds41_vision_submit_helper.hpp"
 #include "ds41_vision_roce_bcast.hpp"
 #include "ds41_vision_tp.hpp"
 #include "ds41_vision_dp.hpp"
@@ -103,6 +108,7 @@ static_assert(ds41::pre_think_ckpt::kCkptId == ds41::ParkedSlotPrefixManager::kC
 #include "../vision/ds41_vision.hpp"
 #include "../vision/ds41_vision_cpu_ref.hpp"
 #include "ds41_spec_fork_exact.hpp"
+#include "ds41_rank_status.hpp"
 #include "ds41_spec_memory.hpp"
 #include "ds41_corpus_suffix.hpp"
 #include "ds41_stochastic_sam.hpp"
@@ -114,6 +120,7 @@ static_assert(ds41::pre_think_ckpt::kCkptId == ds41::ParkedSlotPrefixManager::kC
 #include "ds41_decode_stage_telemetry.hpp"
 #include "ds41_spec_tree_budget.hpp"
 #include "ds41_nvme_kv_tier.hpp"
+#include "ds41_evict_spare.hpp"
 #include "ds41_startup_agree.hpp"
 #include "ds41_prefill_ctrl.hpp"
 #include "ds41_prefill_pair_run.hpp"
@@ -164,6 +171,7 @@ static_assert(ds41::pre_think_ckpt::kCkptId == ds41::ParkedSlotPrefixManager::kC
 #include <cstring>
 #include <ctime>
 #include <dlfcn.h>
+#include <exception>
 #include <fcntl.h>
 #include <functional>
 #include <limits>
@@ -200,9 +208,11 @@ namespace {
 #include "engine/10_step_common.cuh"
 #include "engine/10b_nvme_kv.cuh"
 #include "engine/10c_vision_async.cuh"
+#include "engine/10d_rank_status.cuh"
 #include "engine/11_worker_step.cuh"
 #include "engine/12_step_tp4.cuh"
 #include "engine/13_step_bringup.cuh"
 } // namespace
 #include "engine/14_c_api.cuh"
+#include "engine/14b_prod_c_api.cuh"
 #undef DS41_ENGINE_TU

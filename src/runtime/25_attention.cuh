@@ -2908,7 +2908,7 @@ bool Ds41Tp4Runtime::run_attention_sublayer(
     tp2_trace_stage(PfStage::Flash, layer_id);
 
     // 6. Grouped LoRA output projection: wo_a (3D-batched Blackwell MXFP8 MMA!) -> wo_b (MMA!) -> TP4 AllReduce / A2A
-    const bool require_fp32 = glp_hc_fold_layer_active(layer_id);
+    const bool require_fp32 = glp_hc_fold_layer_active(layer_id) || rdp_attn_layer_active(layer_id);
     // DS41_GLP_FUSED: the GLP `o_proj` kernel rounds every input element to BF16 before use, and
     // the FP32 and BF16-AG AllReduce paths share one canonical FP32 sum, so BF16-AG is exact here.
     const bool glp_ar_fp32 = require_fp32 && !env_glp_fused_ag();

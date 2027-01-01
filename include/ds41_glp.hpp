@@ -39,6 +39,8 @@ inline constexpr const char* kGlpHookPostLayer = "residual_stream_post_layer";
 inline constexpr const char* kGlpHookHcFoldPreEngram = "hc_fold_pre_engram";
 
 enum class GlpHookPoint : uint8_t {
+    RdpAttn = 2,
+    RdpAttnFfn = 3,
     PostLayerResidual = 0, // "residual_stream_post_layer" (GLP v1/v2/v3): per-stream rank-1 projection on all 4 mHC streams post-FFN
     HcFoldPreEngram   = 1, // "hc_fold_pre_engram" (GLP v3): 4-stream mean-broadcast pre-Engram fold + companion Attention o_proj writer
 };
@@ -127,7 +129,7 @@ inline GlpFusedSwitches effective_glp_fused_switches(const GlpFile& glp, GlpFuse
 }
 
 // Dual-microbatch ping-pong prefill with an active GLP vector (DS41_PP_GLP, default ON).
-// Only `hc_fold_pre_engram` has a ping-pong implementation: both of its hooks act on single rows
+// HcFoldPreEngram and attention-only RDP operate on single rows
 // that the microbatch already owns, so they need no communication and no extra event.
 // 0 restores the v0.7.9 behaviour: any steered layer in the range selects the single-batch path.
 // The two paths issue different collectives, so this switch is part of the startup agreement.
@@ -141,7 +143,8 @@ inline const bool& glp_pingpong_switch_snapshot() noexcept {
 // `layer_steered` is already false for alpha == 0, so alpha 0 always takes the stock path.
 inline constexpr bool glp_layer_blocks_pingpong(
     bool layer_steered, GlpHookPoint hook, bool pingpong_switch) noexcept {
-    return layer_steered && !(pingpong_switch && hook == GlpHookPoint::HcFoldPreEngram);
+    return layer_steered && !(pingpong_switch && (hook == GlpHookPoint::HcFoldPreEngram ||
+                                                  hook == GlpHookPoint::RdpAttn));
 }
 
 struct SyntheticGlpSpec {

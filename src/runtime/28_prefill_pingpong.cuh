@@ -645,6 +645,11 @@ bool Ds41Tp4Runtime::forward_prefill_pingpong_range(
                 mb.h4_a, glp_layer_dir(dir_layer), mb.m_sp, H, glp_alpha_, stream_), "pp glp_hc_fold", err_out);
     };
     auto glp_oproj_rows = [&](const MbView& mb, int L) -> bool {
+        if (rdp_attn_layer_active(L)) {
+            ds41::cuda::rdp::AuditArg site;
+            return check_cuda(ds41::cuda::rdp::launch_project_bf16(mb.sub_out_bf16, mb.m_sp,
+                rdp_hook(L, 0), stream_, rdp_site(site, L, 0, mb.idx ? Ma_sp_stride : 0)), "RDP prefill attention", err_out);
+        }
         if (mb.m_sp <= 0 || !glp_hc_fold_layer_active(L)) return true;
         return check_cuda(
             ds41::cuda::launch_ds41_glp_project_rows_bf16(
@@ -2566,6 +2571,8 @@ bool Ds41Tp4Runtime::forward_prefill_pingpong_range(
     }
 
     // Main Ping-Pong Layer Loop [start_layer, end_layer)
+    const std::initializer_list<RdpRows> audit_ranges = {{0, Ma_sp}, {Ma_sp_stride, Mb_sp}};
+    if (!rdp_audit_begin(start_layer, end_layer, audit_ranges, err_out)) return false;
     for (int L = start_layer; L < end_layer; ++L) {
         // DS41_PREFILL_SLICE: the open FFN post-update of layer L-1 (attention and FFN outputs, both
         // Sinkhorn banks) is live here for A and B. use_skip_h4b means d_h4_b_ holds nothing.
@@ -2587,7 +2594,12 @@ bool Ds41Tp4Runtime::forward_prefill_pingpong_range(
             live.push_back({d_sub_out_bf16_, sub_bytes, d_sub_out_bf16_, 0u});           // SP only
             live.push_back({d_sub_out_band_bf16_, sub_bytes, d_sub_out_band_bf16_, 0u}); // SP only
             append_prefill_common_live(M, live);
+            if (d_rdp_audit_rec_) {
+                rdp_end_ = L;
+                if (!rdp_audit_end("pingpong", audit_ranges, glp_active(), err_out)) return false;
+            }
             if (!prefill_slice_point(L, M, live, err_out)) return false;
+            if (!rdp_audit_begin(L, end_layer, audit_ranges, err_out)) return false;
             p21b_hilo_cached_src = nullptr; // shared weight scratch: split the next hc_fn again
         }
         ds41::pp_prof::ScopeGuard sg_layer(pp_prof, L, ds41::pp_prof::Stage::kLayerWall, stream_);
@@ -4858,6 +4870,7 @@ bool Ds41Tp4Runtime::forward_prefill_pingpong_range(
         if (!check_cuda(cudaGetLastError(), "forward_prefill_pingpong_layer", err_out)) return false;
     }
 
+    if (!rdp_audit_end("pingpong", audit_ranges, glp_active(), err_out)) return false;
     if (pp_prof.active()) {
         pp_prof.finalize_and_report(stream_, comm_stream_);
         cdf_profile.report();

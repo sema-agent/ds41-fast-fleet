@@ -1216,6 +1216,7 @@ inline bool preload_mode_b_residency_from_expb(
 #include "ds41_csa2_cert_tracker.hpp"
 #include "ds41_decode_m192_fast.hpp"
 #include "ds41_glp.hpp"
+#include "ds41_rdp.hpp"
 #include "ds41_grammar_mask.hpp"
 #include "ds41_prefill_slice.hpp"
 #include "ds41_vision_inject.hpp"
@@ -4367,6 +4368,11 @@ public:
     // Invalidates cached decode graphs on change; supports both `residual_stream_post_layer` (v1/v2/v3)
     // and DeepSeek-V4.1-Flash mHC `hc_fold_pre_engram` (v3) hook points across prefill, decode & CUDA graphs.
     bool set_glp(const ds41::GlpFile& glp, std::string* err_out = nullptr);
+    bool set_rdp(const ds41::rdp::File& f, float lambda, uint64_t ns, bool audit, std::string* err = nullptr);
+    void rdp_audit_counts(uint64_t& checked, uint64_t& errors) const noexcept {
+        checked = rdp_checked_.load();
+        errors = rdp_errors_.load();
+    }
     void clear_glp() noexcept;
     bool has_glp() const noexcept { return glp_enabled_; }
     // Boot-time capability: true when a GLP vector with alpha > 0 and >=1 steered layer is loaded.
@@ -5866,6 +5872,26 @@ private:
     bool glp_hc_fold_layer_active(int layer_id) const noexcept {
         return glp_layer_active(layer_id) && glp_hook_point_ == ds41::GlpHookPoint::HcFoldPreEngram;
     }
+    bool rdp_mode() const noexcept {
+        return glp_hook_point_ == ds41::GlpHookPoint::RdpAttn || glp_hook_point_ == ds41::GlpHookPoint::RdpAttnFfn;
+    }
+    bool rdp_attn_layer_active(int l) const noexcept {
+        return rdp_mode() && glp_layer_active(l) && (glp_layer_mask_[l] & 1u);
+    }
+    bool rdp_ffn_layer_active(int l) const noexcept {
+        return glp_hook_point_ == ds41::GlpHookPoint::RdpAttnFfn && glp_layer_active(l) && (glp_layer_mask_[l] & 2u);
+    }
+    const ds41::cuda::rdp::DevHook& rdp_hook(int l, int part) const noexcept { return rdp_hooks_[l][part]; }
+    const ds41::cuda::rdp::AuditArg* rdp_site(ds41::cuda::rdp::AuditArg& arg, int l, int part, int row0 = 0) const {
+        if (!d_rdp_audit_rec_) return nullptr;
+        arg = {d_rdp_audit_rec_ + size_t(row0) * ds41::rdp::kAuditStride, d_rdp_audit_epoch_, 2 * l + part};
+        return &arg;
+    }
+    struct RdpRows { int first, count; };
+    bool runtime_ready(std::string* err) const;
+    bool rdp_audit_begin(int first, int end, std::initializer_list<RdpRows> ranges, std::string* err);
+    bool rdp_audit_end(const char* phase, std::initializer_list<RdpRows> ranges, bool steered, std::string* err);
+    void rdp_audit_summary() const noexcept;
     const float* glp_layer_dir(int layer_id) const noexcept {
         return d_glp_dirs_ + static_cast<size_t>(layer_id) * static_cast<size_t>(kHiddenSize);
     }
@@ -5881,6 +5907,13 @@ private:
     float* d_glp_dirs_ = nullptr; // [kNumLayers, kHiddenSize] FP32 unit directions when active
     double* d_glp_rsqrt_part_ = nullptr; // DS41_GLP_FUSED only: [kMhcSplitScratchMaxM, 8] FP64 partials inside d_glp_dirs_
     size_t glp_device_bytes_ = 0u;
+    ds41::cuda::rdp::DevHook rdp_hooks_[kNumLayers][2]{};
+    uint32_t *d_rdp_audit_rec_ = nullptr, *d_rdp_audit_epoch_ = nullptr;
+    uint32_t rdp_epoch_ = 0;
+    int rdp_first_ = 0, rdp_end_ = 0;
+    bool rdp_first_ffn_only_ = false;
+    uint64_t rdp_phases_ = 0;
+    std::atomic<uint64_t> rdp_checked_{0}, rdp_errors_{0};
 
     // Official 128-token DSpark SWA KV cache (`window_kv_cache[m][slot, 128, 512]` BF16) + seeding scratch
     std::array<__nv_bfloat16*, kDsparkLayers> d_dspark_win_kv_{}; // [max_slots, 128, 512] BF16 per MTP layer

@@ -2,6 +2,137 @@
 #ifndef DS41_ENGINE_TU
 #error "src/engine/11_worker_step.cuh must only be included from src/ds41_engine.cu"
 #endif
+
+// ============================================================================
+// Direct Engine-Owned Vision Bridge (zero global sidecar maps, zero global locks)
+// ============================================================================
+namespace face2_bridge {
+
+inline ds41::img_spool::DiskImageSpool* img_spool(ds41_engine_t* engine) noexcept {
+    return &engine->img_spool;
+}
+inline ds41::vision_submit::AsyncCancelTable* async_cancel(ds41_engine_t* engine) noexcept {
+    return &engine->async_cancel;
+}
+inline DeviceVisionSlab& rank0_vis_chunk_slab(ds41_engine_t* engine) noexcept {
+    return engine->rank0_vis_chunk_slab;
+}
+inline ds41::vision_tx::VisionChunkTx& rank0_vis_tx(ds41_engine_t* engine) noexcept {
+    return engine->rank0_vis_tx;
+}
+inline ds41::vision_tx::VisionChunkTx& worker_vis_tx(ds41_engine_t* engine) noexcept {
+    return engine->worker_vis_tx;
+}
+inline ds41::vision_tx::VisionChunkTx& slice_vis_tx(ds41_engine_t* engine) noexcept {
+    return engine->slice.vis_tx;
+}
+inline std::vector<uint32_t>& rank0_vis_chunk_positions(ds41_engine_t* engine) noexcept {
+    return engine->rank0_vis_chunk_positions;
+}
+inline DeviceVisionSlab* get_rank0_leased_slab(const ds41_engine_t* engine) noexcept {
+    return engine ? engine->rank0_leased_vis_slab : nullptr;
+}
+inline void set_rank0_leased_slab(ds41_engine_t* engine, DeviceVisionSlab* slab) noexcept {
+    if (engine) engine->rank0_leased_vis_slab = slab;
+}
+inline DeviceVisionSlab* get_slice_leased_slab(const ds41_engine_t* engine) noexcept {
+    return engine ? engine->slice_leased_vis_slab : nullptr;
+}
+inline void set_slice_leased_slab(ds41_engine_t* engine, DeviceVisionSlab* slab) noexcept {
+    if (engine) engine->slice_leased_vis_slab = slab;
+}
+inline void handoff_rank0_to_slice_leased_slab(ds41_engine_t* engine) noexcept {
+    if (!engine) return;
+    engine->slice_leased_vis_slab = engine->rank0_leased_vis_slab;
+    engine->rank0_leased_vis_slab = nullptr;
+}
+inline cudaEvent_t ensure_rank0_done_ev(ds41_engine_t* engine) noexcept {
+    if (!engine) return nullptr;
+    if (engine->rank0_vis_done_ev == nullptr) {
+        if (cudaEventCreateWithFlags(&engine->rank0_vis_done_ev, cudaEventDisableTiming) != cudaSuccess) {
+            engine->rank0_vis_done_ev = nullptr;
+        }
+    }
+    return engine->rank0_vis_done_ev;
+}
+inline cudaEvent_t ensure_worker_done_ev(ds41_engine_t* engine) noexcept {
+    if (!engine) return nullptr;
+    if (engine->worker_vis_done_ev == nullptr) {
+        if (cudaEventCreateWithFlags(&engine->worker_vis_done_ev, cudaEventDisableTiming) != cudaSuccess) {
+            engine->worker_vis_done_ev = nullptr;
+        }
+    }
+    return engine->worker_vis_done_ev;
+}
+inline void record_vision_roce_bytes(ds41_engine_t* engine, size_t total_bytes) noexcept {
+    if (!engine || total_bytes == 0u) return;
+    const bool is_ring4 = engine->cluster.sparknet_ring4();
+    const uint32_t flags = (is_ring4 && engine->cluster.vision_roce_chunk_cap_bytes() > 0u)
+        ? ds41::comm::kRingFlagRing4Split
+        : 0u;
+    engine->vision_transport_counters.record_roce_chunk_bytes(total_bytes, flags, is_ring4);
+}
+inline void record_vision_tcp_bytes(ds41_engine_t* engine, size_t total_bytes) noexcept {
+    if (!engine || total_bytes == 0u) return;
+    engine->vision_transport_counters.record_tcp_bytes(total_bytes);
+}
+inline bool fence_vision_tx_or_quarantine(
+    ds41_engine_t* engine,
+    ds41::vision_tx::VisionChunkTx& tx,
+    DeviceVisionSlab* slab,
+    cudaStream_t stream,
+    bool initiate_abort_first = false) noexcept {
+    if (initiate_abort_first) {
+        engine->cluster.abort_after_vision_fault();
+    }
+    if (tx.quarantined()) return false;
+    if (tx.state == ds41::vision_tx::VisionTxState::kIdle) return true;
+    ds41::fwd_guard::Scope vis_fence_scope{"vis_fence", 1};
+    const bool ok = ds41::vision_submit::VisionTxFsm::fence_and_finish(
+        tx,
+        [stream](void* ev) noexcept -> bool {
+            return cudaEventRecord(reinterpret_cast<cudaEvent_t>(ev), stream) == cudaSuccess;
+        },
+        [](void* ev) noexcept -> bool {
+            return DeviceVisionSlab::sync_cuda_event_bounded(reinterpret_cast<cudaEvent_t>(ev), "vis_fence");
+        });
+    if (!ok) {
+        if (slab) slab->leak_for_quarantine();
+        engine->rank_status.fault.store(1u, std::memory_order_release);
+        engine->fatal_faulted = true;
+        engine->terminal_fault = true;
+        if (engine->use_tp4_runtime) engine->tp4_runtime.mark_teardown_quarantined();
+        if (!initiate_abort_first) engine->cluster.abort_after_vision_fault();
+        return false;
+    }
+    return true;
+}
+inline void abort_and_fence_worker_vision(ds41_engine_t* engine) noexcept {
+    if (!engine) return;
+    auto& wtx = worker_vis_tx(engine);
+    auto& stx = slice_vis_tx(engine);
+    const bool any_active =
+        wtx.active() || stx.active() ||
+        wtx.quarantined() || stx.quarantined() ||
+        engine->worker_staged_vis_seq != 0u || engine->slice.has_vision_roce_tx;
+    if (any_active) {
+        engine->cluster.abort_after_vision_fault();
+        cudaStream_t st = engine->use_tp4_runtime ? engine->tp4_runtime.stream() : nullptr;
+        if (wtx.active()) {
+            (void)fence_vision_tx_or_quarantine(engine, wtx, &engine->worker_vis_slab, st, false);
+        }
+        if (stx.active()) {
+            (void)fence_vision_tx_or_quarantine(engine, stx, &engine->worker_vis_slab, st, false);
+        }
+    }
+    engine->worker_staged_vis_seq = 0u;
+    engine->worker_staged_vis_is_roce = false;
+    engine->slice.has_vision_roce_tx = false;
+    engine->slice.vision_tx_is_roce = false;
+    if (engine->use_tp4_runtime) engine->tp4_runtime.set_next_vision_inject(nullptr);
+}
+
+} // namespace face2_bridge
 // ============================================================================
 // Worker Rank (rank > 0) Lockstep Step Loop
 // ============================================================================
@@ -83,26 +214,41 @@ inline bool exec_worker_truncate_locked(
 // DS41_PREFILL_SLICE: run the worker's chunk to its next cut or its end.
 inline ds41_status_t worker_advance_prefill_slice_locked(ds41_engine_t* engine, bool start) {
     auto& s = engine->slice;
+    auto& stx = face2_bridge::slice_vis_tx(engine);
+    if (!start && stx.state == ds41::vision_tx::VisionTxState::kSuspended) {
+        if (!ds41::vision_submit::VisionTxFsm::resume_from_suspended(stx, s.generation)) {
+            face2_bridge::abort_and_fence_worker_vision(engine);
+            return DS41_ERR_INTERNAL;
+        }
+    }
     const SliceStep st = drive_prefill_slice_locked(engine, start);
     if (st == SliceStep::Failed) {
-        if (s.has_vision_roce_tx) {
-            engine->cluster.abort_after_vision_fault();
-            s.has_vision_roce_tx = false;
-            s.vision_tx_is_roce = false;
+        if (s.has_vision_roce_tx || stx.active()) {
+            face2_bridge::abort_and_fence_worker_vision(engine);
         }
         return DS41_ERR_INTERNAL;
     }
     if (st == SliceStep::Suspended) {
-        if (s.has_vision_roce_tx) s.vision_tx_tp = std::chrono::steady_clock::now();
+        if (s.has_vision_roce_tx || stx.active()) {
+            s.vision_tx_tp = std::chrono::steady_clock::now();
+            stx.state = ds41::vision_tx::VisionTxState::kSuspended;
+            stx.tx_tp = s.vision_tx_tp;
+        }
         return DS41_OK;
     }
     if (!finish_sliced_engram_locked(engine)) {
-        if (s.has_vision_roce_tx) {
-            engine->cluster.abort_after_vision_fault();
-            s.has_vision_roce_tx = false;
-            s.vision_tx_is_roce = false;
+        if (s.has_vision_roce_tx || stx.active()) {
+            face2_bridge::abort_and_fence_worker_vision(engine);
         }
         return DS41_ERR_INTERNAL;
+    }
+    if (s.has_vision_roce_tx || stx.active()) {
+        if (!face2_bridge::fence_vision_tx_or_quarantine(
+                engine, stx, &engine->worker_vis_slab, engine->tp4_runtime.stream())) {
+            s.has_vision_roce_tx = false;
+            s.vision_tx_is_roce = false;
+            return DS41_ERR_INTERNAL;
+        }
     }
     s.has_vision_roce_tx = false;
     s.vision_tx_is_roce = false;
@@ -252,12 +398,7 @@ inline ds41_status_t step_worker_dispatch_locked(ds41_engine_t* engine, ds41::ph
                         engine->cfg.rank, static_cast<long long>(elapsed_ms), active_vis_deadline_ms,
                         active_vis_is_roce ? "RoCE" : "TCP", engine->worker_staged_vis_seq,
                         engine->slice.has_vision_roce_tx ? 1 : 0);
-                    engine->cluster.abort_after_vision_fault();
-                    engine->worker_staged_vis_seq = 0u;
-                    engine->worker_staged_vis_is_roce = false;
-                    engine->slice.has_vision_roce_tx = false;
-                    engine->slice.vision_tx_is_roce = false;
-                    engine->tp4_runtime.set_next_vision_inject(nullptr);
+                    face2_bridge::abort_and_fence_worker_vision(engine);
                     return DS41_ERR_INTERNAL;
                 }
             }
@@ -278,17 +419,23 @@ inline ds41_status_t step_worker_dispatch_locked(ds41_engine_t* engine, ds41::ph
             // retires the suspended slice cleanly without poisoning the mesh. Unexpected EOF or
             // any unconsumed staged vision transfer remains fatal!
             if (clean_shutdown && engine->worker_staged_vis_seq == 0u &&
+                !face2_bridge::worker_vis_tx(engine).active() &&
                 engine->slice.has_vision_roce_tx && engine->slice.active()) {
+                auto& stx = face2_bridge::slice_vis_tx(engine);
+                const bool fence_ok = !stx.active() ||
+                    face2_bridge::fence_vision_tx_or_quarantine(
+                        engine, stx, &engine->worker_vis_slab, engine->tp4_runtime.stream());
                 abandon_prefill_slice_locked(engine);
                 if (engine->use_tp4_runtime) {
                     engine->tp4_runtime.set_next_vision_inject(nullptr);
-                    if (ckpt_faulted || engine->tp4_runtime.teardown_quarantined()) {
+                    if (!fence_ok || ckpt_faulted || engine->tp4_runtime.teardown_quarantined()) {
                         return DS41_ERR_INTERNAL;
                     }
                 }
-                return ckpt_faulted ? DS41_ERR_INTERNAL : DS41_ERR_NOT_FOUND;
+                return (!fence_ok || ckpt_faulted) ? DS41_ERR_INTERNAL : DS41_ERR_NOT_FOUND;
             }
-            if (engine->worker_staged_vis_seq != 0u || engine->slice.has_vision_roce_tx) {
+            if (engine->worker_staged_vis_seq != 0u || engine->slice.has_vision_roce_tx ||
+                face2_bridge::worker_vis_tx(engine).active() || face2_bridge::slice_vis_tx(engine).active()) {
                 if (engine->worker_staged_vis_seq != 0u) log_staged_picture(engine);
                 std::fprintf(stderr,
                     "[ds41_engine] worker rank=%u FATAL: unexpected control EOF with staged/active vision transfer (seq=%u)\n",
@@ -329,22 +476,30 @@ inline ds41_status_t step_worker_dispatch_locked(ds41_engine_t* engine, ds41::ph
             const bool is_roce_vis = engine->cluster.last_worker_vis_roce_mode();
             // Establish RAII vision transaction ownership before any throwing copy or RoCE launch,
             // transferring it to `worker_staged_vis_seq` only once staging commits cleanly.
+            auto& wtx = face2_bridge::worker_vis_tx(engine);
+            cudaEvent_t w_ev = face2_bridge::ensure_worker_done_ev(engine);
+            if (!w_ev || wtx.active() || wtx.quarantined()) {
+                face2_bridge::abort_and_fence_worker_vision(engine);
+                return DS41_ERR_INTERNAL;
+            }
             struct WorkerVisTxGuard {
                 ds41_engine_t* eng = nullptr;
+                ds41::vision_tx::VisionChunkTx* tx = nullptr;
                 bool active = true;
                 ~WorkerVisTxGuard() noexcept {
                     if (active && eng) {
-                        eng->cluster.abort_after_vision_fault();
-                        eng->worker_staged_vis_seq = 0u;
-                        eng->worker_staged_vis_is_roce = false;
-                        if (eng->use_tp4_runtime) eng->tp4_runtime.set_next_vision_inject(nullptr);
+                        face2_bridge::abort_and_fence_worker_vision(eng);
                     }
                 }
-            } vis_tx_guard{engine, true};
+            } vis_tx_guard{engine, &wtx, true};
+            if (!ds41::vision_submit::VisionTxFsm::begin_staging(wtx, vis_seq, is_roce_vis, w_ev)) {
+                return DS41_ERR_INTERNAL;
+            }
             if (is_roce_vis) {
                 const ds41::vision_roce::WireVisionRoceHeader whdr = engine->cluster.last_worker_vis_roce_hdr();
                 const size_t nbytes = static_cast<size_t>(whdr.total_bytes);
-                if (vis_seq == 0u || vpos.empty() || nbytes == 0u || !engine->use_tp4_runtime ||
+                if (vis_seq == 0u || vpos.empty() || vpos.size() > ds41::vision_tx::kVisionChunkMaxRows ||
+                    nbytes == 0u || !engine->use_tp4_runtime ||
                     engine->cluster.vision_roce_transport_state() != ds41::vision_roce::VisionTransportState::Ready ||
                     nbytes != vpos.size() * ds41::vision_roce::kVisionRowBytesBf16) {
                     std::fprintf(stderr, "[ds41_engine] worker rank=%u FATAL: invalid RoCE CmdVisionChunk (seq=%u rows=%zu bytes=%zu)\n",
@@ -352,8 +507,21 @@ inline ds41_status_t step_worker_dispatch_locked(ds41_engine_t* engine, ds41::ph
                     return DS41_ERR_INTERNAL;
                 }
                 engine->worker_vis_positions = vpos;
-                if (!engine->worker_vis_slab.alloc(nbytes) ||
-                    !engine->worker_vis_rx_comp.ensure_alloc() ||
+                bool slab_oom = false;
+                bool fence_failed = false;
+                if (!engine->worker_vis_slab.ensure_capacity_safe(nbytes, w_ev, &slab_oom, &fence_failed)) {
+                    if (fence_failed) {
+                        wtx.mark_quarantined();
+                        engine->rank_status.fault.store(1u, std::memory_order_release);
+                        engine->fatal_faulted = true;
+                        engine->terminal_fault = true;
+                        engine->tp4_runtime.mark_teardown_quarantined();
+                    }
+                    std::fprintf(stderr, "[ds41_engine] worker rank=%u RoCE slab alloc failed (oom=%d fence=%d)\n",
+                                 engine->cfg.rank, slab_oom ? 1 : 0, fence_failed ? 1 : 0);
+                    return DS41_ERR_INTERNAL;
+                }
+                if (!engine->worker_vis_rx_comp.ensure_alloc() ||
                     !late_command_vote_locked(engine) ||
                     !engine->cluster.ring_bcast_root0_bytes(
                         nullptr, engine->worker_vis_slab.ptr, nbytes,
@@ -362,30 +530,49 @@ inline ds41_status_t step_worker_dispatch_locked(ds41_engine_t* engine, ds41::ph
                     std::fprintf(stderr, "[ds41_engine] worker rank=%u RoCE CmdVisionChunk receive failed\n", engine->cfg.rank);
                     return DS41_ERR_INTERNAL;
                 }
+                face2_bridge::record_vision_roce_bytes(engine, nbytes);
             } else {
                 const auto& vemb = engine->cluster.last_worker_vis_embeds();
                 const size_t nbytes = vemb.size() * sizeof(uint16_t);
-                if (vis_seq == 0u || vpos.empty() || nbytes == 0u || !engine->use_tp4_runtime) {
-                    std::fprintf(stderr, "[ds41_engine] worker rank=%u FATAL: invalid CmdVisionChunk (seq=%u rows=%zu)\n",
-                                 engine->cfg.rank, vis_seq, vpos.size());
+                if (vis_seq == 0u || vpos.empty() || vpos.size() > ds41::vision_tx::kVisionChunkMaxRows ||
+                    nbytes == 0u || nbytes != vpos.size() * ds41::vision_roce::kVisionRowBytesBf16 ||
+                    !engine->use_tp4_runtime) {
+                    std::fprintf(stderr, "[ds41_engine] worker rank=%u FATAL: invalid TCP CmdVisionChunk (seq=%u rows=%zu bytes=%zu)\n",
+                                 engine->cfg.rank, vis_seq, vpos.size(), nbytes);
                     return DS41_ERR_INTERNAL;
                 }
                 engine->worker_vis_positions = vpos;
-                // One buffer for all requests. The copy waits for the default stream_; if that ever becomes a non-blocking stream, wait for it here.
-                if (!engine->worker_vis_slab.alloc(nbytes) ||
-                    cudaMemcpy(engine->worker_vis_slab.ptr, vemb.data(), nbytes, cudaMemcpyHostToDevice) != cudaSuccess) {
+                bool slab_oom = false;
+                bool fence_failed = false;
+                if (!engine->worker_vis_slab.ensure_capacity_safe(nbytes, w_ev, &slab_oom, &fence_failed)) {
+                    if (fence_failed) {
+                        wtx.mark_quarantined();
+                        engine->rank_status.fault.store(1u, std::memory_order_release);
+                        engine->fatal_faulted = true;
+                        engine->terminal_fault = true;
+                        engine->tp4_runtime.mark_teardown_quarantined();
+                    }
+                    std::fprintf(stderr, "[ds41_engine] worker rank=%u TCP slab alloc failed (oom=%d fence=%d)\n",
+                                 engine->cfg.rank, slab_oom ? 1 : 0, fence_failed ? 1 : 0);
+                    return DS41_ERR_INTERNAL;
+                }
+                if (cudaMemcpyAsync(engine->worker_vis_slab.ptr, vemb.data(), nbytes,
+                                    cudaMemcpyHostToDevice, engine->tp4_runtime.stream()) != cudaSuccess) {
                     std::fprintf(stderr, "[ds41_engine] worker rank=%u CmdVisionChunk H2D failed\n", engine->cfg.rank);
                     return DS41_ERR_INTERNAL;
                 }
+                face2_bridge::record_vision_tcp_bytes(engine, nbytes);
             }
             ds41::vision::VisionInjectDesc desc{};
-            desc.d_embeds_bf16   = engine->worker_vis_slab.ptr;
-            desc.h_positions     = engine->worker_vis_positions.data();
-            desc.num_embeds      = static_cast<uint32_t>(engine->worker_vis_positions.size());
-            desc.placeholder_id  = ds41::vision::kVisionPlaceholderId;
-            desc.d_rx_completion = is_roce_vis ? engine->worker_vis_rx_comp.ptr : nullptr;
-            desc.rx_expected_seq = is_roce_vis ? vis_seq : 0u;
+            desc.d_embeds_bf16          = engine->worker_vis_slab.ptr;
+            desc.h_positions            = engine->worker_vis_positions.data();
+            desc.num_embeds             = static_cast<uint32_t>(engine->worker_vis_positions.size());
+            desc.placeholder_id         = ds41::vision::kVisionPlaceholderId;
+            desc.d_rx_completion        = is_roce_vis ? engine->worker_vis_rx_comp.ptr : nullptr;
+            desc.rx_expected_seq        = is_roce_vis ? vis_seq : 0u;
+            desc.require_exact_coverage = true;
             engine->tp4_runtime.set_next_vision_inject(&desc);
+            (void)ds41::vision_submit::VisionTxFsm::mark_published(wtx);
             engine->worker_staged_vis_seq = vis_seq;
             engine->worker_staged_vis_is_roce = is_roce_vis;
             engine->worker_staged_vis_tp  = std::chrono::steady_clock::now();
@@ -1123,17 +1310,18 @@ inline ds41_status_t step_worker_dispatch_locked(ds41_engine_t* engine, ds41::ph
             // v0.7 Native Vision: verify staged CMD_VISION_CHUNK sequence ID matches CMD_FORWARD
             // before entering any collective forward (fail-closed against reordering or dropped staging!).
             const uint32_t expected_vis_seq = engine->cluster.last_worker_fwd_vis_seq();
+            auto& wtx = face2_bridge::worker_vis_tx(engine);
             struct WorkerVisionTxAbortGuard {
                 ClusterMesh* cluster = nullptr;
                 ds41_engine_t* eng = nullptr;
+                ds41::vision_tx::VisionChunkTx* tx = nullptr;
                 bool armed = false;
                 ~WorkerVisionTxAbortGuard() noexcept {
-                    if (armed) {
-                        if (cluster) cluster->abort_after_vision_fault();
-                        if (eng && eng->use_tp4_runtime) eng->tp4_runtime.set_next_vision_inject(nullptr);
+                    if (armed && eng) {
+                        face2_bridge::abort_and_fence_worker_vision(eng);
                     }
                 }
-            } vis_tx_guard{&engine->cluster, engine, false};
+            } vis_tx_guard{&engine->cluster, engine, &wtx, false};
             bool expected_vis_is_roce = false;
             if (expected_vis_seq != 0u) {
                 if (!engine->vision_enabled ||
@@ -1143,25 +1331,23 @@ inline ds41_status_t step_worker_dispatch_locked(ds41_engine_t* engine, ds41::ph
                         "[ds41_engine] worker rank=%u FATAL: vision_chunk_seq mismatch before CMD_FORWARD (expected=%u staged=%u pending=%d)\n",
                         engine->cfg.rank, expected_vis_seq, engine->worker_staged_vis_seq,
                         engine->tp4_runtime.has_pending_vision_inject() ? 1 : 0);
-                    engine->cluster.abort_after_vision_fault();
-                    engine->worker_staged_vis_seq = 0u;
-                    engine->worker_staged_vis_is_roce = false;
-                    engine->tp4_runtime.set_next_vision_inject(nullptr);
+                    face2_bridge::abort_and_fence_worker_vision(engine);
                     return DS41_ERR_INTERNAL;
                 }
                 expected_vis_is_roce = engine->worker_staged_vis_is_roce;
                 engine->worker_staged_vis_seq = 0u;
                 engine->worker_staged_vis_is_roce = false;
+                if (!ds41::vision_submit::VisionTxFsm::enter_forwarding(wtx)) {
+                    face2_bridge::abort_and_fence_worker_vision(engine);
+                    return DS41_ERR_INTERNAL;
+                }
                 vis_tx_guard.armed = true;
                 if (!late_command_vote_locked(engine)) return DS41_ERR_INTERNAL;
-            } else if (engine->worker_staged_vis_seq != 0u) {
+            } else if (engine->worker_staged_vis_seq != 0u || wtx.active()) {
                 std::fprintf(stderr,
                     "[ds41_engine] worker rank=%u FATAL: stale staged vision_chunk_seq=%u on non-vision CMD_FORWARD\n",
                     engine->cfg.rank, engine->worker_staged_vis_seq);
-                engine->cluster.abort_after_vision_fault();
-                engine->worker_staged_vis_seq = 0u;
-                engine->worker_staged_vis_is_roce = false;
-                engine->tp4_runtime.set_next_vision_inject(nullptr);
+                face2_bridge::abort_and_fence_worker_vision(engine);
                 return DS41_ERR_INTERNAL;
             }
             const bool vision_class = expected_vis_seq != 0u || (fwd_flags & kFwdFlagVisionClass) != 0u;
@@ -1412,7 +1598,14 @@ inline ds41_status_t step_worker_dispatch_locked(ds41_engine_t* engine, ds41::ph
                     s.cuts = wire.cuts;
                     s.has_vision_roce_tx = (expected_vis_seq != 0u);
                     s.vision_tx_is_roce = (expected_vis_seq != 0u) && expected_vis_is_roce;
-                    if (s.has_vision_roce_tx) s.vision_tx_tp = std::chrono::steady_clock::now();
+                    if (s.has_vision_roce_tx) {
+                        s.vision_tx_tp = std::chrono::steady_clock::now();
+                        auto& stx = face2_bridge::slice_vis_tx(engine);
+                        if (!ds41::vision_submit::VisionTxFsm::suspend_to(wtx, stx, wire.generation)) {
+                            return DS41_ERR_INTERNAL;
+                        }
+                        stx.state = ds41::vision_tx::VisionTxState::kForwarding;
+                    }
                     pf_guard.release_outer_owner(); // owned by the suspended chunk
                     vis_tx_guard.armed = false; // ownership transferred to s.has_vision_roce_tx
                     return worker_advance_prefill_slice_locked(engine, /*start=*/true);
@@ -1472,6 +1665,13 @@ inline ds41_status_t step_worker_dispatch_locked(ds41_engine_t* engine, ds41::ph
                     return DS41_ERR_INTERNAL;
                 }
                 if (!engine->tp4_runtime.agree_cold_shield(fout.cold_shield)) return DS41_ERR_INTERNAL;
+                if (expected_vis_seq != 0u) {
+                    if (!face2_bridge::fence_vision_tx_or_quarantine(
+                            engine, wtx, &engine->worker_vis_slab, engine->tp4_runtime.stream())) {
+                        vis_tx_guard.armed = false;
+                        return DS41_ERR_INTERNAL;
+                    }
+                }
                 vis_tx_guard.armed = false;
                 pf_guard.mark_success_preserve_lookahead();
                 if (lm_group.count > 0) {
@@ -1749,13 +1949,9 @@ ds41_status_t step_worker_locked(ds41_engine_t* engine) {
                         (void)eng->tp4_runtime.cancel_pending_async_checkpoint(-1);
                     }
                 }
-                if (eng->worker_staged_vis_seq != 0u || eng->slice.has_vision_roce_tx) {
-                    eng->cluster.abort_after_vision_fault();
-                    eng->worker_staged_vis_seq = 0u;
-                    eng->worker_staged_vis_is_roce = false;
-                    eng->slice.has_vision_roce_tx = false;
-                    eng->slice.vision_tx_is_roce = false;
-                    if (eng->use_tp4_runtime) eng->tp4_runtime.set_next_vision_inject(nullptr);
+                if (eng->worker_staged_vis_seq != 0u || eng->slice.has_vision_roce_tx ||
+                    face2_bridge::worker_vis_tx(eng).active() || face2_bridge::slice_vis_tx(eng).active()) {
+                    face2_bridge::abort_and_fence_worker_vision(eng);
                 }
             }
         }

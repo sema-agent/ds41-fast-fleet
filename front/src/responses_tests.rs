@@ -145,7 +145,7 @@ fn new_store() -> ResponseStore {
     ResponseStore::new(StoreLimits { max_responses: 16, max_bytes: 1 << 20, ttl: None })
 }
 
-fn http(b: &Backend, st: &ResponseStore, method: &str, path: &str, body: &str) -> String {
+fn http<B: EngineBackend>(b: &B, st: &ResponseStore, method: &str, path: &str, body: &str) -> String {
     let req = format!("{method} {path} HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n{body}");
     let mut out = Vec::new();
     assert!(serve(b, tokenizer(), st, false, req, &mut out, &|| false).is_none());
@@ -153,19 +153,19 @@ fn http(b: &Backend, st: &ResponseStore, method: &str, path: &str, body: &str) -
 }
 
 /// Send a request and return (status line, parsed JSON body).
-fn call(b: &Backend, st: &ResponseStore, method: &str, path: &str, body: &str) -> (String, JsonVal) {
+fn call<B: EngineBackend>(b: &B, st: &ResponseStore, method: &str, path: &str, body: &str) -> (String, JsonVal) {
     let raw = http(b, st, method, path, body);
     let (head, body) = raw.split_once("\r\n\r\n").unwrap();
     (head.lines().next().unwrap().to_string(), parse_json(body).unwrap())
 }
 
-fn post(b: &Backend, st: &ResponseStore, body: &str) -> JsonVal {
+fn post<B: EngineBackend>(b: &B, st: &ResponseStore, body: &str) -> JsonVal {
     let (status, v) = call(b, st, "POST", ROUTE, body);
     assert!(status.contains("200"), "{status}: {}", v.to_json_string());
     v
 }
 
-fn events(b: &Backend, st: &ResponseStore, body: &str) -> Vec<(String, JsonVal)> {
+fn events<B: EngineBackend>(b: &B, st: &ResponseStore, body: &str) -> Vec<(String, JsonVal)> {
     let raw = http(b, st, "POST", ROUTE, body);
     let (head, frames) = raw.split_once("\r\n\r\n").unwrap();
     assert!(head.contains("text/event-stream"), "{raw}");
@@ -789,7 +789,7 @@ fn images_follow_their_reordered_outputs() {
     let r = parse_request(parse_json(r#"{"input":"x"}"#).unwrap(), true).unwrap();
     let spans = |items: &[JsonVal]| {
         let preparing = vision::Preparing::new(&|| false, 0);
-        let c = build_conversation(items.iter().collect(), 0, &r, true, &preparing).unwrap();
+        let c = build_conversation(items.iter().collect(), 0, &r, true, false, &preparing).unwrap();
         c.images.iter().map(|i| i.span_tokens).collect::<Vec<_>>()
     };
     let sorted = spans(&[call("a"), call("b"), out("a", SMALL), out("b", &big)]);
@@ -806,13 +806,13 @@ fn images_follow_their_reordered_outputs() {
     }).collect();
     let items: Vec<_> = [call("a"), call("b"), out("b", SMALL)].into_iter().chain(old).collect();
     let preparing = vision::Preparing::new(&|| false, 0);
-    let c = build_conversation(items.iter().collect(), 0, &r, true, &preparing).unwrap();
+    let c = build_conversation(items.iter().collect(), 0, &r, true, false, &preparing).unwrap();
     assert_eq!(c.images.iter().map(|i| i.held_bytes() > 0).collect::<Vec<_>>(), [vec![false], vec![true; 27]].concat());
     let bad = [call("a"), out("a", SMALL), call("b"), out("b", "data:image/png;base64,AAAA")];
-    let err = build_conversation(bad.iter().collect(), 0, &r, true, &preparing).err().unwrap();
+    let err = build_conversation(bad.iter().collect(), 0, &r, true, false, &preparing).err().unwrap();
     assert!(err.starts_with("HTTP/1.1 400 ") && err.contains("input[3].output[0]"), "{err}");
     let items = [call("a"), out("a", SMALL)];
-    let gone = build_conversation(items.iter().collect(), 0, &r, true, &vision::Preparing::new(&|| true, 0)).err().unwrap();
+    let gone = build_conversation(items.iter().collect(), 0, &r, true, false, &vision::Preparing::new(&|| true, 0)).err().unwrap();
     assert!(gone.contains("client disconnected"), "{gone}");
 }
 
@@ -1211,12 +1211,12 @@ fn json_in_the_arguments_of_a_large_request_is_counted() {
 fn submit_error_retry_after_distinguishes_oom_floor_from_busy() {
     let oom = super::submit_error(crate::ffi::DS41_ERR_OOM_FLOOR);
     assert!(oom.starts_with("HTTP/1.1 503 Service Unavailable"), "{oom}");
-    assert!(oom.contains("\r\nRetry-After: 60\r\n"), "{oom}");
+    assert!(oom.contains("\r\nRetry-After: 2\r\n"), "{oom}");
     assert!(oom.contains("try again in a minute"), "{oom}");
 
     let busy = super::submit_error(crate::ffi::DS41_ERR_ADMISSION);
     assert!(busy.starts_with("HTTP/1.1 503 Service Unavailable"), "{busy}");
-    assert!(busy.contains("\r\nRetry-After: 5\r\n"), "{busy}");
+    assert!(busy.contains("\r\nRetry-After: 2\r\n"), "{busy}");
     assert!(!busy.contains("try again in a minute"), "{busy}");
 }
 
@@ -1266,4 +1266,332 @@ fn tool_recall_replays_original_dsml_order_on_responses_api_and_misses_on_mutati
     let p3_a = prompt3.find(r#"name="a_scope""#).unwrap();
     let p3_z = prompt3.find(r#"name="z_query""#).unwrap();
     assert!(p3_a < p3_z, "cache miss must keep client's argument order:\n{prompt3}");
+}
+
+#[test]
+fn a_loop_ends_as_incomplete_with_its_own_reason() {
+    crate::loop_guard::CUTS_IN_THIS_TEST.set(true);
+    let record = |token_id, finish_reason: u8| ffi::Ds41StepToken {
+        request_id: 1,
+        token_id,
+        is_finished: u8::from(finish_reason != 0),
+        finish_reason,
+        from_sam: 0,
+        reserved: 0,
+    };
+    // 63 repeated tokens followed by [64th repeated, EOS] -> repetition_guard!
+    let b1: Vec<_> = (0..63).map(|_| record(42, 0)).collect();
+    let b2 = vec![record(42, 0), record(crate::EOS_TOKEN_ID, 1)];
+    let b = Backend {
+        runs: Mutex::new(vec![vec![
+            Ok(StepBatch::from_slice(&b1)),
+            Ok(StepBatch::from_slice(&b2)),
+        ]]),
+        prompts: Mutex::default(),
+        images: Mutex::default(),
+        cached: 0,
+        held: Default::default(),
+    };
+    let st = new_store();
+    let v = post(&b, &st, r#"{"input":"hi","reasoning":{"effort":"none"}}"#);
+    assert_eq!(text(&v, "status"), "incomplete", "v={v:?}");
+    assert_eq!(
+        v.get("incomplete_details")
+            .and_then(|d| d.get("reason"))
+            .and_then(JsonVal::as_str),
+        Some("repetition_guard"),
+        "Responses repetition guard must report reason=repetition_guard: {v:?}"
+    );
+}
+
+#[test]
+fn unterminated_final_repeated_line_triggers_loop_guard_on_eos_and_length() {
+    crate::loop_guard::CUTS_IN_THIS_TEST.set(true);
+    let line = "This repeated line has plenty of characters for line detection.";
+    let repeated_no_trailing_nl = (0..8).map(|_| line).collect::<Vec<_>>().join("\n");
+
+    // 1) Non-streaming ending on EOS without trailing newline -> finish_watch must trip!
+    let b_eos_sync = Backend::new(&[(repeated_no_trailing_nl.as_str(), 1)]);
+    let st1 = new_store();
+    let v1 = post(&b_eos_sync, &st1, r#"{"input":"hi","reasoning":{"effort":"none"}}"#);
+    assert_eq!(text(&v1, "status"), "incomplete", "non-streaming EOS must catch unterminated repeated line: {v1:?}");
+    assert_eq!(
+        v1.get("incomplete_details").and_then(|d| d.get("reason")).and_then(JsonVal::as_str),
+        Some("repetition_guard"),
+        "v1={v1:?}"
+    );
+
+    // 2) Streaming ending on EOS without trailing newline -> finish_watch must trip!
+    let b_eos_stream = Backend::new(&[(repeated_no_trailing_nl.as_str(), 1)]);
+    let st2 = new_store();
+    let evs = events(&b_eos_stream, &st2, r#"{"input":"hi","stream":true,"reasoning":{"effort":"none"}}"#);
+    let last_ev = evs.last().expect("stream must emit terminal event");
+    assert_eq!(last_ev.0, "response.incomplete", "streaming EOS must catch unterminated repeated line: {last_ev:?}");
+    assert_eq!(
+        last_ev.1.get("response").and_then(|r| r.get("incomplete_details")).and_then(|d| d.get("reason")).and_then(JsonVal::as_str),
+        Some("repetition_guard"),
+        "last_ev={last_ev:?}"
+    );
+
+    // 3) Non-streaming ending directly on a content token with is_finished=1 (max_output_tokens) without trailing newline -> watch_step(..., true) must trip!
+    let mut toks = encode(&repeated_no_trailing_nl);
+    let last_id = toks.pop().expect("non-empty tokens");
+    let record = |token_id, finish_reason: u8| ffi::Ds41StepToken {
+        request_id: 1,
+        token_id,
+        is_finished: u8::from(finish_reason != 0),
+        finish_reason,
+        from_sam: 0,
+        reserved: 0,
+    };
+    let mut steps: Vec<_> = toks.into_iter().map(|id| record(id, 0)).collect();
+    steps.push(record(last_id, 2));
+    let batches: Vec<_> = steps.chunks(3).map(|c| Ok(StepBatch::from_slice(c))).collect();
+    let b_len = Backend {
+        runs: Mutex::new(vec![batches]),
+        prompts: Mutex::default(),
+        images: Mutex::default(),
+        cached: 0,
+        held: Default::default(),
+    };
+    let st3 = new_store();
+    let v3 = post(&b_len, &st3, r#"{"input":"hi","reasoning":{"effort":"none"}}"#);
+    assert_eq!(text(&v3, "status"), "incomplete", "terminal content token must catch unterminated repeated line: {v3:?}");
+    assert_eq!(
+        v3.get("incomplete_details").and_then(|d| d.get("reason")).and_then(JsonVal::as_str),
+        Some("repetition_guard"),
+        "v3={v3:?}"
+    );
+}
+
+#[test]
+fn tool_tables_are_rendered_as_the_client_sent_them() {
+    let render = |parameters: &str| {
+        let b = Backend::new(&[("ok", 1)]);
+        let body = format!(r#"{{"input":"hi","tools":[{{"type":"function","name":"set_rule","description":"d","parameters":{parameters}}}]}}"#);
+        assert_eq!(text(&post(&b, &new_store(), &body), "status"), "completed");
+        let prompt = b.prompts.lock().unwrap()[0].clone();
+        crate::default_fallback_tokenizer().decode_marked(&prompt, false).as_str().to_string()
+    };
+    let rule = r#"{"type": "object", "properties": {"operator": {"type": "string", "enum": [">", ">="]}}, "required": ["operator"]}"#;
+    let other = r#"{"required": ["operator"], "type": "object", "properties": {"operator": {"enum": [">", ">="], "type": "string"}}}"#;
+    let first = render(rule);
+    assert!(first.contains(&format!(r#""parameters": {rule}"#)), "{first}");
+    assert_eq!(first, render(rule));
+    assert_ne!(first, render(other));
+    crate::tools_canon::SORTS_IN_THIS_TEST.set(true);
+    assert_eq!(render(rule), render(other));
+}
+
+#[test]
+fn rdp_custom_params_validation_and_previous_response_id_steering_lock() {
+    struct RdpBackend {
+        inner: Backend,
+        catalog: crate::ModelCatalog,
+        flags_seen: Mutex<Vec<u8>>,
+    }
+    impl EngineBackend for RdpBackend {
+        fn max_model_len(&self) -> usize {
+            self.inner.max_model_len()
+        }
+        fn model_catalog(&self) -> crate::ModelCatalog {
+            self.catalog.clone()
+        }
+        fn metrics_snapshot(&self) -> ffi::Ds41Metrics {
+            self.inner.metrics_snapshot()
+        }
+        fn submit_request<'a>(&'a self, params: &ffi::Ds41ReqParams, prompt: Vec<i32>) -> Result<StepRecv<'a>, i32> {
+            self.inner.submit_request(params, prompt)
+        }
+        fn submit_request_ex<'a>(
+            &'a self,
+            params: &ffi::Ds41ReqParams,
+            prompt: Vec<i32>,
+            opts: ffi::Ds41SubmitOpts,
+        ) -> Result<StepRecv<'a>, i32> {
+            self.flags_seen.lock().unwrap().push(opts.flags);
+            self.inner.submit_request(params, prompt)
+        }
+    }
+
+    let mut cat = crate::ModelCatalog::single("base");
+    cat.rdp = true;
+    cat.strict = true;
+    cat.rdp_digest = "0011223344556677".to_string();
+
+    let call_rdp = |b: &RdpBackend, st: &ResponseStore, body: &str| -> (String, JsonVal) {
+        let req = format!("POST {ROUTE} HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n{body}");
+        let mut out = Vec::new();
+        assert!(serve(b, tokenizer(), st, false, req, &mut out, &|| false).is_none());
+        let raw = String::from_utf8(out).unwrap();
+        let (head, resp_body) = raw.split_once("\r\n\r\n").unwrap();
+        (head.lines().next().unwrap().to_string(), parse_json(resp_body).unwrap())
+    };
+
+    // 1. Invalid custom_params / conflict / unknown / >256 byte base_model -> 400
+    let st = new_store();
+    let b_err = RdpBackend { inner: Backend::new(&[]), catalog: cat.clone(), flags_seen: Mutex::default() };
+    for bad in [
+        r#"{"model":"base","custom_params":"bad","input":"hi"}"#,
+        r#"{"model":"base","custom_params":{"rdp_lambda":0.5},"input":"hi"}"#,
+        r#"{"model":"base:nsfw","custom_params":{"rdp_lambda":0},"input":"hi"}"#,
+        r#"{"model":"   ","input":"hi"}"#,
+        &format!(r#"{{"model":"{}","input":"hi"}}"#, "m".repeat(257)),
+    ] {
+        let (status, _) = call_rdp(&b_err, &st, bad);
+        assert!(status.contains("400"), "{bad} -> {status}");
+    }
+
+    // 2. Steered via custom_params.rdp_lambda=1 -> continues via :nsfw (matching lambda=1.0), rejects unsteered (lambda=0.0)
+    let b = RdpBackend {
+        inner: Backend::new(&[("turn1", 1), ("turn2", 1), ("turn3", 1)]),
+        catalog: cat,
+        flags_seen: Mutex::default(),
+    };
+    let (s1, v1) = call_rdp(&b, &st, r#"{"model":"  base  ","custom_params":{"rdp_lambda":1},"input":"hi"}"#);
+    assert!(s1.contains("200"), "{s1}: {}", v1.to_json_string());
+    let id1 = text(&v1, "id").to_string();
+
+    // Mismatched steering (default lambda=0.0) on continuation -> 400
+    let (s_mismatch, _) = call_rdp(&b, &st, &format!(r#"{{"model":"base","previous_response_id":"{id1}","input":"next"}}"#));
+    assert!(s_mismatch.contains("400"), "expected 400 on lambda mismatch: {s_mismatch}");
+
+    // Matching steering via :nsfw (lambda=1.0) on continuation -> 200!
+    let (s2, v2) = call_rdp(&b, &st, &format!(r#"{{"model":"base:nsfw","previous_response_id":"{id1}","input":"next"}}"#));
+    assert!(s2.contains("200"), "{s2}: {}", v2.to_json_string());
+
+    // Unsteered turn -> rejects :nsfw continuation -> 400
+    let (s3, v3) = call_rdp(&b, &st, r#"{"model":"base","input":"plain"}"#);
+    assert!(s3.contains("200"), "{s3}");
+    let id3 = text(&v3, "id").to_string();
+    let (s3_bad, _) = call_rdp(&b, &st, &format!(r#"{{"model":"base","custom_params":{{"rdp_lambda":1}},"previous_response_id":"{id3}","input":"steered"}}"#));
+    assert!(s3_bad.contains("400"), "expected 400 on plain->steered mismatch: {s3_bad}");
+
+    assert_eq!(*b.flags_seen.lock().unwrap(), vec![ffi::DS41_REQ_FLAG_GLP_ENABLE, ffi::DS41_REQ_FLAG_GLP_ENABLE, ffi::DS41_REQ_FLAG_GLP_DISABLE]);
+}
+
+#[test]
+fn rdp_steering_ttl_and_lru_eviction_preserve_idle_order() {
+    struct RdpBackend {
+        inner: Backend,
+        catalog: crate::ModelCatalog,
+        flags_seen: Mutex<Vec<u8>>,
+    }
+    impl EngineBackend for RdpBackend {
+        fn max_model_len(&self) -> usize {
+            self.inner.max_model_len()
+        }
+        fn model_catalog(&self) -> crate::ModelCatalog {
+            self.catalog.clone()
+        }
+        fn metrics_snapshot(&self) -> ffi::Ds41Metrics {
+            self.inner.metrics_snapshot()
+        }
+        fn submit_request<'a>(&'a self, params: &ffi::Ds41ReqParams, prompt: Vec<i32>) -> Result<StepRecv<'a>, i32> {
+            self.inner.submit_request(params, prompt)
+        }
+        fn submit_request_ex<'a>(
+            &'a self,
+            params: &ffi::Ds41ReqParams,
+            prompt: Vec<i32>,
+            opts: ffi::Ds41SubmitOpts,
+        ) -> Result<StepRecv<'a>, i32> {
+            self.flags_seen.lock().unwrap().push(opts.flags);
+            self.inner.submit_request(params, prompt)
+        }
+    }
+
+    let mut cat = crate::ModelCatalog::single("base");
+    cat.rdp = true;
+    cat.strict = true;
+    cat.rdp_digest = "0011223344556677".to_string();
+
+    // 1. Over 4096 inserts must NEVER touch/refresh idle responses' last_used or evict steering metadata out of sync.
+    let t0 = Instant::now();
+    let at = |secs| t0 + Duration::from_secs(secs);
+    let large_st = ResponseStore::new(StoreLimits {
+        max_responses: 5000,
+        max_bytes: 64 << 20,
+        ttl: Some(Duration::from_secs(60)),
+    });
+    large_st.insert_at_with_steering("idle_steered", Arc::from("R0"), History::default(), Some(1.0), at(0));
+    for i in 1..=4500usize {
+        large_st.insert_at_with_steering(
+            &format!("resp_{i}"),
+            Arc::from("Rx"),
+            History::default(),
+            Some(if i % 2 == 0 { 1.0 } else { 0.0 }),
+            at(10),
+        );
+    }
+    // At t0 + 59s, idle_steered is still alive with lambda=1.0 (not perturbed or lost).
+    assert_eq!(large_st.history_with_steering_at("idle_steered", at(59)).map(|(_, l)| l), Some(Some(1.0)));
+    // resp_1 inserted at t0 + 10s expires at t0 + 70s.
+    assert_eq!(large_st.history_with_steering_at("resp_1", at(70)).map(|(_, l)| l), None);
+    // Re-verify an untouched entry inserted at t0 expires at t0 + 60s even after >4096 later inserts at t0 + 10s.
+    let large_st2 = ResponseStore::new(StoreLimits {
+        max_responses: 5000,
+        max_bytes: 64 << 20,
+        ttl: Some(Duration::from_secs(60)),
+    });
+    large_st2.insert_at_with_steering("untouched_idle", Arc::from("R0"), History::default(), Some(1.0), at(0));
+    for i in 1..=4500usize {
+        large_st2.insert_at_with_steering(
+            &format!("newer_{i}"),
+            Arc::from("Rx"),
+            History::default(),
+            Some(0.0),
+            at(10),
+        );
+    }
+    // untouched_idle MUST expire at t0 + 60s while newer_1..newer_4500 (at t0 + 10s) remain live with steering intact!
+    assert!(large_st2.history_with_steering_at("untouched_idle", at(60)).is_none());
+    assert_eq!(large_st2.history_with_steering_at("newer_4500", at(60)).map(|(_, l)| l), Some(Some(0.0)));
+
+    // 2. End-to-end LRU eviction order preservation + previous_response_id steering lock + DELETE cleanup.
+    let lru_st = ResponseStore::new(StoreLimits { max_responses: 3, max_bytes: 1 << 20, ttl: None });
+    let b = RdpBackend {
+        inner: Backend::new(&[("t1", 1), ("t2", 1), ("t3", 1), ("t4", 1), ("t5", 1)]),
+        catalog: cat.clone(),
+        flags_seen: Mutex::default(),
+    };
+    let r1 = text(&post(&b, &lru_st, r#"{"model":"base:nsfw","input":"one"}"#), "id").to_string();
+    let r2 = text(&post(&b, &lru_st, r#"{"model":"base","input":"two"}"#), "id").to_string();
+    let r3 = text(&post(&b, &lru_st, r#"{"model":"base:nsfw","input":"three"}"#), "id").to_string();
+
+    // Refresh r1 via GET -> r2 becomes the LRU victim, r1 becomes MRU.
+    assert!(call(&b, &lru_st, "GET", &format!("{ROUTE}/{r1}"), "").0.contains("200"));
+
+    // Insert r4 -> must evict r2 (LRU), NOT r1 or r3!
+    let _r4 = text(&post(&b, &lru_st, r#"{"model":"base","input":"four"}"#), "id").to_string();
+    assert!(call(&b, &lru_st, "GET", &format!("{ROUTE}/{r2}"), "").0.contains("404"));
+    let (evicted_status, evicted_err) = call(&b, &lru_st, "POST", ROUTE, &format!(r#"{{"model":"base","previous_response_id":"{r2}","input":"x"}}"#));
+    assert!(evicted_status.contains("400"), "{evicted_status}");
+    assert_eq!(text(evicted_err.get("error").unwrap(), "code"), "previous_response_not_found");
+
+    // Surviving r1 still enforces lambda=1.0 steering! Use store=false so r3 stays live for the DELETE check below.
+    let (mismatch_status, _) = call(&b, &lru_st, "POST", ROUTE, &format!(r#"{{"model":"base","previous_response_id":"{r1}","input":"next","store":false}}"#));
+    assert!(mismatch_status.contains("400"), "expected 400 on steering mismatch: {mismatch_status}");
+    let (match_status, _) = call(&b, &lru_st, "POST", ROUTE, &format!(r#"{{"model":"base:nsfw","previous_response_id":"{r1}","input":"next","store":false}}"#));
+    assert!(match_status.contains("200"), "expected 200 on matching :nsfw continuation: {match_status}");
+
+    // DELETE r3 removes both response and steering entry atomically.
+    assert!(call(&b, &lru_st, "DELETE", &format!("{ROUTE}/{r3}"), "").0.contains("200"));
+    let (del_status, del_err) = call(&b, &lru_st, "POST", ROUTE, &format!(r#"{{"model":"base:nsfw","previous_response_id":"{r3}","input":"x"}}"#));
+    assert!(del_status.contains("400"), "{del_status}");
+    assert_eq!(text(del_err.get("error").unwrap(), "code"), "previous_response_not_found");
+
+    // 3. TTL expiry removes steered response and blocks continuation.
+    let ttl_st = ResponseStore::new(StoreLimits { max_responses: 8, max_bytes: 1 << 20, ttl: Some(Duration::from_millis(5)) });
+    let b_ttl = RdpBackend {
+        inner: Backend::new(&[("short", 1)]),
+        catalog: cat,
+        flags_seen: Mutex::default(),
+    };
+    let r_ttl = text(&post(&b_ttl, &ttl_st, r#"{"model":"base:nsfw","input":"ephemeral"}"#), "id").to_string();
+    std::thread::sleep(Duration::from_millis(15));
+    assert!(call(&b_ttl, &ttl_st, "GET", &format!("{ROUTE}/{r_ttl}"), "").0.contains("404"));
+    let (ttl_status, ttl_err) = call(&b_ttl, &ttl_st, "POST", ROUTE, &format!(r#"{{"model":"base:nsfw","previous_response_id":"{r_ttl}","input":"late"}}"#));
+    assert!(ttl_status.contains("400"), "{ttl_status}");
+    assert_eq!(text(ttl_err.get("error").unwrap(), "code"), "previous_response_not_found");
 }

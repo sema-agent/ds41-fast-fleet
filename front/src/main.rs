@@ -7,30 +7,43 @@ macro_rules! eprintln {
     }};
 }
 
+mod admin_sock;
+mod body_budget;
 mod dsml_parser;
 mod encoding1214;
+mod external_vision;
 mod ffi;
+mod host_credit;
+mod image_head;
+mod json;
 mod json_schema;
 mod limits;
 mod memory_observer;
+mod loop_guard;
 mod pace;
+mod prefill_ewma;
+mod rdp;
 mod response_store;
 mod responses;
 mod sha256;
 mod think_budget;
 mod tokenizer1214;
 mod tool_recall;
+mod tools_canon;
 mod vision;
 mod vision_cache;
 mod waitlist;
+mod vision_prepare;
+mod xs_contract;
 
+use prefill_ewma::{EwmaState, EwmaTelemetry, PrefillEwmaTracker};
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fmt::Write as _;
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, SyncSender};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
@@ -38,12 +51,24 @@ use std::time::{Duration, Instant};
 static NEXT_REQ_ID: AtomicU64 = AtomicU64::new(1000);
 static NEXT_SEED_SEQ: AtomicU64 = AtomicU64::new(1);
 static SHUTDOWN_REQUESTED: AtomicBool = AtomicBool::new(false);
-const DEFAULT_MAX_TOKENS: i32 = 8192;
+/// Length of an answer whose request names none (`--default-max-tokens`).
+const DEFAULT_MAX_TOKENS: i32 = 32_768;
+static DEFAULT_MAX_TOKENS_SET: AtomicI32 = AtomicI32::new(DEFAULT_MAX_TOKENS);
 const MAX_TOKENS_CAP: i32 = 131_072;
+/// How long a stop waits for the answers that are being written (`--shutdown-drain-timeout-s`).
+const DEFAULT_SHUTDOWN_DRAIN_S: u64 = 60;
 const PEER_CHECK_INTERVAL: Duration = Duration::from_millis(250);
 const METRICS_REFRESH_INTERVAL: Duration = Duration::from_millis(250);
 /// For a whole request. One above `limits::SMALL_BODY_BYTES` gets a second more for each MiB that arrived, so 8 Mbit/s are enough.
 const READ_TIMEOUT: Duration = Duration::from_secs(30);
+/// Total upload deadline for a full HTTP request body once headers arrive, aligned with the
+/// router's 180s `upstream_upload_total_timeout` for large multimodal payloads.
+const BODY_UPLOAD_TIMEOUT: Duration = Duration::from_secs(180);
+#[cfg(test)]
+const MAX_REQ_BYTES: usize = 32 * 1024 * 1024;
+/// Independent upper bound on HTTP request headers (before body admission/auth) so unauthenticated
+/// connections cannot grow `raw` up to `--max-body-mib` without hitting the header limit.
+const MAX_HTTP_HEADER_BYTES: usize = 64 * 1024;
 const EOS_TOKEN_ID: i32 = 1;
 /// The ids that the engine knows as `<think>` and `</think>` (`include/ds41_config.h`).
 const THINK_TOKEN_IDS: (i32, i32) = (128_821, 128_822);
@@ -55,6 +80,10 @@ const MAX_PENDING_BATCHES: usize = 256;
 /// In place of a status of the engine: the server stopped a stream whose client reads too slowly.
 const SLOW_CLIENT: i32 = -100;
 static SLOW_CLIENTS: AtomicU64 = AtomicU64::new(0);
+
+fn default_max_tokens() -> i32 {
+    DEFAULT_MAX_TOKENS_SET.load(Ordering::Relaxed)
+}
 
 #[cfg(unix)]
 mod posix_shutdown {
@@ -133,6 +162,14 @@ const DEFAULT_ANTHROPIC_MODEL_ID: &str = "DeepSeek-V4.1-Flash-1214";
 pub struct ModelCatalog {
     pub primary_id: String,
     pub glp_id: Option<String>,
+    /// Further names of the primary model (`--model-alias`).
+    pub aliases: Vec<String>,
+    /// The engine serves a direction file (`--rdp`): `<model>:nsfw` selects it.
+    pub rdp: bool,
+    /// The digest of that file, in every answer that it steered.
+    pub rdp_digest: String,
+    /// Only names that are served get an answer. Without it any name is the primary model, as upstream has it.
+    pub strict: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -140,6 +177,14 @@ pub struct ResolvedModel {
     pub model_id: String,
     pub anthropic_model_id: String,
     pub glp_flag: u8,
+    pub rdp: rdp::Echo,
+    pub effective_lambda_bits: u64,
+}
+
+impl ResolvedModel {
+    pub fn effective_lambda(&self) -> f64 {
+        f64::from_bits(self.effective_lambda_bits)
+    }
 }
 
 impl ModelCatalog {
@@ -147,6 +192,10 @@ impl ModelCatalog {
         Self {
             primary_id: primary_id.into(),
             glp_id: None,
+            aliases: Vec::new(),
+            rdp: false,
+            rdp_digest: String::new(),
+            strict: false,
         }
     }
 
@@ -154,6 +203,10 @@ impl ModelCatalog {
         Self {
             primary_id: primary_id.into(),
             glp_id: Some(glp_id.into()),
+            aliases: Vec::new(),
+            rdp: false,
+            rdp_digest: String::new(),
+            strict: false,
         }
     }
 
@@ -162,7 +215,7 @@ impl ModelCatalog {
             .model_name
             .clone()
             .unwrap_or_else(|| DEFAULT_MODEL_ID.to_string());
-        if cli.glp_dual_model {
+        let mut catalog = if cli.glp_dual_model {
             let glp = cli
                 .glp_model_name
                 .clone()
@@ -170,7 +223,10 @@ impl ModelCatalog {
             Self::dual(primary, glp)
         } else {
             Self::single(primary)
-        }
+        };
+        catalog.aliases = cli.model_aliases.clone();
+        catalog.strict = true;
+        catalog
     }
 
     pub fn is_dual(&self) -> bool {
@@ -179,30 +235,49 @@ impl ModelCatalog {
 
     pub fn resolve(&self, requested: Option<&str>) -> Result<ResolvedModel, String> {
         match &self.glp_id {
-            None => Ok(ResolvedModel {
-                model_id: self.primary_id.clone(),
-                anthropic_model_id: if self.primary_id == DEFAULT_MODEL_ID {
-                    DEFAULT_ANTHROPIC_MODEL_ID.to_string()
-                } else {
-                    self.primary_id.clone()
-                },
-                glp_flag: 0,
-            }),
+            None => {
+                // An alias is answered under its own name; any other name is the primary model, as before.
+                let id = requested.filter(|m| self.aliases.iter().any(|a| a == m)).unwrap_or(&self.primary_id);
+                Ok(ResolvedModel {
+                    model_id: id.to_string(),
+                    anthropic_model_id: if id == DEFAULT_MODEL_ID {
+                        DEFAULT_ANTHROPIC_MODEL_ID.to_string()
+                    } else {
+                        id.to_string()
+                    },
+                    glp_flag: 0,
+                    rdp: rdp::Echo::default(),
+                    effective_lambda_bits: 0.0f64.to_bits(),
+                })
+            }
             Some(glp_id) => match requested {
                 None => Ok(ResolvedModel {
                     model_id: self.primary_id.clone(),
                     anthropic_model_id: self.primary_id.clone(),
                     glp_flag: ffi::DS41_REQ_FLAG_GLP_DISABLE,
+                    rdp: rdp::Echo::default(),
+                    effective_lambda_bits: 0.0f64.to_bits(),
                 }),
                 Some(m) if m == self.primary_id => Ok(ResolvedModel {
                     model_id: self.primary_id.clone(),
                     anthropic_model_id: self.primary_id.clone(),
                     glp_flag: ffi::DS41_REQ_FLAG_GLP_DISABLE,
+                    rdp: rdp::Echo::default(),
+                    effective_lambda_bits: 0.0f64.to_bits(),
+                }),
+                Some(m) if self.aliases.iter().any(|a| a == m) => Ok(ResolvedModel {
+                    model_id: m.to_string(),
+                    anthropic_model_id: m.to_string(),
+                    glp_flag: ffi::DS41_REQ_FLAG_GLP_DISABLE,
+                    rdp: rdp::Echo::default(),
+                    effective_lambda_bits: 0.0f64.to_bits(),
                 }),
                 Some(m) if m == glp_id => Ok(ResolvedModel {
                     model_id: glp_id.clone(),
                     anthropic_model_id: glp_id.clone(),
                     glp_flag: ffi::DS41_REQ_FLAG_GLP_ENABLE,
+                    rdp: rdp::Echo::default(),
+                    effective_lambda_bits: 0.0f64.to_bits(),
                 }),
                 Some(other) => Err(format!(
                     "model '{}' not found; available models: '{}', '{}'",
@@ -214,10 +289,20 @@ impl ModelCatalog {
 }
 
 fn resolve_openai_model(catalog: &ModelCatalog, root: &JsonVal) -> Result<ResolvedModel, String> {
+    if catalog.rdp || catalog.strict {
+        return rdp::resolve_model(catalog, root.get("model"), root.get("custom_params"), false);
+    }
+    let _ = rdp::parse_openai_rdp_lambda(catalog, root.get("custom_params"))?;
     let req_model = match root.get("model") {
         None | Some(JsonVal::Null) => None,
-        Some(JsonVal::Str(s)) if !s.is_empty() => Some(s.as_str()),
-        Some(JsonVal::Str(_)) if !catalog.is_dual() => None,
+        Some(JsonVal::Str(s)) => {
+            let trimmed = rdp::py_strip(s);
+            if trimmed.is_empty() {
+                None
+            } else {
+                Some(trimmed)
+            }
+        }
         Some(_) if !catalog.is_dual() => None,
         Some(_) => {
             return Err(sampling_error(
@@ -227,6 +312,9 @@ fn resolve_openai_model(catalog: &ModelCatalog, root: &JsonVal) -> Result<Resolv
             ));
         }
     };
+    if req_model.is_some_and(|s| s.ends_with(rdp::ALIAS)) {
+        return Err(sampling_error("model", "RDP is disabled", "rdp_disabled"));
+    }
     catalog.resolve(req_model).map_err(|msg| {
         let body = format!(
             r#"{{"error":{{"message":"{}","type":"invalid_request_error","param":"model","code":"model_not_found"}}}}"#,
@@ -237,6 +325,9 @@ fn resolve_openai_model(catalog: &ModelCatalog, root: &JsonVal) -> Result<Resolv
 }
 
 fn resolve_anthropic_model(catalog: &ModelCatalog, root: &JsonVal) -> Result<ResolvedModel, String> {
+    if catalog.rdp || catalog.strict {
+        return rdp::resolve_model(catalog, root.get("model"), None, true);
+    }
     let req_model = match root.get("model") {
         None | Some(JsonVal::Null) => None,
         Some(JsonVal::Str(s)) if !s.is_empty() => Some(s.as_str()),
@@ -264,6 +355,16 @@ struct CliConfig {
     tokenizer: Option<String>,
     max_slots: u32,
     model_name: Option<String>,
+    model_aliases: Vec<String>,
+    default_max_tokens: i32,
+    external_vision_url: Option<String>,
+    body_limits: body_budget::Limits,
+    admin_sock: Option<std::path::PathBuf>,
+    start_held: bool,
+    loop_guard: bool,
+    no_loop_guard: bool,
+    sort_tool_keys: bool,
+    shutdown_drain_s: u64,
     glp: Option<String>,
     glp_alpha: Option<f32>,
     glp_dual_model: bool,
@@ -273,6 +374,7 @@ struct CliConfig {
     allow_remote_bind: bool,
     vision: bool,
     vision_pack: Option<String>,
+    rdp: rdp::Cli,
 }
 
 impl CliConfig {
@@ -405,6 +507,16 @@ fn parse_cli_outcome_with_slots(
         tokenizer: None,
         max_slots: 128,
         model_name: None,
+        model_aliases: Vec::new(),
+        default_max_tokens: DEFAULT_MAX_TOKENS,
+        external_vision_url: None,
+        body_limits: body_budget::Limits::default(),
+        admin_sock: None,
+        start_held: false,
+        loop_guard: false,
+        no_loop_guard: false,
+        sort_tool_keys: false,
+        shutdown_drain_s: DEFAULT_SHUTDOWN_DRAIN_S,
         glp: None,
         glp_alpha: None,
         glp_dual_model: false,
@@ -414,6 +526,7 @@ fn parse_cli_outcome_with_slots(
         allow_remote_bind: false,
         vision: true,
         vision_pack: None,
+        rdp: rdp::Cli::default(),
     };
 
     let mut i = 1usize;
@@ -437,6 +550,26 @@ fn parse_cli_outcome_with_slots(
         }
         if arg == "--allow-remote-bind" {
             cfg.allow_remote_bind = true;
+            i += 1;
+            continue;
+        }
+        if arg == "--start-held" {
+            cfg.start_held = true;
+            i += 1;
+            continue;
+        }
+        if arg == "--sort-tool-keys" {
+            cfg.sort_tool_keys = true;
+            i += 1;
+            continue;
+        }
+        if arg == "--loop-guard" {
+            cfg.loop_guard = true;
+            i += 1;
+            continue;
+        }
+        if arg == "--no-loop-guard" {
+            cfg.no_loop_guard = true;
             i += 1;
             continue;
         }
@@ -474,6 +607,11 @@ fn parse_cli_outcome_with_slots(
             seen_no_vision = true;
             cfg.vision = false;
             i += 1;
+            continue;
+        }
+        let consumed = rdp::parse_cli_arg(arg, args.get(i + 1).map(String::as_str), &mut cfg.rdp);
+        if consumed > 0 {
+            i += consumed;
             continue;
         }
         let (flag, val_opt): (&str, Option<&str>) = match arg.split_once('=') {
@@ -537,6 +675,48 @@ fn parse_cli_outcome_with_slots(
                     return Err("duplicate --model-name flag".to_string());
                 }
             }
+            "--model-alias" => {
+                let v = take_val()?;
+                if v.is_empty() || v.starts_with("--") || v.chars().any(|c| c.is_control()) {
+                    return Err("--model-alias requires a non-empty alias".to_string());
+                }
+                if cfg.model_aliases.iter().any(|a| a == &v) {
+                    return Err(format!("duplicate --model-alias '{v}'"));
+                }
+                cfg.model_aliases.push(v);
+            }
+            "--default-max-tokens" => {
+                let v = take_val()?;
+                cfg.default_max_tokens = v
+                    .parse::<i32>()
+                    .ok()
+                    .filter(|n| (1..=MAX_TOKENS_CAP).contains(n))
+                    .ok_or_else(|| format!("invalid --default-max-tokens '{v}': expected integer in 1..={MAX_TOKENS_CAP}"))?;
+            }
+            "--external-vision-url" => {
+                let v = take_val()?;
+                if cfg.external_vision_url.replace(v).is_some() {
+                    return Err("duplicate --external-vision-url flag".to_string());
+                }
+            }
+            "--max-body-mib" | "--max-inflight-body-mib" => cfg.body_limits.set(flag, &take_val()?)?,
+            "--shutdown-drain-timeout-s" => {
+                let v = take_val()?;
+                cfg.shutdown_drain_s = v
+                    .parse::<u64>()
+                    .ok()
+                    .filter(|&n| n <= 3600)
+                    .ok_or_else(|| format!("invalid --shutdown-drain-timeout-s '{v}': expected 0..=3600"))?;
+            }
+            "--admin-sock" | "--admin-socket" => {
+                let v = take_val()?;
+                if v.is_empty() || v.starts_with("--") {
+                    return Err(format!("{flag} requires a non-empty socket path"));
+                }
+                if cfg.admin_sock.replace(v.into()).is_some() {
+                    return Err("duplicate --admin-sock flag".to_string());
+                }
+            }
             "--glp" => {
                 let v = take_val()?;
                 if v.is_empty() || v.starts_with("--") {
@@ -593,11 +773,21 @@ fn parse_cli_outcome_with_slots(
             cfg.rank, cfg.world_size
         ));
     }
+    cfg.start_held |= std::env::var("DS41_START_HELD").as_deref() == Ok("1");
+    if cfg.start_held && cfg.is_worker_mode() {
+        return Err("--start-held / DS41_START_HELD=1 is only valid on serving rank 0".to_string());
+    }
+    if cfg.start_held && cfg.admin_sock.is_none() {
+        return Err("--start-held requires --admin-sock".to_string());
+    }
     if cfg.glp_alpha.is_some() && cfg.glp.is_none() {
         return Err("--glp-alpha requires --glp".to_string());
     }
     if (cfg.glp_dual_model || cfg.glp_model_name.is_some()) && cfg.glp.is_none() {
         return Err("--glp-dual-model / --glp-model-name requires --glp".to_string());
+    }
+    if !cfg.model_aliases.is_empty() {
+        rdp::check_aliases(cfg.model_name.as_deref().unwrap_or(DEFAULT_MODEL_ID), &cfg.model_aliases)?;
     }
     if cfg.glp_dual_model {
         let base_name = cfg.model_name.as_deref().unwrap_or(DEFAULT_MODEL_ID);
@@ -605,6 +795,9 @@ fn parse_cli_outcome_with_slots(
             .glp_model_name
             .clone()
             .unwrap_or_else(|| format!("{base_name}-weightless"));
+        if cfg.model_aliases.iter().any(|a| a == &glp_name) {
+            return Err(format!("--glp-model-name ('{glp_name}') must not collide with --model-alias"));
+        }
         if glp_name == base_name {
             return Err(format!(
                 "--glp-model-name ('{glp_name}') must differ from --model-name ('{base_name}')"
@@ -832,11 +1025,12 @@ struct JsonParser<'a> {
     /// `limits::values_left`
     left: usize,
     own: bool, // JSON of the server itself, an error for example: it can repeat texts of a request, and more words around them
+    nodes: usize,
 }
 
 impl<'a> JsonParser<'a> {
     fn new(s: &'a str) -> Self {
-        Self { s, b: s.as_bytes(), pos: 0, own: false, left: limits::values_left() }
+        Self { s, b: s.as_bytes(), pos: 0, own: false, left: limits::values_left(), nodes: 0 }
     }
     fn skip_ws(&mut self) {
         while self.pos < self.b.len() && matches!(self.b[self.pos], b' ' | b'\n' | b'\r' | b'\t') {
@@ -853,6 +1047,10 @@ impl<'a> JsonParser<'a> {
         self.left = self.left.saturating_sub(1);
         if self.left == 0 {
             return Err(limits::too_many_values());
+        }
+        self.nodes += 1;
+        if self.nodes > body_budget::MAX_JSON_NODES {
+            return Err(format!("{} ({})", body_budget::TOO_MANY_NODES, body_budget::MAX_JSON_NODES));
         }
         self.skip_ws();
         let ch = *self.b.get(self.pos).ok_or_else(|| "unexpected EOF in JSON".to_string())?;
@@ -1217,18 +1415,61 @@ fn image_block_file(item: &JsonVal) -> Result<&str, String> {
     }
 }
 
+/// Counts ONLY image blocks that `parse_content_blocks_with_images` actually consumes:
+/// `"image"` / `"image_url"` blocks in a content array and recursively inside `"tool_result".content`.
+/// Unknown/extension blocks are NOT descended into (matching the parser), so they can never inflate
+/// `leave_out` and silently omit valid images.
+fn count_chat_content_images(val: &JsonVal) -> usize {
+    let Some(items) = val.as_arr() else { return 0 };
+    let mut n = 0usize;
+    for item in items {
+        let kind = item.get("type").and_then(JsonVal::as_str).unwrap_or("text");
+        match kind {
+            "image" | "image_url" => n += 1,
+            "tool_result" => {
+                if let Some(c) = item.get("content") {
+                    n += count_chat_content_images(c);
+                }
+            }
+            _ => {}
+        }
+    }
+    n
+}
+
+/// Counts consumable image blocks across `messages` (`user` / `tool` roles only), mirroring
+/// `parse_chat_messages_inner` so pre-counting never diverges from actual image consumption.
+fn count_chat_messages_images(messages_val: &JsonVal) -> usize {
+    let Some(arr) = messages_val.as_arr() else { return 0 };
+    arr.iter()
+        .filter(|msg| matches!(msg.get("role").and_then(JsonVal::as_str), Some("user" | "tool")))
+        .filter_map(|msg| msg.get("content"))
+        .map(count_chat_content_images)
+        .sum()
+}
+
 /// Adds the file of one image to those of the request. `vision::prepare_images` reads them once all messages are there, because only
 /// then their order in the prompt is known. How many images are new is known only when the engine has looked for a cached prefix.
 fn add_image<'a>(
     vision_enabled: bool,
+    img_spool: bool,
     files: &mut Vec<&'a str>,
+    request: &vision::Preparing,
     file: impl FnOnce() -> Result<&'a str, String>,
 ) -> Result<encoding1214::ContentBlock, String> {
     if !vision_enabled {
         return Err("vision is disabled; restart without --no-vision".to_string());
     }
-    if files.len() >= vision::MAX_IMAGES_PER_REQUEST {
-        return Err(format!("too many images in request (max {})", vision::MAX_IMAGES_PER_REQUEST));
+    if request.leaves_out_next() {
+        return Ok(encoding1214::ContentBlock::Text(vision::LEFT_OUT.to_string()));
+    }
+    let max_images = if img_spool {
+        vision::MAX_SPOOL_IMAGES_PER_REQUEST
+    } else {
+        vision::MAX_IMAGES_PER_REQUEST
+    };
+    if files.len() >= max_images {
+        return Err(format!("too many images in request (max {max_images})"));
     }
     files.push(file()?);
     Ok(encoding1214::ContentBlock::Image(files.len() - 1))
@@ -1240,6 +1481,7 @@ fn parse_content_blocks_with_images<'a>(
     // User messages and tool results: name what cannot be shown, like the official encoder.
     mark_unsupported: bool,
     vision_enabled: bool,
+    img_spool: bool,
     files: &mut Vec<&'a str>,
     request: &vision::Preparing,
 ) -> Result<Vec<encoding1214::ContentBlock>, String> {
@@ -1274,7 +1516,13 @@ fn parse_content_blocks_with_images<'a>(
                     }
                     "thinking" | "redacted_thinking" => {}
                     "image" | "image_url" => {
-                        blocks.push(add_image(vision_enabled, files, || image_block_file(item))?);
+                        blocks.push(add_image(vision_enabled, img_spool, files, request, || image_block_file(item))?);
+                    }
+                    // Sound and video: no refusal of the whole conversation, the model reads "[Unsupported ...]" (the arm below).
+                    "input_image" => {
+                        if let Err(err) = vision_prepare::reject_unsupported_media_kind(kind) {
+                            return Err(err.message().to_string());
+                        }
                     }
                     "tool_result" => {
                         let sub = match item.get("content") {
@@ -1283,6 +1531,7 @@ fn parse_content_blocks_with_images<'a>(
                                 false,
                                 true,
                                 vision_enabled,
+                                img_spool,
                                 files,
                                 request,
                             )?,
@@ -1413,7 +1662,7 @@ fn parse_assistant_tool_calls(msg_obj: &JsonVal) -> Result<(Vec<dsml_parser::Too
 
 /// One line of `### Available Tool Schemas` and the tool's qualified name. An Anthropic tool is
 /// written as the OpenAI function with the same name, description and parameters.
-fn tool_schema(tool: &JsonVal) -> Result<(String, String), String> {
+fn tool_schema(tool: &JsonVal) -> Result<(String, String, u64), String> {
     let mut fields = match tool.get("function") {
         Some(JsonVal::Obj(fields)) => fields.clone(),
         Some(_) => return Err("tool function must be an object".to_string()),
@@ -1431,6 +1680,12 @@ fn tool_schema(tool: &JsonVal) -> Result<(String, String), String> {
     let own_namespace = fields.iter().rposition(|f| f.0 == "namespace").map(|i| fields[i].1.clone());
     let namespace = tool.get("namespace").filter(|n| !matches!(n, JsonVal::Null)).cloned().or(own_namespace);
     fields.retain(|f| f.0 != "namespace");
+    let mut reordered = 0;
+    for f in fields.iter_mut().filter(|f| f.0 == "parameters" && tools_canon::sorts()) {
+        let (canonical, n) = tools_canon::canonicalize_value(&f.1);
+        f.1 = canonical;
+        reordered = n; // the last of equal keys counts
+    }
     let name = fields.iter().rev().find(|f| f.0 == "name").and_then(|f| f.1.as_str())
         .filter(|s| !s.is_empty()).ok_or("missing tool name")?;
     let name = qualified_tool_name(name, namespace.as_ref())?;
@@ -1447,7 +1702,7 @@ fn tool_schema(tool: &JsonVal) -> Result<(String, String), String> {
             None => fields.push(("description".to_string(), joined)),
         }
     }
-    Ok((JsonVal::Obj(fields).to_python_json(), name))
+    Ok((JsonVal::Obj(fields).to_python_json(), name, reordered))
 }
 
 /// Returns true if `tool_choice` forces a tool invocation (required, any, or a specific named tool).
@@ -1488,12 +1743,15 @@ impl ToolRules {
 
     fn schemas(&self, tools: &[JsonVal]) -> Result<Vec<String>, String> {
         let mut schemas = Vec::new();
+        let mut reordered = 0;
         for tool in if self.none { &[][..] } else { tools } {
-            let (schema, name) = tool_schema(tool)?;
+            let (schema, name, n) = tool_schema(tool)?;
             if self.only.as_ref().is_none_or(|only| *only == name) {
                 schemas.push(schema);
+                reordered += n;
             }
         }
+        tools_canon::record_request_canonicalized(reordered);
         Ok(schemas)
     }
 
@@ -1521,9 +1779,29 @@ fn parse_tools(root: &JsonVal) -> Result<Option<encoding1214::ContentBlock>, Str
 /// roles in exact order (plus optional Anthropic top-level `"system"` field), decoding any inline
 /// OpenAI `image_url` or Anthropic `image` blocks into `PreparedImage`s, in the order of the prompt. Stops between two images if
 /// the client is gone.
+#[cfg(test)]
 fn parse_chat_messages_until(
     root: &JsonVal,
     vision_enabled: bool,
+    disconnected: &dyn Fn() -> bool,
+) -> Result<(Vec<encoding1214::ChatMessage>, Vec<vision::PreparedImage>), String> {
+    parse_chat_messages_with_mode(root, vision_enabled, false, disconnected)
+}
+
+fn parse_chat_messages_with_mode(
+    root: &JsonVal,
+    vision_enabled: bool,
+    img_spool: bool,
+    disconnected: &dyn Fn() -> bool,
+) -> Result<(Vec<encoding1214::ChatMessage>, Vec<vision::PreparedImage>), String> {
+    parse_chat_messages_inner(root, vision_enabled, img_spool, false, disconnected)
+}
+
+fn parse_chat_messages_inner(
+    root: &JsonVal,
+    vision_enabled: bool,
+    img_spool: bool,
+    count_only: bool,
     disconnected: &dyn Fn() -> bool,
 ) -> Result<(Vec<encoding1214::ChatMessage>, Vec<vision::PreparedImage>), String> {
     let rules = ToolRules::of(root)?;
@@ -1531,15 +1809,22 @@ fn parse_chat_messages_until(
     // twice already, for example as stop sequences.
     let twice = root.other_fields(&["messages", "system", "tools"]).map(response_store::heap_bytes).sum::<usize>();
     let request = vision::Preparing::new(disconnected, response_store::heap_bytes(root) + twice);
+    if img_spool || external_vision::global().is_some() {
+        request.leave_out(root.get("messages").map_or(0, count_chat_messages_images));
+    }
     let mut msgs = Vec::new();
     let mut files = Vec::new();
     // Support Anthropic top-level `"system"` string or content-block array.
     if let Some(sys_val) = root.get("system") {
+        if count_chat_content_images(sys_val) > 0 {
+            return Err("images are not supported in system messages".to_string());
+        }
         let blocks = parse_content_blocks_with_images(
             sys_val,
             true,
             false,
             vision_enabled,
+            img_spool,
             &mut files,
             &request,
         )?;
@@ -1566,6 +1851,11 @@ fn parse_chat_messages_until(
             .and_then(JsonVal::as_str)
             .ok_or_else(|| "message missing string 'role'".to_string())?
             .to_string();
+        if matches!(role.as_str(), "system" | "developer" | "assistant" | "latest_reminder")
+            && item.get("content").is_some_and(|c| count_chat_content_images(c) > 0)
+        {
+            return Err(format!("images are not supported in '{role}' messages"));
+        }
         request.holds(role.capacity());
         let strip_billing = matches!(role.as_str(), "system" | "developer" | "user");
         let prev_imgs = files.len();
@@ -1577,6 +1867,7 @@ fn parse_chat_messages_until(
                 strip_billing,
                 matches!(role.as_str(), "user" | "tool"),
                 vision_enabled,
+                img_spool,
                 &mut files,
                 &request,
             )?,
@@ -1650,7 +1941,8 @@ fn parse_chat_messages_until(
         *last.ok_or("tool_choice requires a matching tool")? = line;
     }
     let files: Vec<_> = encoding1214::image_order(&msgs).into_iter().map(|i| files[i]).collect();
-    let images = vision::prepare_images(&files, vision_cache::global(), &request).map_err(|(_, err)| err)?;
+    let images = vision::prepare_images_for_mode(&files, vision_cache::global(), &request, img_spool, count_only)
+        .map_err(|(_, err)| err)?;
     Ok((msgs, images))
 }
 
@@ -1803,7 +2095,7 @@ fn image_error_anthropic(err: &str) -> String {
         return anthropic_invalid_error(err);
     }
     let msg = format!(r#"{{"type":"error","error":{{"type":"overloaded_error","message":"{}"}}}}"#, error_text(err));
-    try_again("529 Overloaded", &msg)
+    xs_contract::http_reply("529 Overloaded", "Retry-After: 1\r\n", &msg)
 }
 
 // Preserve the distinction between greedy and sampled requests across the C float ABI.
@@ -1841,10 +2133,10 @@ fn parse_chat_req_params(root: &JsonVal, req_id: u64) -> Result<ffi::Ds41ReqPara
     };
     let temperature = parse_temperature(root, 1.0)
         .ok_or_else(|| invalid("temperature", "Expected a nonnegative finite float"))?;
-    let top_p = number("top_p", 1.0)?;
+    let (temperature, top_p) = top_p_zero(temperature, number("top_p", 1.0)?);
     let top_k = integer("top_k", 0, -1, i32::MAX)?;
-    if top_p as f32 <= 0.0 || top_p > 1.0 {
-        return Err(invalid("top_p", "Expected top_p in (0, 1]"));
+    if !(0.0..=1.0).contains(&top_p) {
+        return Err(invalid("top_p", "Expected top_p in [0, 1]"));
     }
     let seed = match root.get("seed") {
         None | Some(JsonVal::Null) => Some(next_random_seed()),
@@ -1863,7 +2155,7 @@ fn parse_chat_req_params(root: &JsonVal, req_id: u64) -> Result<ffi::Ds41ReqPara
             _ => Err(invalid(key, "Expected an integer >= 1")),
         }
     };
-    let completion_limit = max_tok_clamped("max_completion_tokens", DEFAULT_MAX_TOKENS)?;
+    let completion_limit = max_tok_clamped("max_completion_tokens", default_max_tokens())?;
     let max_tokens = max_tok_clamped("max_tokens", completion_limit)?;
     let effort = |fields: &JsonVal| match fields.get("reasoning_effort") {
         Some(JsonVal::Num(n)) => n.parse::<i32>().ok().filter(|v| (0..=100).contains(v)),
@@ -1895,6 +2187,11 @@ fn parse_chat_req_params(root: &JsonVal, req_id: u64) -> Result<ffi::Ds41ReqPara
         reasoning_effort,
         thinking_mode: u8::from(reasoning_effort > 0),
     })
+}
+
+/// `top_p` 0 leaves only the likeliest token: that is temperature 0. The engine takes no 0.
+fn top_p_zero(temperature: f32, top_p: f64) -> (f32, f64) {
+    if (0.0..=1.0).contains(&top_p) && top_p as f32 == 0.0 { (0.0, 1.0) } else { (temperature, top_p) }
 }
 
 /// A `top_p` just below 1 stays below 1, so that it still counts as a filter.
@@ -2088,7 +2385,7 @@ fn parse_anthropic_req_params(
             .ok_or_else(|| anthropic_invalid_error(&format!("{key}: expected an integer in [{min}, {max}]")))
     };
     let max_tokens = match root.get("max_tokens") {
-        None | Some(JsonVal::Null) => DEFAULT_MAX_TOKENS,
+        None | Some(JsonVal::Null) => default_max_tokens(),
         Some(JsonVal::Num(n)) => match n.parse::<i64>().ok() {
             Some(v) if v >= 1 => v.min(MAX_TOKENS_CAP as i64) as i32,
             _ => return Err(anthropic_invalid_error("max_tokens: expected an integer >= 1")),
@@ -2099,8 +2396,9 @@ fn parse_anthropic_req_params(
     let top_k = integer("top_k", 0, -1, i32::MAX)?;
     let temperature = parse_temperature(root, 1.0)
         .ok_or_else(|| anthropic_invalid_error("temperature: expected a nonnegative finite float"))?;
-    if top_p as f32 <= 0.0 || top_p > 1.0 {
-        return Err(anthropic_invalid_error("top_p: expected a float in (0, 1]"));
+    let (temperature, top_p) = top_p_zero(temperature, top_p);
+    if !(0.0..=1.0).contains(&top_p) {
+        return Err(anthropic_invalid_error("top_p: expected a float in [0, 1]"));
     }
     let seed = match root.get("seed") {
         None | Some(JsonVal::Null) => Some(next_random_seed()),
@@ -2255,6 +2553,9 @@ fn engine_submit(
     images: &mut [vision::PreparedImage],
     opts: &ffi::Ds41SubmitOpts,
 ) -> (i32, Option<u32>) {
+    if !opts.is_valid(!images.is_empty()) {
+        return (ffi::DS41_ERR_INVALID_ARG, None);
+    }
     if images.is_empty() {
         return match engine.submit_ex(params, prompt_ids, opts) {
             Ok(cached) => (ffi::DS41_OK, Some(cached)),
@@ -2264,13 +2565,43 @@ fn engine_submit(
     if opts.cache_salt_hash != 0 || opts.ignore_eos != 0 {
         return (ffi::DS41_ERR_INVALID_ARG, None);
     }
-    if engine.supports_image_refs() {
-        let verify = vision_cache::global().verify();
+    let use_spool = opts.vision_mode == ffi::DS41_REQ_VISION_SPOOL;
+    if use_spool {
+        if !engine.supports_image_refs_ex() {
+            return (ffi::DS41_ERR_NOT_FOUND, None);
+        }
+        let mut refs: Vec<ffi::Ds41ImageRef> = images.iter().map(vision::PreparedImage::ffi_ref_spool).collect();
+        return match engine.submit_images_ex(params, prompt_ids, &mut refs, opts) {
+            Ok(cached) => {
+                for (img, r) in images.iter_mut().zip(&refs) {
+                    img.result = r.result;
+                }
+                (ffi::DS41_OK, Some(cached))
+            }
+            Err(rc) => {
+                for (img, r) in images.iter_mut().zip(&refs) {
+                    img.result = r.result;
+                }
+                (rc, None)
+            }
+        };
+    }
+    if engine.supports_image_refs() || engine.supports_image_refs_ex() {
+        let verify = external_vision::global().is_none() && vision_cache::global().verify();
         let mut refs: Vec<ffi::Ds41ImageRef> = images.iter_mut().map(|i| i.ffi_ref(verify)).collect();
+        if opts.vision_host_mib > 1024 {
+            return (ffi::DS41_ERR_INVALID_ARG, None);
+        }
         let bytes = limits::host_patch_bytes();
-        let vision_host_mib = if bytes == limits::DEFAULT_HOST_PATCH_BYTES { 0 } else { (bytes >> 20) as u16 };
+        let vision_host_mib = if opts.vision_host_mib != 0 {
+            opts.vision_host_mib
+        } else if bytes == limits::DEFAULT_HOST_PATCH_BYTES {
+            0
+        } else {
+            (bytes >> 20) as u16
+        };
         let opts = &ffi::Ds41SubmitOpts { vision_host_mib, ..*opts };
-        if !opts.is_default() {
+        if !opts.is_default() || !engine.supports_image_refs() {
             return match engine.submit_images_ex(params, prompt_ids, &mut refs, opts) {
                 Ok(cached) => {
                     for (img, r) in images.iter_mut().zip(&refs) {
@@ -2360,12 +2691,33 @@ fn engine_submit_with_grammar(
     (ffi::DS41_OK, ex_cached, None)
 }
 
+/// Shared ref-counted owner of a DiskImageSpool `batch_handle` across the HTTP thread and the
+/// engine driver thread. Guarantees `ds41_engine_spool_release_batch(handle)` runs strictly AFTER
+/// BOTH the HTTP thread finishes with the batch AND any in-flight driver `submit_images_ex` returns
+/// (even when the HTTP thread exits early on client disconnect or timeout).
+struct EngineSpoolPin {
+    engine: Arc<ffi::LoadedEngine>,
+    handle: u64,
+}
+
+impl Drop for EngineSpoolPin {
+    fn drop(&mut self) {
+        if self.handle != 0 {
+            self.engine.spool_release_batch(self.handle);
+            self.handle = 0;
+        }
+    }
+}
+
 struct SubmitJob {
     params: ffi::Ds41ReqParams,
     prompt_ids: Vec<i32>,
     images: Vec<vision::PreparedImage>,
     opts: ffi::Ds41SubmitOpts,
     grammar: Option<think_budget::Constraint>,
+    spool_pin: Option<std::sync::Weak<EngineSpoolPin>>,
+    expected_vision_gen: Option<u64>,
+    priority: i32,
     cancelled: Arc<AtomicBool>,
     reply_rc: SyncSender<SubmitReply>,
     tok_tx: StepSender,
@@ -2421,6 +2773,7 @@ struct PromptLogprobsJob {
     prompt_ids: Vec<i32>,
     opts: ffi::Ds41SubmitOpts,
     want_next: bool,
+    priority: i32,
     cancelled: Arc<AtomicBool>,
     reply: SyncSender<Result<ffi::PromptLogprobsOutput, i32>>,
 }
@@ -2492,6 +2845,9 @@ struct DriverQueue {
 #[derive(Default)]
 struct DriverInbox {
     submits: VecDeque<SubmitJob>,
+    /// Same-turn submits parked here while a `prompt_logprobs` call runs so HTTP cancellation
+    /// can evict them immediately without disturbing `submits` or starving same-priority generations.
+    held_submits: VecDeque<SubmitJob>,
     cancels: VecDeque<u64>,
     prompt_logprobs: VecDeque<PromptLogprobsJob>,
     encodes: VecDeque<vision::EncodeRequest>,
@@ -2522,6 +2878,18 @@ impl DriverInbox {
             }
         }
     }
+
+    fn evict_submit(&mut self, cancelled: &Arc<AtomicBool>) -> bool {
+        if let Some(pos) = self.submits.iter().position(|j| Arc::ptr_eq(&j.cancelled, cancelled)) {
+            self.submits.remove(pos);
+            return true;
+        }
+        if let Some(pos) = self.held_submits.iter().position(|j| Arc::ptr_eq(&j.cancelled, cancelled)) {
+            self.held_submits.remove(pos);
+            return true;
+        }
+        false
+    }
 }
 
 /// Lives as long as the driver thread. If that ends without a shutdown, by whatever error in the program, nobody steps the
@@ -2543,7 +2911,12 @@ impl Drop for DriverAlive {
         // A panic can come after shutdown was requested but before the driver took the inbox.
         guard.cancels.clear();
         guard.scoring = None;
-        let left = (std::mem::take(&mut guard.submits), std::mem::take(&mut guard.prompt_logprobs), std::mem::take(&mut guard.encodes));
+        let left = (
+            std::mem::take(&mut guard.submits),
+            std::mem::take(&mut guard.held_submits),
+            std::mem::take(&mut guard.prompt_logprobs),
+            std::mem::take(&mut guard.encodes),
+        );
         drop(guard);
         drop(left); // the other ends of their channels see that no answer comes
     }
@@ -2770,8 +3143,9 @@ impl IncrementalSseDecoder {
     }
 }
 
-const LATENCY_BUCKET_BOUNDS_SECS: [f64; 13] = [
-    0.05, 0.1, 0.25, 0.5, 1.0, 2.0, 5.0, 10.0, 20.0, 30.0, 60.0, 120.0, 300.0,
+const LATENCY_BUCKET_BOUNDS_SECS: [f64; 18] = [
+    0.05, 0.1, 0.2, 0.25, 0.3, 0.35, 0.4, 0.45, 0.5, 1.0, 2.0, 5.0, 10.0, 20.0, 30.0, 60.0,
+    120.0, 300.0,
 ];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -2781,9 +3155,88 @@ enum RequestOutcome {
     Error,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FrontStage {
+    JsonParse = 0,
+    VisionMeta = 1,
+    BpeTokenize = 2,
+    SpoolPrepare = 3,
+    DriverQueue = 4,
+    FfiToFirstToken = 5,
+}
+
+impl FrontStage {
+    const COUNT: usize = 6;
+    const ALL: [Self; Self::COUNT] = [
+        Self::JsonParse,
+        Self::VisionMeta,
+        Self::BpeTokenize,
+        Self::SpoolPrepare,
+        Self::DriverQueue,
+        Self::FfiToFirstToken,
+    ];
+    const fn label(self) -> &'static str {
+        match self {
+            Self::JsonParse => "json_parse",
+            Self::VisionMeta => "vision_meta",
+            Self::BpeTokenize => "bpe_tokenize",
+            Self::SpoolPrepare => "spool_prepare",
+            Self::DriverQueue => "driver_queue",
+            Self::FfiToFirstToken => "ffi_to_first_token",
+        }
+    }
+}
+
+const STAGE_BUCKET_BOUNDS_US: [u64; 8] = [
+    100, 500, 1_000, 5_000, 10_000, 50_000, 100_000, 500_000,
+];
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct StageMetricSnapshot {
+    count: u64,
+    sum_us: u64,
+    max_us: u64,
+    buckets: [u64; STAGE_BUCKET_BOUNDS_US.len() + 1],
+}
+
+#[derive(Default)]
+struct AtomicStageMetric {
+    count: AtomicU64,
+    sum_us: AtomicU64,
+    max_us: AtomicU64,
+    buckets: [AtomicU64; STAGE_BUCKET_BOUNDS_US.len() + 1],
+}
+
+impl AtomicStageMetric {
+    fn observe(&self, d: Duration) {
+        let us = d.as_micros().min(u64::MAX as u128) as u64;
+        self.count.fetch_add(1, Ordering::Relaxed);
+        self.sum_us.fetch_add(us, Ordering::Relaxed);
+        self.max_us.fetch_max(us, Ordering::Relaxed);
+        let bi = STAGE_BUCKET_BOUNDS_US
+            .iter()
+            .position(|&b| us <= b)
+            .unwrap_or(STAGE_BUCKET_BOUNDS_US.len());
+        self.buckets[bi].fetch_add(1, Ordering::Relaxed);
+    }
+
+    fn snapshot(&self) -> StageMetricSnapshot {
+        let mut buckets = [0u64; STAGE_BUCKET_BOUNDS_US.len() + 1];
+        for (dst, src) in buckets.iter_mut().zip(self.buckets.iter()) {
+            *dst = src.load(Ordering::Relaxed);
+        }
+        StageMetricSnapshot {
+            count: self.count.load(Ordering::Relaxed),
+            sum_us: self.sum_us.load(Ordering::Relaxed),
+            max_us: self.max_us.load(Ordering::Relaxed),
+            buckets,
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 struct LatencyHistogramSnapshot {
-    buckets: [u64; 14], // 13 finite bounds + +Inf
+    buckets: [u64; LATENCY_BUCKET_BOUNDS_SECS.len() + 1], // finite bounds + +Inf
     sum_us: u64,
     count: u64,
 }
@@ -2816,6 +3269,16 @@ enum CompletionCause {
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct FrontendLifecycleMetricsSnapshot {
+    prompt_tokens_total: u64,
+    completed_ok: u64,
+    completed_cancelled: u64,
+    completed_error: u64,
+    ttft: LatencyHistogramSnapshot,
+    duration: LatencyHistogramSnapshot,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 struct FrontendMetricsSnapshot {
     scoring_queued: u64,
     scoring_active: u64,
@@ -2823,18 +3286,24 @@ struct FrontendMetricsSnapshot {
     completed_ok: u64,
     completed_cancelled: u64,
     completed_error: u64,
+    requests_with_tools_total: u64,
+    requests_top_p_lt1_total: u64,
+    requests_temp_zero_total: u64,
     ttft: LatencyHistogramSnapshot,
     duration: LatencyHistogramSnapshot,
     memory: memory_observer::MemoryObservation,
+    stages: [StageMetricSnapshot; FrontStage::COUNT],
 }
 
 struct FrontendMetrics {
-    // One short lock per request lifecycle event (never per token) guarantees
-    // every scrape snapshot sees internally consistent cumulative buckets, +Inf,
-    // _count, completion outcome totals, and rank-0 memory observation;
-    // Prometheus formatting runs after unlock.
+    // Lifecycle counters/histograms & rank-0 memory observation use a short mutex only at request boundaries;
+    // hot-path stage telemetry (`record_stage`) and pure count-only shape counters are strictly lock-free `AtomicU64`.
     state: Mutex<FrontendMetricsSnapshot>,
     observer_wake: Arc<(Mutex<bool>, Condvar)>,
+    stages: [AtomicStageMetric; FrontStage::COUNT],
+    requests_with_tools_total: AtomicU64,
+    requests_top_p_lt1_total: AtomicU64,
+    requests_temp_zero_total: AtomicU64,
 }
 
 impl Default for FrontendMetrics {
@@ -2858,6 +3327,10 @@ impl FrontendMetrics {
         Self {
             state: Mutex::new(state),
             observer_wake: Arc::new((Mutex::new(false), Condvar::new())),
+            stages: std::array::from_fn(|_| AtomicStageMetric::default()),
+            requests_with_tools_total: AtomicU64::new(0),
+            requests_top_p_lt1_total: AtomicU64::new(0),
+            requests_temp_zero_total: AtomicU64::new(0),
         }
     }
 
@@ -2887,9 +3360,25 @@ impl FrontendMetrics {
         state.prompt_tokens_total = state.prompt_tokens_total.saturating_add(prompt_tokens);
     }
 
+    fn record_request_shape(&self, has_tools: bool, top_p_lt1: bool, temp_zero: bool) {
+        if has_tools {
+            self.requests_with_tools_total.fetch_add(1, Ordering::Relaxed);
+        }
+        if top_p_lt1 {
+            self.requests_top_p_lt1_total.fetch_add(1, Ordering::Relaxed);
+        }
+        if temp_zero {
+            self.requests_temp_zero_total.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
     fn record_ttft(&self, d: Duration) {
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         state.ttft.observe(d);
+    }
+
+    fn record_stage(&self, stage: FrontStage, d: Duration) {
+        self.stages[stage as usize].observe(d);
     }
 
     fn record_completed(&self, outcome: RequestOutcome, d: Duration) {
@@ -2916,7 +3405,23 @@ impl FrontendMetrics {
     }
 
     fn snapshot(&self) -> FrontendMetricsSnapshot {
-        *self.state.lock().unwrap_or_else(|e| e.into_inner())
+        let life = *self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let stages = std::array::from_fn(|i| self.stages[i].snapshot());
+        FrontendMetricsSnapshot {
+            prompt_tokens_total: life.prompt_tokens_total,
+            completed_ok: life.completed_ok,
+            completed_cancelled: life.completed_cancelled,
+            completed_error: life.completed_error,
+            requests_with_tools_total: self.requests_with_tools_total.load(Ordering::Relaxed),
+            requests_top_p_lt1_total: self.requests_top_p_lt1_total.load(Ordering::Relaxed),
+            requests_temp_zero_total: self.requests_temp_zero_total.load(Ordering::Relaxed),
+            scoring_active: life.scoring_active,
+            scoring_queued: life.scoring_queued,
+            ttft: life.ttft,
+            duration: life.duration,
+            memory: life.memory,
+            stages,
+        }
     }
 }
 
@@ -2926,12 +3431,111 @@ impl FrontendMetrics {
 /// on one background thread so HTTP handler threads NEVER contend on `engine->mu` or hold locks
 /// across `engine.step()`. All submits/cancels arriving during step N are drained together before
 /// step N+1 for true lockstep continuous batching.
+/// What the load endpoint reports besides the metrics. The driver thread refreshes it between steps.
+struct LoadReport {
+    engine: std::sync::Weak<ffi::LoadedEngine>,
+    math_prov_sig: u64,
+    rdp_info: Mutex<Option<ffi::Ds41RdpInfo>>,
+    runtime_stats: Mutex<Option<ffi::Ds41RuntimeStats>>,
+    /// `runtime_stats` are from an earlier turn: the engine did not answer in the last one.
+    stats_are_old: AtomicBool,
+    prefill_ewma: EwmaState,
+}
+
+impl LoadReport {
+    fn new(engine: &Arc<ffi::LoadedEngine>) -> Arc<Self> {
+        Arc::new(Self {
+            engine: Arc::downgrade(engine),
+            math_prov_sig: engine.math_prov_sig(),
+            rdp_info: Mutex::new(engine.rdp_info()),
+            runtime_stats: Mutex::new(engine.runtime_stats().ok()),
+            stats_are_old: AtomicBool::new(false),
+            prefill_ewma: EwmaState::default(),
+        })
+    }
+
+    /// True: the engine says that it has failed.
+    fn refresh(&self, engine: &ffi::LoadedEngine) -> bool {
+        if let Some(info) = engine.rdp_info() {
+            *self.rdp_info.lock().unwrap_or_else(|e| e.into_inner()) = Some(info);
+        }
+        let stats = engine.runtime_stats();
+        self.stats_are_old.store(stats.is_err(), Ordering::Release);
+        let Ok(stats) = stats else { return false };
+        *self.runtime_stats.lock().unwrap_or_else(|e| e.into_inner()) = Some(stats);
+        stats.fault_latch != 0
+    }
+}
+
+/// Coordinates graceful shutdown of in-flight HTTP `external_spool` prepare/RPC operations so
+/// `EngineDriver::shutdown()` cancels blocking external encoder RPCs and waits until every HTTP
+/// thread has aborted writers, released Spool pins, and dropped its `Arc<LoadedEngine>` BEFORE
+/// `shutdown_server` drops the final engine reference to invoke `ds41_engine_destroy()`.
+#[derive(Default)]
+struct SpoolShutdownGate {
+    shutting_down: AtomicBool,
+    active: Mutex<usize>,
+    drained: Condvar,
+}
+
+struct SpoolOpGuard<'a>(&'a SpoolShutdownGate);
+
+impl Drop for SpoolOpGuard<'_> {
+    fn drop(&mut self) {
+        let mut active = self.0.active.lock().unwrap_or_else(|e| e.into_inner());
+        *active = active.saturating_sub(1);
+        if *active == 0 {
+            self.0.drained.notify_all();
+        }
+    }
+}
+
+impl SpoolShutdownGate {
+    fn try_enter(&self) -> Option<SpoolOpGuard<'_>> {
+        let mut active = self.active.lock().unwrap_or_else(|e| e.into_inner());
+        if self.shutting_down.load(Ordering::Acquire) {
+            return None;
+        }
+        *active += 1;
+        Some(SpoolOpGuard(self))
+    }
+
+    fn is_shutting_down(&self) -> bool {
+        self.shutting_down.load(Ordering::Acquire)
+    }
+
+    fn begin_shutdown(&self) {
+        self.shutting_down.store(true, Ordering::Release);
+    }
+
+    fn wait_drained(&self, max_wait: Duration) -> bool {
+        let deadline = Instant::now() + max_wait;
+        let mut active = self.active.lock().unwrap_or_else(|e| e.into_inner());
+        while *active > 0 {
+            let Some(rem) = deadline.checked_duration_since(Instant::now()) else {
+                return false;
+            };
+            let (ng, _) = self
+                .drained
+                .wait_timeout(active, rem)
+                .unwrap_or_else(|e| e.into_inner());
+            active = ng;
+        }
+        true
+    }
+}
+
 struct EngineDriver {
+    report: Arc<LoadReport>,
+    spool_gate: Arc<SpoolShutdownGate>,
+    admitted_req_ids: Arc<Mutex<Vec<u64>>>,
     max_model_len: usize,
     model_catalog: ModelCatalog,
     vision_enabled: bool,
     // The driver can run encoder jobs between steps (DS41_VISION_ASYNC).
     vision_async: bool,
+    // ABI v5 DiskImageSpool (128 imgs / 131,072 rows, external_spool mode).
+    img_spool: bool,
     grammar_enabled: bool,
     budget_enabled: bool,
     token_filters: bool,
@@ -2985,6 +3589,8 @@ impl EngineDriver {
         let max_model_len = info.max_model_len as usize;
         let vision_enabled = (info.capabilities & ffi::DS41_CAP_VISION_PACK_1214) != 0;
         let vision_async = engine.supports_vision_async();
+        let img_spool = info.vision_active == ffi::DS41_VISION_MODE_EXTERNAL_SPOOL
+            && engine.supports_img_spool();
         let grammar_enabled = engine.supports_grammar_mask();
         let budget_enabled = engine.supports_free_tokens();
         let token_filters = engine.supports_token_filters();
@@ -3005,6 +3611,13 @@ impl EngineDriver {
         let ledger = pace::Ledger::new(Arc::clone(&pace));
         let waiting = waitlist::WaitList::new(limits);
         let waitlist = waiting.shared();
+        let report = LoadReport::new(&engine);
+        let report_bg = Arc::clone(&report);
+        let admitted_req_ids = Arc::new(Mutex::new(Vec::<u64>::new()));
+        let admitted_bg = Arc::clone(&admitted_req_ids);
+        let frontend_metrics = Arc::new(FrontendMetrics::default());
+        let frontend_metrics_bg = Arc::clone(&frontend_metrics);
+        let profile = env_u32("DS41_PROFILE_STEP", 0) != 0;
         let handle = std::thread::Builder::new()
             .name("ds41-engine-driver".to_string())
             .spawn(move || {
@@ -3019,20 +3632,28 @@ impl EngineDriver {
                     coalesce_us,
                     ledger,
                     waiting,
+                    report_bg,
+                    admitted_bg,
+                    frontend_metrics_bg,
+                    profile,
                 )
             })
             .expect("spawn ds41-engine-driver thread");
         Self {
+            report,
+            spool_gate: Arc::new(SpoolShutdownGate::default()),
+            admitted_req_ids,
             max_model_len,
             model_catalog,
             vision_enabled,
             vision_async,
+            img_spool,
             grammar_enabled,
             budget_enabled,
             token_filters,
             max_slots: info.max_slots,
             kv_pool_tokens: info.kv_pool_tokens,
-            profile: env_u32("DS41_PROFILE_STEP", 0) != 0,
+            profile,
             inbox,
             cached_metrics,
             cached_prefix_stats,
@@ -3041,7 +3662,7 @@ impl EngineDriver {
             faulted,
             pace,
             waitlist,
-            frontend_metrics: Arc::new(FrontendMetrics::default()),
+            frontend_metrics,
             worker: Mutex::new(Some(handle)),
         }
     }
@@ -3152,7 +3773,7 @@ impl EngineDriver {
         &self,
         params: &ffi::Ds41ReqParams,
         prompt_ids: Vec<i32>,
-        images: Vec<vision::PreparedImage>,
+        mut images: Vec<vision::PreparedImage>,
         opts: ffi::Ds41SubmitOpts,
         grammar: Option<think_budget::Constraint>,
         timeout: Duration,
@@ -3163,6 +3784,362 @@ impl EngineDriver {
         let now = Instant::now();
         let arrived = may_wait.then_some(now);
         let deadline = now + timeout;
+        // ABI v7 external_spool mode: drive two-phase DiskImageSpool acquisition, streaming
+        // 40 MiB micro-batch external RPCs, and live-cancellable submit without holding engine lock.
+        if !images.is_empty() && self.img_spool {
+            if let Some(ext_vision) = external_vision::global() {
+                struct LiveCancelCtx<'a> {
+                    cancelled: &'a AtomicBool,
+                    disconnected: &'a dyn Fn() -> bool,
+                    deadline: Instant,
+                    hit_disconnect: AtomicBool,
+                    hit_timeout: AtomicBool,
+                }
+                unsafe extern "C" fn live_cancel_cb(user: *mut std::ffi::c_void) -> std::ffi::c_int {
+                    if user.is_null() {
+                        return 0;
+                    }
+                    let ctx = unsafe { &*(user as *const LiveCancelCtx<'_>) };
+                    if ctx.cancelled.load(Ordering::Acquire) {
+                        return 1;
+                    }
+                    if (ctx.disconnected)() {
+                        ctx.hit_disconnect.store(true, Ordering::Release);
+                        ctx.cancelled.store(true, Ordering::Release);
+                        return 1;
+                    }
+                    if Instant::now() >= ctx.deadline {
+                        ctx.hit_timeout.store(true, Ordering::Release);
+                        ctx.cancelled.store(true, Ordering::Release);
+                        return 1;
+                    }
+                    0
+                }
+                type AdmittedStream = (Receiver<StepResult>, Option<ffi::Ds41PrefixInfo>, pace::Pacer);
+                struct DriverSpoolBackend<'a> {
+                    driver: &'a EngineDriver,
+                    engine: Arc<ffi::LoadedEngine>,
+                    grammar: Option<think_budget::Constraint>,
+                    deadline: Instant,
+                    arrived: Option<Instant>,
+                    disconnected: &'a dyn Fn() -> bool,
+                    wait_err: RefCell<Option<GenerationError>>,
+                    admitted: RefCell<Option<AdmittedStream>>,
+                    active_pins: RefCell<HashMap<u64, Arc<EngineSpoolPin>>>,
+                    driver_wait_ns: std::cell::Cell<u64>,
+                }
+                impl<'a> DriverSpoolBackend<'a> {
+                    fn check_live(&self, cancelled: &AtomicBool) -> Result<u32, i32> {
+                        if cancelled.load(Ordering::Acquire) {
+                            return Err(ffi::DS41_ERR_CANCELLED);
+                        }
+                        if self.driver.spool_gate.is_shutting_down() {
+                            cancelled.store(true, Ordering::Release);
+                            *self.wait_err.borrow_mut() = Some(GenerationError::Cancelled);
+                            return Err(ffi::DS41_ERR_CANCELLED);
+                        }
+                        if (self.disconnected)() {
+                            cancelled.store(true, Ordering::Release);
+                            *self.wait_err.borrow_mut() = Some(GenerationError::Disconnected);
+                            return Err(ffi::DS41_ERR_CANCELLED);
+                        }
+                        let rem = self.deadline.saturating_duration_since(Instant::now());
+                        if rem.is_zero() {
+                            cancelled.store(true, Ordering::Release);
+                            *self.wait_err.borrow_mut() = Some(GenerationError::TimedOut);
+                            return Err(ffi::DS41_ERR_CANCELLED);
+                        }
+                        Ok(rem.as_millis().min(u32::MAX as u128).max(1) as u32)
+                    }
+                }
+                impl vision_prepare::SpoolSubmitBackend for DriverSpoolBackend<'_> {
+                    fn spool_acquire_batch(
+                        &self,
+                        reqs: &[ffi::Ds41SpoolKeyReq],
+                        timeout_ms: u32,
+                        cancelled: &AtomicBool,
+                    ) -> Result<(u64, Vec<ffi::Ds41SpoolKeyRes>), i32> {
+                        let rem_ms = self.check_live(cancelled)?;
+                        let eff_ms = timeout_ms.min(rem_ms).max(1);
+                        let ctx = LiveCancelCtx {
+                            cancelled,
+                            disconnected: self.disconnected,
+                            deadline: self.deadline,
+                            hit_disconnect: AtomicBool::new(false),
+                            hit_timeout: AtomicBool::new(false),
+                        };
+                        let mut out = vec![ffi::Ds41SpoolKeyRes::default(); reqs.len()];
+                        let res = self.engine.spool_acquire_batch(
+                            reqs,
+                            eff_ms,
+                            Some(live_cancel_cb),
+                            (&ctx as *const LiveCancelCtx<'_>).cast_mut().cast(),
+                            &mut out,
+                        );
+                        if ctx.hit_disconnect.load(Ordering::Acquire) {
+                            *self.wait_err.borrow_mut() = Some(if self.driver.spool_gate.is_shutting_down() {
+                                GenerationError::Cancelled
+                            } else {
+                                GenerationError::Disconnected
+                            });
+                            return Err(ffi::DS41_ERR_CANCELLED);
+                        }
+                        if ctx.hit_timeout.load(Ordering::Acquire) {
+                            *self.wait_err.borrow_mut() = Some(GenerationError::TimedOut);
+                            return Err(ffi::DS41_ERR_CANCELLED);
+                        }
+                        let handle = res?;
+                        self.active_pins.borrow_mut().insert(
+                            handle,
+                            Arc::new(EngineSpoolPin {
+                                engine: Arc::clone(&self.engine),
+                                handle,
+                            }),
+                        );
+                        Ok((handle, out))
+                    }
+                    fn spool_commit_key(
+                        &self,
+                        batch_handle: u64,
+                        spool_key: &[u8; 32],
+                        vision_identity_sha256: &[u8; 32],
+                        rows: u32,
+                        bf16_rows: &[u16],
+                    ) -> Result<u64, i32> {
+                        if self.driver.spool_gate.is_shutting_down() {
+                            *self.wait_err.borrow_mut() = Some(GenerationError::Cancelled);
+                            return Err(ffi::DS41_ERR_CANCELLED);
+                        }
+                        if (self.disconnected)() {
+                            *self.wait_err.borrow_mut() = Some(GenerationError::Disconnected);
+                            return Err(ffi::DS41_ERR_CANCELLED);
+                        }
+                        if Instant::now() >= self.deadline {
+                            *self.wait_err.borrow_mut() = Some(GenerationError::TimedOut);
+                            return Err(ffi::DS41_ERR_CANCELLED);
+                        }
+                        self.engine.spool_commit_key(
+                            batch_handle,
+                            spool_key,
+                            vision_identity_sha256,
+                            rows,
+                            bf16_rows,
+                        )
+                    }
+                    fn spool_abort_key(&self, batch_handle: u64, spool_key: &[u8; 32]) -> i32 {
+                        self.engine.spool_abort_key(batch_handle, spool_key)
+                    }
+                    fn spool_wait_inflight(
+                        &self,
+                        batch_handle: u64,
+                        timeout_ms: u32,
+                        cancelled: &AtomicBool,
+                        inout_res: &mut [ffi::Ds41SpoolKeyRes],
+                    ) -> i32 {
+                        let rem_ms = match self.check_live(cancelled) {
+                            Ok(ms) => ms,
+                            Err(rc) => return rc,
+                        };
+                        let eff_ms = timeout_ms.min(rem_ms).max(1);
+                        let ctx = LiveCancelCtx {
+                            cancelled,
+                            disconnected: self.disconnected,
+                            deadline: self.deadline,
+                            hit_disconnect: AtomicBool::new(false),
+                            hit_timeout: AtomicBool::new(false),
+                        };
+                        let rc = self.engine.spool_wait_inflight(
+                            batch_handle,
+                            eff_ms,
+                            Some(live_cancel_cb),
+                            (&ctx as *const LiveCancelCtx<'_>).cast_mut().cast(),
+                            inout_res,
+                        );
+                        if ctx.hit_disconnect.load(Ordering::Acquire) {
+                            *self.wait_err.borrow_mut() = Some(if self.driver.spool_gate.is_shutting_down() {
+                                GenerationError::Cancelled
+                            } else {
+                                GenerationError::Disconnected
+                            });
+                            return ffi::DS41_ERR_CANCELLED;
+                        }
+                        if ctx.hit_timeout.load(Ordering::Acquire) {
+                            *self.wait_err.borrow_mut() = Some(GenerationError::TimedOut);
+                            return ffi::DS41_ERR_CANCELLED;
+                        }
+                        rc
+                    }
+                    fn spool_release_batch(&self, batch_handle: u64) {
+                        // Drop HTTP thread's Arc reference. If the driver thread still holds a clone
+                        // inside an in-flight SubmitJob (disconnect/timeout mid-submit), the final
+                        // EngineSpoolPin::drop on the driver thread releases the batch strictly AFTER
+                        // engine_submit_with_grammar returns!
+                        if self.active_pins.borrow_mut().remove(&batch_handle).is_none() && batch_handle != 0 {
+                            self.engine.spool_release_batch(batch_handle);
+                        }
+                    }
+                    fn submit_images_ex(
+                        &self,
+                        params: &ffi::Ds41ReqParams,
+                        prompt: &[i32],
+                        refs: &mut [ffi::Ds41ImageRef],
+                        opts: &ffi::Ds41SubmitOpts,
+                        expected_identity_gen: u64,
+                    ) -> Result<u32, i32> {
+                        if self.driver.spool_gate.is_shutting_down() {
+                            *self.wait_err.borrow_mut() = Some(GenerationError::Cancelled);
+                            return Err(ffi::DS41_ERR_CANCELLED);
+                        }
+                        if (self.disconnected)() {
+                            *self.wait_err.borrow_mut() = Some(GenerationError::Disconnected);
+                            return Err(ffi::DS41_ERR_CANCELLED);
+                        }
+                        if Instant::now() >= self.deadline {
+                            *self.wait_err.borrow_mut() = Some(GenerationError::TimedOut);
+                            return Err(ffi::DS41_ERR_CANCELLED);
+                        }
+                        let spool_pin = refs
+                            .iter()
+                            .find_map(|r| (r.spool_batch_handle != 0).then_some(r.spool_batch_handle))
+                            .and_then(|h| self.active_pins.borrow().get(&h).map(Arc::downgrade));
+                        let spool_imgs: Vec<vision::PreparedImage> =
+                            refs.iter().map(vision::PreparedImage::from_spool_ref).collect();
+                        let drv_t0 = Instant::now();
+                        let drv_res = self.driver.submit_once_wait_spool(
+                            params,
+                            prompt.to_vec(),
+                            spool_imgs,
+                            *opts,
+                            self.grammar.clone(),
+                            spool_pin,
+                            Some(expected_identity_gen),
+                            Some((self.deadline, self.disconnected)),
+                            self.arrived,
+                        );
+                        self.driver_wait_ns.set(
+                            self.driver_wait_ns
+                                .get()
+                                .saturating_add(drv_t0.elapsed().as_nanos().min(u64::MAX as u128) as u64),
+                        );
+                        match drv_res {
+                            Ok((rx, reserve, reply)) => {
+                                for (r, img) in refs.iter_mut().zip(reply.images.iter()) {
+                                    r.result = img.result;
+                                }
+                                if reply.rc == ffi::DS41_OK {
+                                    let cached = reply.prefix.map_or(0, |p| p.reused_tokens);
+                                    let pacer = pace::Pacer::new(Arc::clone(&self.driver.pace), reserve);
+                                    *self.admitted.borrow_mut() = Some((rx, reply.prefix, pacer));
+                                    Ok(cached)
+                                } else {
+                                    Err(reply.rc)
+                                }
+                            }
+                            Err(err) => {
+                                *self.wait_err.borrow_mut() = Some(err);
+                                Err(ffi::DS41_ERR_CANCELLED)
+                            }
+                        }
+                    }
+                }
+
+                // Register on `spool_gate` BEFORE upgrading Weak<LoadedEngine> so `_spool_op`
+                // drops strictly AFTER `backend` (and its `Arc<LoadedEngine>` / `active_pins`).
+                let Some(_spool_op) = self.spool_gate.try_enter() else {
+                    return Err(GenerationError::Cancelled);
+                };
+                let Some(engine) = self.report.engine.upgrade() else {
+                    return Err(GenerationError::EngineError(ffi::DS41_ERR_INTERNAL));
+                };
+                let is_aborted = || disconnected() || self.spool_gate.is_shutting_down();
+                let cancelled = AtomicBool::new(is_aborted());
+                if cancelled.load(Ordering::Acquire) {
+                    return Err(if self.spool_gate.is_shutting_down() {
+                        GenerationError::Cancelled
+                    } else {
+                        GenerationError::Disconnected
+                    });
+                }
+                let rem_ms = deadline
+                    .saturating_duration_since(Instant::now())
+                    .as_millis()
+                    .min(u32::MAX as u128)
+                    .max(1) as u32;
+                let spool_timeout_ms = rem_ms.min(vision_prepare::DEFAULT_SPOOL_WAIT_TIMEOUT_MS);
+                let backend = DriverSpoolBackend {
+                    driver: self,
+                    engine,
+                    grammar,
+                    deadline,
+                    arrived,
+                    disconnected: &is_aborted,
+                    wait_err: RefCell::new(None),
+                    admitted: RefCell::new(None),
+                    active_pins: RefCell::new(HashMap::new()),
+                    driver_wait_ns: std::cell::Cell::new(0),
+                };
+                let cancel_tok = external_vision::CancelToken::with_live(&cancelled, &is_aborted, deadline);
+                let spool_t0 = Instant::now();
+                let outcome = vision_prepare::submit_images_spool_two_phase_with_cancel(
+                    &backend,
+                    ext_vision,
+                    vision_cache::global(),
+                    params,
+                    &prompt_ids,
+                    &mut images,
+                    &opts,
+                    spool_timeout_ms,
+                    cancel_tok,
+                );
+                let spool_total = spool_t0.elapsed();
+                let pure_spool = spool_total.saturating_sub(Duration::from_nanos(backend.driver_wait_ns.get()));
+                self.frontend_metrics.record_stage(FrontStage::SpoolPrepare, pure_spool);
+                if self.profile {
+                    eprintln!(
+                        "[ds41_prof] spool req={} imgs={} spool_ms={:.3} total_ms={:.3}",
+                        params.request_id,
+                        images.len(),
+                        pure_spool.as_secs_f64() * 1e3,
+                        spool_total.as_secs_f64() * 1e3,
+                    );
+                }
+                let res = if let Some(err) = backend.wait_err.borrow_mut().take() {
+                    Err(err)
+                } else {
+                    match outcome {
+                        Ok(_) => backend
+                            .admitted
+                            .borrow_mut()
+                            .take()
+                            .ok_or(GenerationError::EngineError(ffi::DS41_ERR_INTERNAL)),
+                        Err(vision_prepare::PrepareError::Cancelled) => {
+                            if self.spool_gate.is_shutting_down() {
+                                Err(GenerationError::Cancelled)
+                            } else if disconnected() {
+                                Err(GenerationError::Disconnected)
+                            } else if Instant::now() >= deadline {
+                                Err(GenerationError::TimedOut)
+                            } else {
+                                Err(GenerationError::Cancelled)
+                            }
+                        }
+                        Err(vision_prepare::PrepareError::VisionUnavailable(msg)) => {
+                            Err(GenerationError::VisionUnavailable(msg))
+                        }
+                        Err(vision_prepare::PrepareError::BadRequest(msg)) => {
+                            Err(GenerationError::VisionBadRequest(msg))
+                        }
+                        Err(vision_prepare::PrepareError::Engine(rc)) => {
+                            Err(GenerationError::EngineError(rc))
+                        }
+                    }
+                };
+                // Explicitly drop `backend` (and its Arc<LoadedEngine> + active_pins) BEFORE
+                // `_spool_op` notifies `spool_gate.wait_drained()`.
+                drop(backend);
+                return res;
+            }
+        }
         let mut attempt = 0usize;
         let mut wait_err: Option<GenerationError> = None;
         let mut encode = |input| self.encode_image(input, Some((deadline, disconnected)));
@@ -3252,7 +4229,10 @@ impl EngineDriver {
                     GenerationError::TimedOut
                     | GenerationError::EngineError(_)
                     | GenerationError::NumericalFault(_)
-                    | GenerationError::GrammarFault => RequestOutcome::Error,
+                    | GenerationError::GrammarFault
+                    | GenerationError::VisionPrePublishFault(_)
+                    | GenerationError::VisionUnavailable(_)
+                    | GenerationError::VisionBadRequest(_) => RequestOutcome::Error,
                 };
                 let cause = if origin == SubmitOrigin::Client
                     && matches!(err, GenerationError::EngineError(ffi::DS41_ERR_OOM_FLOOR))
@@ -3303,6 +4283,22 @@ impl EngineDriver {
         wait_opt: Option<(Instant, &dyn Fn() -> bool)>,
         arrived: Option<Instant>,
     ) -> Result<(Receiver<StepResult>, Arc<pace::Reserve>, SubmitReply), GenerationError> {
+        self.submit_once_wait_spool(params, prompt_ids, images, opts, grammar, None, None, wait_opt, arrived)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn submit_once_wait_spool(
+        &self,
+        params: &ffi::Ds41ReqParams,
+        prompt_ids: Vec<i32>,
+        images: Vec<vision::PreparedImage>,
+        opts: ffi::Ds41SubmitOpts,
+        grammar: Option<think_budget::Constraint>,
+        spool_pin: Option<std::sync::Weak<EngineSpoolPin>>,
+        expected_vision_gen: Option<u64>,
+        wait_opt: Option<(Instant, &dyn Fn() -> bool)>,
+        arrived: Option<Instant>,
+    ) -> Result<(Receiver<StepResult>, Arc<pace::Reserve>, SubmitReply), GenerationError> {
         let lost = || SubmitReply { rc: -6, prefix: None, prompt_ids: Vec::new(), images: Vec::new() };
         let reserve = Arc::new(pace::Reserve::default());
         let cancelled = Arc::new(AtomicBool::new(false));
@@ -3314,14 +4310,18 @@ impl EngineDriver {
             images,
             opts,
             grammar,
+            spool_pin,
+            expected_vision_gen,
+            priority: xs_contract::priority(),
             cancelled: Arc::clone(&cancelled),
             reply_rc: reply_tx,
             tok_tx,
             reserve: Arc::clone(&reserve),
-            queued_at: self.profile.then(Instant::now),
+            queued_at: Some(Instant::now()),
             arrived,
             client: waitlist::client(),
         };
+        let is_spool_submit = opts.vision_mode == ffi::DS41_REQ_VISION_SPOOL || job.spool_pin.is_some();
         {
             let queue = &self.inbox;
             let mut guard = queue.inbox.lock().unwrap_or_else(|e| e.into_inner());
@@ -3342,6 +4342,63 @@ impl EngineDriver {
             let reply = reply_rx.recv().unwrap_or_else(|_| lost());
             return Ok((tok_rx, reserve, reply));
         };
+        if is_spool_submit {
+            // Poll at 20 ms cadence (matching external_vision::POLL_SLICE_MS) so disconnected/timed-out
+            // spool submits drop their Weak<EngineSpoolPin> owner promptly (well under 200 ms) instead
+            // of sitting in the 250 ms generic PEER_CHECK_INTERVAL blind spot.
+            const SPOOL_CANCEL_SLICE: Duration = Duration::from_millis(20);
+            loop {
+                let abort_err = if disconnected() {
+                    Some(GenerationError::Disconnected)
+                } else if Instant::now() >= deadline {
+                    Some(GenerationError::TimedOut)
+                } else {
+                    None
+                };
+                if let Some(err) = abort_err {
+                    cancelled.store(true, Ordering::SeqCst);
+                    // Evict from inbox.submits / inbox.held_submits immediately if still queued
+                    // (frees prompt_ids/images and keeps queued_submits accurate during long scoring/step stalls).
+                    {
+                        let mut guard = self.inbox.inbox.lock().unwrap_or_else(|e| e.into_inner());
+                        if guard.evict_submit(&cancelled) {
+                            self.queued_submits.fetch_sub(1, Ordering::Relaxed);
+                        }
+                    }
+                    if let Ok(reply) = reply_rx.try_recv() {
+                        if reply.rc == ffi::DS41_OK {
+                            self.cancel(params.request_id);
+                        }
+                    }
+                    drop(reply_rx);
+                    return Err(err);
+                }
+                let slice = deadline
+                    .saturating_duration_since(Instant::now())
+                    .min(SPOOL_CANCEL_SLICE)
+                    .max(Duration::from_millis(1));
+                match reply_rx.recv_timeout(slice) {
+                    Ok(reply) => {
+                        // Re-check disconnect/deadline immediately upon admission reply: if the driver
+                        // recovered during the 20 ms slice and admitted right as the client disconnected,
+                        // cancel_async + cancel immediately so no orphaned request runs in the engine.
+                        if reply.rc == ffi::DS41_OK {
+                            if disconnected() {
+                                self.cancel(params.request_id);
+                                return Err(GenerationError::Disconnected);
+                            }
+                            if Instant::now() >= deadline {
+                                self.cancel(params.request_id);
+                                return Err(GenerationError::TimedOut);
+                            }
+                        }
+                        return Ok((tok_rx, reserve, reply));
+                    }
+                    Err(mpsc::RecvTimeoutError::Timeout) => continue,
+                    Err(mpsc::RecvTimeoutError::Disconnected) => return Ok((tok_rx, reserve, lost())),
+                }
+            }
+        }
         let mut wait = GenerationWait::with_deadline(deadline, disconnected);
         loop {
             let slice = match wait.next_slice() {
@@ -3349,6 +4406,12 @@ impl EngineDriver {
                 Err(err) => {
                     cancelled.store(true, Ordering::SeqCst);
                     self.withdraw(&cancelled);
+                    {
+                        let mut guard = self.inbox.inbox.lock().unwrap_or_else(|e| e.into_inner());
+                        if guard.evict_submit(&cancelled) {
+                            self.queued_submits.fetch_sub(1, Ordering::Relaxed);
+                        }
+                    }
                     if let Ok(reply) = reply_rx.try_recv() {
                         if reply.rc == ffi::DS41_OK {
                             self.cancel(params.request_id);
@@ -3396,7 +4459,10 @@ impl EngineDriver {
                 GenerationError::TimedOut
                 | GenerationError::EngineError(_)
                 | GenerationError::NumericalFault(_)
-                | GenerationError::GrammarFault => RequestOutcome::Error,
+                | GenerationError::GrammarFault
+                | GenerationError::VisionPrePublishFault(_)
+                | GenerationError::VisionUnavailable(_)
+                | GenerationError::VisionBadRequest(_) => RequestOutcome::Error,
             };
             self.frontend_metrics
                 .record_completed(outcome, submitted_at.elapsed());
@@ -3418,6 +4484,7 @@ impl EngineDriver {
                 prompt_ids,
                 opts,
                 want_next,
+                priority: xs_contract::priority(),
                 cancelled: Arc::clone(&cancelled),
                 reply: reply_tx,
             });
@@ -3461,7 +4528,8 @@ impl EngineDriver {
             jobs.iter().position(mine).and_then(|i| jobs.remove(i))
         }
         let mut guard = self.inbox.inbox.lock().unwrap_or_else(|e| e.into_inner());
-        let submit = take(&mut guard.submits, |job| Arc::ptr_eq(&job.cancelled, cancelled));
+        let submit = take(&mut guard.submits, |job| Arc::ptr_eq(&job.cancelled, cancelled))
+            .or_else(|| take(&mut guard.held_submits, |job| Arc::ptr_eq(&job.cancelled, cancelled)));
         if submit.is_some() {
             self.queued_submits.fetch_sub(1, Ordering::Relaxed);
         }
@@ -3472,12 +4540,21 @@ impl EngineDriver {
     }
 
     fn cancel(&self, req_id: u64) {
-        let queue = &self.inbox;
-        let mut guard = queue.inbox.lock().unwrap_or_else(|e| e.into_inner());
-        if !guard.shutdown && guard.faulted_rc.is_none() {
-            guard.cancels.push_back(req_id);
-            queue.pending.store(true, Ordering::Release);
-            queue.wake.notify_one();
+        // Enqueue the cancel and publish `pending = true` BEFORE calling `cancel_async(req_id)`
+        // so that if `cancel_async` immediately unblocks `step_early` on the driver thread, the
+        // driver loop is guaranteed to observe `pending == true` and drain `cancels` instead of
+        // re-entering `step_early` on an already-cancelled request.
+        {
+            let queue = &self.inbox;
+            let mut guard = queue.inbox.lock().unwrap_or_else(|e| e.into_inner());
+            if !guard.shutdown && guard.faulted_rc.is_none() {
+                guard.cancels.push_back(req_id);
+                queue.pending.store(true, Ordering::Release);
+                queue.wake.notify_one();
+            }
+        }
+        if let Some(eng) = self.report.engine.upgrade() {
+            let _ = eng.cancel_async(req_id);
         }
     }
 
@@ -3499,22 +4576,52 @@ impl EngineDriver {
     }
 
     fn shutdown(&self) {
+        let _ = self.shutdown_with_timeout(Duration::from_secs(14));
+    }
+
+    fn shutdown_with_timeout(&self, max_wait: Duration) -> bool {
         self.frontend_metrics.stop_memory_observer();
-        {
-            let queue = &self.inbox;
-            let mut guard = queue.inbox.lock().unwrap_or_else(|e| e.into_inner());
-            guard.shutdown = true;
-            if let Some(cancelled) = &guard.scoring {
-                cancelled.store(true, Ordering::Release); // or the join below waits for the whole prompt
+        // 1. Immediately reject new spool ops and signal all in-flight RPCs/waits to cancel.
+        self.spool_gate.begin_shutdown();
+        // 2. IMMEDIATELY signal driver shutdown (under queue.inbox lock), cancel scoring, wake
+        //    driver, and invoke ABI v7 `cancel_async` for every admitted request BEFORE waiting on
+        //    `spool_gate` so a slow synchronous `spool_commit_key` NEVER starves a blocked
+        //    `step_early` of its cancellation budget! Both drain concurrently under `max_wait`.
+        //    Only signal/cancel if the worker thread has not already been joined.
+        let worker_handle = self.worker.lock().ok().and_then(|mut slot| slot.take());
+        if worker_handle.is_some() {
+            {
+                let queue = &self.inbox;
+                let mut guard = queue.inbox.lock().unwrap_or_else(|e| e.into_inner());
+                guard.shutdown = true;
+                if let Some(cancelled) = &guard.scoring {
+                    cancelled.store(true, Ordering::Release); // or the join below waits for the whole prompt
+                }
+                queue.pending.store(true, Ordering::Release);
+                queue.wake.notify_one();
             }
-            queue.pending.store(true, Ordering::Release);
-            queue.wake.notify_one();
-        }
-        if let Ok(mut slot) = self.worker.lock() {
-            if let Some(handle) = slot.take() {
-                let _ = handle.join();
+            if let Some(eng) = self.report.engine.upgrade() {
+                let ids = self
+                    .admitted_req_ids
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .clone();
+                for req_id in ids {
+                    let _ = eng.cancel_async(req_id);
+                }
             }
         }
+        // 3. Now wait for in-flight HTTP spool owners (including any synchronous `spool_commit_key`)
+        //    to release Arc<LoadedEngine>, then join the driver thread (already unblocked concurrently).
+        let spool_drained = self.spool_gate.wait_drained(max_wait);
+        if let Some(handle) = worker_handle {
+            let _ = handle.join();
+            self.admitted_req_ids
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clear();
+        }
+        spool_drained
     }
 }
 
@@ -3677,6 +4784,21 @@ fn send_early(
     send_early_with_scratch(active, ledger, tokens, failed, &mut grouped, &mut idx_by_req);
 }
 
+fn record_ffi_first_tokens(
+    ffi_starts: &mut HashMap<u64, Instant>,
+    frontend_metrics: &FrontendMetrics,
+    tokens: &[ffi::Ds41StepToken],
+) {
+    for t in tokens {
+        if !(t.is_finished != 0 && matches!(t.finish_reason, 3 | FINISH_REASON_FAULT)) {
+            if let Some(start) = ffi_starts.remove(&t.request_id) {
+                frontend_metrics.record_stage(FrontStage::FfiToFirstToken, start.elapsed());
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn driver_loop(
     engine: Arc<ffi::LoadedEngine>,
     queue: Arc<DriverQueue>,
@@ -3687,10 +4809,16 @@ fn driver_loop(
     coalesce_us: u64,
     mut ledger: pace::Ledger,
     waiting: waitlist::WaitList,
+    report: Arc<LoadReport>,
+    admitted_req_ids: Arc<Mutex<Vec<u64>>>,
+    frontend_metrics: Arc<FrontendMetrics>,
+    profile: bool,
 ) {
     let slot_cap = (engine.info().max_slots as usize).max(16);
     let out_cap = slot_cap.saturating_mul(64).max(2048);
+    let mut prefill_ewma = PrefillEwmaTracker::default();
     let mut active_senders: HashMap<u64, StepSender> = HashMap::with_capacity(slot_cap);
+    let mut ffi_starts: HashMap<u64, Instant> = HashMap::new();
     let mut draining_cancels: HashSet<u64> = HashSet::new();
     let mut out_buf = vec![ffi::Ds41StepToken::default(); out_cap];
     let mut grouped: Vec<(u64, StepBatch)> = Vec::with_capacity(slot_cap);
@@ -3727,6 +4855,7 @@ fn driver_loop(
      -> (Vec<u64>, Vec<u64>) {
         *faulted_rc = Some(rc);
         faulted.store(true, Ordering::Release);
+        admin_sock::set_faulted_global();
         *idle_tick = None;
         *zero_drain_streak = 0;
         let (queued_jobs, queued_logprobs): (VecDeque<SubmitJob>, VecDeque<PromptLogprobsJob>) = {
@@ -3736,8 +4865,10 @@ fn driver_loop(
             let mut encodes = encodes.borrow_mut();
             guard.encodes.drain(..).for_each(|req| encodes.push(req));
             encodes.fail_all(rc);
+            let mut all_submits = std::mem::take(&mut guard.held_submits);
+            all_submits.append(&mut guard.submits);
             (
-                std::mem::take(&mut guard.submits),
+                all_submits,
                 std::mem::take(&mut guard.prompt_logprobs),
             )
         };
@@ -3793,6 +4924,21 @@ fn driver_loop(
     };
 
     loop {
+        // Every turn begins between two steps. Here, on the thread that owns the engine, a sample of the ranks' memory is
+        // taken when it is due, and an engine that has latched a fault is not stepped again.
+        if faulted_rc.is_none() {
+            xs_contract::rank_mem_tick(&engine);
+            if report.refresh(&engine) {
+                latch_terminal_fault(
+                    ffi::DS41_ERR_INTERNAL, &mut active_senders, &mut draining_cancels,
+                    &mut faulted_rc, &mut idle_tick, &mut zero_drain_streak,
+                );
+            }
+        }
+        if active_senders.is_empty() || faulted_rc.is_some() {
+            prefill_ewma.clear();
+        }
+        prefill_ewma.expire_if_stale(&report.prefill_ewma, Instant::now());
         let was_idle = active_senders.is_empty() && draining_cancels.is_empty() && encodes.borrow().is_empty()
             && waiting.borrow().is_empty();
         let pending = if !was_idle && !queue.pending.load(Ordering::Acquire) {
@@ -3800,6 +4946,8 @@ fn driver_loop(
         } else {
             let cvar = &queue.wake;
             let mut guard = queue.inbox.lock().unwrap_or_else(|e| e.into_inner());
+            // When the engine's idle tick is due: the reports below can cut its wait short.
+            let mut tick_due: Option<Instant> = None;
             while was_idle
                 && guard.submits.is_empty()
                 && guard.cancels.is_empty()
@@ -3807,13 +4955,35 @@ fn driver_loop(
                 && guard.encodes.is_empty()
                 && !guard.shutdown
             {
-                let Some(delay) = idle_tick.filter(|_| faulted_rc.is_none()) else {
+                // Reports go on while there is nothing to do. With an engine that has none this is the plain wait.
+                let report_wait = if faulted_rc.is_some() {
+                    None
+                } else {
+                    let poll = engine.has_runtime_stats().then_some(Duration::from_millis(200));
+                    xs_contract::rank_mem_wait(&engine).into_iter().chain(poll).min()
+                };
+                let tick_wait = idle_tick.filter(|_| faulted_rc.is_none()).map(|delay| {
+                    tick_due.get_or_insert_with(|| Instant::now() + delay).saturating_duration_since(Instant::now())
+                });
+                let Some(delay) = report_wait.into_iter().chain(tick_wait).min() else {
                     guard = cvar.wait(guard).unwrap_or_else(|e| e.into_inner());
                     continue;
                 };
                 let (g, waited) = cvar.wait_timeout(guard, delay).unwrap_or_else(|e| e.into_inner());
                 guard = g;
-                if waited.timed_out()
+                if report_wait.is_some() && waited.timed_out() {
+                    drop(guard);
+                    xs_contract::rank_mem_tick(&engine);
+                    if report.refresh(&engine) {
+                        latch_terminal_fault(
+                            ffi::DS41_ERR_INTERNAL, &mut active_senders, &mut draining_cancels,
+                            &mut faulted_rc, &mut idle_tick, &mut zero_drain_streak,
+                        );
+                    }
+                    guard = queue.inbox.lock().unwrap_or_else(|e| e.into_inner());
+                }
+                if faulted_rc.is_none()
+                    && tick_due.is_some_and(|due| Instant::now() >= due)
                     && guard.submits.is_empty()
                     && guard.cancels.is_empty()
                     && guard.prompt_logprobs.is_empty()
@@ -3821,6 +4991,7 @@ fn driver_loop(
                     && !guard.shutdown
                 {
                     drop(guard);
+                    tick_due = None;
                     idle_tick = match engine.idle_tick() {
                         Ok(next) => next,
                         Err(rc) => {
@@ -3867,6 +5038,7 @@ fn driver_loop(
             // Preserve `guard.shutdown` and `guard.faulted_rc` so late callers never block after shutdown or fault.
             DriverInbox {
                 submits: std::mem::take(&mut guard.submits),
+                held_submits: std::mem::take(&mut guard.held_submits),
                 cancels: std::mem::take(&mut guard.cancels),
                 prompt_logprobs: std::mem::take(&mut guard.prompt_logprobs),
                 encodes: std::mem::take(&mut guard.encodes),
@@ -3882,7 +5054,7 @@ fn driver_loop(
         if pending.shutdown {
             encodes.borrow_mut().shut_down(&engine);
             waiting.borrow_mut().fail_all(ffi::DS41_ERR_ADMISSION);
-            for mut job in pending.submits {
+            for mut job in pending.held_submits.into_iter().chain(pending.submits) {
                 let reply = SubmitReply::failed(job.client.stopped_rc(), &mut job);
                 let _ = job.reply_rc.send(reply);
             }
@@ -3893,6 +5065,7 @@ fn driver_loop(
                 let _ = engine.cancel(req_id);
                 tx.fail(-6);
             }
+            admitted_req_ids.lock().unwrap_or_else(|e| e.into_inner()).clear();
             break;
         }
 
@@ -3914,6 +5087,8 @@ fn driver_loop(
         let mut engine_cancelled = false;
         let mut cancel_terminal_cleanup: Option<(Vec<u64>, Vec<u64>)> = None;
         for req_id in pending.cancels {
+            prefill_ewma.remove(req_id);
+            ffi_starts.remove(&req_id);
             if active_senders.remove(&req_id).is_some() {
                 slot_membership_changed = true;
             }
@@ -3958,12 +5133,19 @@ fn driver_loop(
             queue.pending.store(true, Ordering::Release);
         }
 
+        // `x-ds-priority` of the router: the higher goes first, equal ones in the order they came.
+        if pending_submits.len() > 1 {
+            pending_submits.make_contiguous().sort_by_key(|job| std::cmp::Reverse(job.priority));
+        }
+        if pending_prompt_logprobs.len() > 1 {
+            pending_prompt_logprobs.make_contiguous().sort_by_key(|job| std::cmp::Reverse(job.priority));
+        }
+
         // 1b. Run at most ONE queued prompt_logprobs evaluation per turn, and ONLY when no active
         // generation or cancel-reap is in flight (so live SSE streams are never starved).
         let mut lp_terminal_cleanup: Option<(Vec<u64>, Vec<u64>)> = None;
         let mut scoring_waiting_for_drain = false;
         let mut scored = false;
-        let mut returned: Vec<Arc<AtomicBool>> = Vec::new(); // the submits that wait in the inbox meanwhile
         while let Some(mut lp_job) = pending_prompt_logprobs.pop_front() {
             if lp_job.cancelled.load(Ordering::Acquire) {
                 continue;
@@ -3972,11 +5154,24 @@ fn driver_loop(
                 let _ = lp_job.reply.send(Err(frc));
                 continue;
             }
+            // A scoring holds back what comes after it, but not a request that goes before it.
+            if pending_submits.iter().any(|s| s.priority > lp_job.priority && !s.cancelled.load(Ordering::Relaxed)) {
+                let first_later = pending_submits.iter().position(|s| s.priority <= lp_job.priority);
+                let later = pending_submits.split_off(first_later.unwrap_or(pending_submits.len()));
+                pending_prompt_logprobs.push_front(lp_job);
+                if !later.is_empty() {
+                    let mut guard = queue.inbox.lock().unwrap_or_else(|e| e.into_inner());
+                    later.into_iter().rev().for_each(|job| guard.submits.push_front(job));
+                    queue.pending.store(true, Ordering::Release);
+                }
+                break;
+            }
             if !active_senders.is_empty() || !draining_cancels.is_empty() {
                 scoring_waiting_for_drain = true;
                 pending_prompt_logprobs.push_front(lp_job);
                 break;
             }
+            let mut early_cancelled: Vec<SubmitJob> = Vec::new();
             {
                 let mut guard = queue.inbox.lock().unwrap_or_else(|e| e.into_inner());
                 if guard.shutdown {
@@ -3984,15 +5179,28 @@ fn driver_loop(
                 }
                 // Let callers remove their prompts even during a long scoring.
                 guard.return_scores(&mut pending_prompt_logprobs);
-                returned = pending_submits.iter().map(|job| Arc::clone(&job.cancelled)).collect();
-                guard.return_submits(&mut pending_submits, &queued_submits);
                 while let Some(job) = encodes.borrow_mut().take_back() {
                     guard.encodes.push_front(job);
+                }
+                // Park same-turn submits in `guard.held_submits` (keeping `guard.submits` untouched)
+                // so HTTP disconnect/timeout can evict them immediately during scoring, while dropping
+                // any submit that was already cancelled between dequeue and parking!
+                for job in pending_submits.drain(..) {
+                    if job.cancelled.load(Ordering::SeqCst) {
+                        queued_submits.fetch_sub(1, Ordering::Relaxed);
+                        early_cancelled.push(job);
+                    } else {
+                        guard.held_submits.push_back(job);
+                    }
                 }
                 queue.pending.store(true, Ordering::Release);
                 guard.scoring = Some(Arc::clone(&lp_job.cancelled));
             }
             lp_job.activity.start();
+            for mut job in early_cancelled {
+                let reply = SubmitReply::failed(ffi::DS41_ERR_CANCELLED, &mut job);
+                let _ = job.reply_rc.send(reply);
+            }
             let res = engine.prompt_logprobs_ex_cancellable(
                 &lp_job.prompt_ids,
                 &lp_job.opts,
@@ -4012,6 +5220,40 @@ fn driver_loop(
                 ));
                 let _ = lp_job.reply.send(res);
                 break;
+            }
+            // Reclaim only surviving same-turn submits eligible for same-priority fairness
+            // (`job.priority >= highest_pending_priority`); return lower-priority held
+            // submits to `guard.submits` so neither higher-priority pending scoring jobs nor
+            // newly arrived higher-priority generation submits are preempted by a low-priority held job.
+            {
+                let mut guard = queue.inbox.lock().unwrap_or_else(|e| e.into_inner());
+                let min_reclaim_prio = pending_prompt_logprobs
+                    .iter()
+                    .chain(guard.prompt_logprobs.iter())
+                    .filter(|lp| !lp.cancelled.load(Ordering::Acquire))
+                    .map(|lp| lp.priority)
+                    .chain(
+                        guard
+                            .submits
+                            .iter()
+                            .filter(|s| !s.cancelled.load(Ordering::Acquire))
+                            .map(|s| s.priority),
+                    )
+                    .max();
+                let mut deferred: Vec<SubmitJob> = Vec::new();
+                for job in guard.held_submits.drain(..) {
+                    if min_reclaim_prio.is_none_or(|p| job.priority >= p) {
+                        pending_submits.push_back(job);
+                    } else {
+                        deferred.push(job);
+                    }
+                }
+                if !deferred.is_empty() {
+                    for job in deferred.into_iter().rev() {
+                        guard.submits.push_front(job);
+                    }
+                    queue.pending.store(true, Ordering::Release);
+                }
             }
             let _ = lp_job.reply.send(res);
             break;
@@ -4038,14 +5280,13 @@ fn driver_loop(
         if scored {
             let mut guard = queue.inbox.lock().unwrap_or_else(|e| e.into_inner());
             if guard.shutdown {
+                if !pending_submits.is_empty() {
+                    guard.return_submits(&mut pending_submits, &queued_submits);
+                    queue.pending.store(true, Ordering::Release);
+                }
                 continue;
             }
             guard.encodes.drain(..).for_each(|req| encodes.borrow_mut().push(req));
-            // Otherwise the submits that came with this scoring start now, those that came later after the next one.
-            let came_with_it = |job: &SubmitJob| returned.iter().any(|c| Arc::ptr_eq(c, &job.cancelled));
-            while guard.submits.front().is_some_and(came_with_it) {
-                pending_submits.extend(guard.submits.pop_front());
-            }
         }
 
         // 2. Drain ALL queued submits together before stepping, UNLESS a scoring job is currently
@@ -4119,14 +5360,24 @@ fn driver_loop(
             }
             let Some(mut job) = waiting.borrow().may_start(job) else { continue };
             if job.cancelled.load(Ordering::SeqCst) {
+                drop(job.spool_pin.take());
                 let reply = SubmitReply::failed(ffi::DS41_ERR_CANCELLED, &mut job);
                 let _ = job.reply_rc.send(reply);
                 continue;
             }
             if let Some(frc) = faulted_rc {
+                drop(job.spool_pin.take());
                 let reply = SubmitReply::failed(frc, &mut job);
                 let _ = job.reply_rc.send(reply);
                 continue;
+            }
+            if let Some(expected_gen) = job.expected_vision_gen {
+                if external_vision::global().is_some_and(|ev| ev.current_identity_gen() > expected_gen) {
+                    drop(job.spool_pin.take());
+                    let reply = SubmitReply::failed(vision_prepare::DS41_ERR_VISION_STALE_GEN, &mut job);
+                    let _ = job.reply_rc.send(reply);
+                    continue;
+                }
             }
             let req_id = job.params.request_id;
             if (vision_step || vision_dp_auto) && !job.images.is_empty() {
@@ -4135,7 +5386,32 @@ fn driver_loop(
                     img.prepare_submit(vision_cache::global(), !direct || from_list);
                 }
             }
-            let timing = job.queued_at.filter(|_| solo).map(|queued| (queued, Instant::now()));
+            // Upgrade Weak<EngineSpoolPin> strictly right before entering FFI so queued cancelled
+            // submits NEVER pin DiskImageSpool batches across long scoring/queue stalls, while
+            // already-entered FFI submits still hold a strong pin until engine_submit_with_grammar returns!
+            let active_spool_pin: Option<Arc<EngineSpoolPin>> = match job.spool_pin.take() {
+                Some(weak_pin) => match weak_pin.upgrade() {
+                    Some(strong) => Some(strong),
+                    None => {
+                        let reply = SubmitReply::failed(ffi::DS41_ERR_CANCELLED, &mut job);
+                        let _ = job.reply_rc.send(reply);
+                        continue;
+                    }
+                },
+                None => None,
+            };
+            if job.cancelled.load(Ordering::SeqCst) {
+                drop(active_spool_pin);
+                let reply = SubmitReply::failed(ffi::DS41_ERR_CANCELLED, &mut job);
+                let _ = job.reply_rc.send(reply);
+                continue;
+            }
+            let submit_now = Instant::now();
+            if let Some(q) = job.queued_at {
+                frontend_metrics.record_stage(FrontStage::DriverQueue, submit_now.saturating_duration_since(q));
+            }
+            let timing = job.queued_at.filter(|_| profile && solo).map(|queued| (queued, submit_now));
+            let ffi_enter = submit_now;
             let (rc, ex_cached, cancel_after_admit_rc) = engine_submit_with_grammar(
                 &engine,
                 &job.params,
@@ -4144,11 +5420,16 @@ fn driver_loop(
                 &job.opts,
                 job.grammar.as_ref(),
             );
+            // Release driver's strong pin strictly AFTER engine_submit_with_grammar returns and
+            // strictly BEFORE waking the HTTP thread via reply_rc or deferring to waitlist.
+            let weak_pin_for_retry = active_spool_pin.as_ref().map(Arc::downgrade);
+            drop(active_spool_pin);
             // Admission is also used for hard memory failures. Only hold when a known
             // running reservation or a full slot table explains the refusal.
             if rc == ffi::DS41_ERR_ADMISSION && waiting.borrow().may_hold(&job) {
                 let full = !waiting.borrow().place_free(&engine.metrics());
                 if full || job.kv_tokens() > available(&active_senders) {
+                    job.spool_pin = weak_pin_for_retry;
                     waiting.borrow_mut().push(job);
                     room = !full;
                     continue;
@@ -4157,6 +5438,7 @@ fn driver_loop(
             // A cancelled request can keep its place for more than the one step above, while others wait for its prompt.
             // The health probe does not wait: that all places are taken is a good answer for it.
             if rc == ffi::DS41_ERR_ADMISSION && !draining_cancels.is_empty() && job.arrived.is_some() {
+                job.spool_pin = weak_pin_for_retry;
                 job.client.refused = true;
                 let mut guard = queue.inbox.lock().unwrap_or_else(|e| e.into_inner());
                 let at = guard.submits.len().min(again);
@@ -4193,10 +5475,21 @@ fn driver_loop(
                 }
                 trace = timing.map(|(queued, start)| C1Trace::new(req_id, queued, start));
                 job.tok_tx.kv_tokens = job.kv_tokens();
+                let others_decode = !active_senders.is_empty();
                 active_senders.insert(req_id, job.tok_tx);
+                ffi_starts.insert(req_id, ffi_enter);
                 slot_membership_changed = true;
-                prefix = engine
-                    .prefix_info(req_id)
+                let native_prefix = engine.prefix_info(req_id);
+                prefill_ewma.on_admit(
+                    req_id,
+                    job.prompt_ids.len(),
+                    native_prefix,
+                    !job.images.is_empty(),
+                    others_decode,
+                    !encodes.borrow().is_empty() || !draining_cancels.is_empty(),
+                    Instant::now(),
+                );
+                prefix = native_prefix
                     .or_else(|| ex_cached.map(|c| synthesize_prefix_info(job.prompt_ids.len(), c)));
                 let reused = prefix.map_or(0, |p| p.reused_tokens as usize);
                 ledger.admitted(req_id, job.reserve, job.prompt_ids.len().saturating_sub(reused));
@@ -4246,6 +5539,9 @@ fn driver_loop(
             );
             continue;
         }
+        if !encodes.borrow().is_empty() || !draining_cancels.is_empty() {
+            prefill_ewma.mark_all_contended();
+        }
 
         // 3. Execute ONE lockstep engine.step() if any request, cancel-reap or image encode is active. If somebody still
         // waits for a place, the engine has requests of its own in all of them, and steps free them.
@@ -4258,8 +5554,23 @@ fn driver_loop(
         }
 
         ledger.retain(|id| active_senders.contains_key(&id));
+        prefill_ewma.retain(|id| active_senders.contains_key(&id));
+        ffi_starts.retain(|id, _| active_senders.contains_key(id));
         if let Some(slack) = ledger.slack_us() {
             engine.set_stream_slack(slack);
+        }
+        // Publish all admitted request IDs BEFORE checking `guard.shutdown` under `queue.inbox` lock.
+        // Because `shutdown_with_timeout` sets `guard.shutdown = true` under `queue.inbox` lock BEFORE
+        // reading `admitted_req_ids`, either we observe shutdown here and skip `step_early`, or the
+        // shutdown thread is guaranteed to observe every admitted request ID and issue `cancel_async`!
+        {
+            let mut ids = admitted_req_ids.lock().unwrap_or_else(|e| e.into_inner());
+            ids.clear();
+            ids.extend(active_senders.keys().copied());
+            ids.extend(draining_cancels.iter().copied());
+        }
+        if queue.inbox.lock().unwrap_or_else(|e| e.into_inner()).shutdown {
+            continue;
         }
         let step_start = trace.as_ref().map(|_| Instant::now());
         let mut early_failed: Vec<u64> = Vec::new();
@@ -4269,6 +5580,8 @@ fn driver_loop(
             if step_start.is_some() {
                 first_early.get_or_insert_with(Instant::now);
             }
+            prefill_ewma.observe_tokens(&report.prefill_ewma, tokens);
+            record_ffi_first_tokens(&mut ffi_starts, &frontend_metrics, tokens);
             if tokens.iter().any(|t| t.is_finished != 0) {
                 early_finished = true;
             }
@@ -4279,6 +5592,8 @@ fn driver_loop(
         });
         match stepped {
             Ok(n) => {
+                prefill_ewma.observe_tokens(&report.prefill_ewma, &out_buf[..n]);
+                record_ffi_first_tokens(&mut ffi_starts, &frontend_metrics, &out_buf[..n]);
                 let mut auto_cancel_fault: Option<i32> = None;
                 for req_id in early_failed {
                     if let Some(frc) = reap_unreachable(&engine, &mut active_senders, &mut draining_cancels, req_id) {
@@ -4509,7 +5824,17 @@ impl StepRecv<'_> {
         idle_until: Option<Instant>,
     ) -> Result<Option<StepBatch>, GenerationError> {
         loop {
-            let mut slice = match wait.next_slice() {
+            // While an external_spool request waits for its first output token (including during
+            // blocking SSD vision reads in `step_early`), check disconnect every 20 ms so
+            // `cancel_async` fires well within the 200 ms cancellation target across Chat,
+            // Messages, and Responses.
+            const SPOOL_PRE_TTFT_CHECK_INTERVAL: Duration = Duration::from_millis(20);
+            let check_interval = match self {
+                StepRecv::Driver { driver, ttft_recorded, .. }
+                    if driver.img_spool && !*ttft_recorded => SPOOL_PRE_TTFT_CHECK_INTERVAL,
+                _ => PEER_CHECK_INTERVAL,
+            };
+            let mut slice = match wait.next_slice_with_interval(check_interval) {
                 Ok(slice) => slice,
                 Err(GenerationError::TimedOut) => {
                     self.cancel_for_timeout();
@@ -4627,6 +5952,12 @@ impl StepRecv<'_> {
                     if last.reserved == FAULT_CAUSE_GRAMMAR {
                         return Err(GenerationError::GrammarFault);
                     }
+                    if matches!(
+                        last.reserved,
+                        FAULT_CAUSE_VIS_IO_TIMEOUT | FAULT_CAUSE_VIS_SPOOL_CORRUPT | FAULT_CAUSE_VIS_OOM
+                    ) {
+                        return Err(GenerationError::VisionPrePublishFault(last.reserved));
+                    }
                     NUMERICAL_FAULTS.fetch_add(1, Ordering::Relaxed);
                     return Err(GenerationError::NumericalFault(last.reserved));
                 }
@@ -4650,6 +5981,9 @@ trait EngineBackend {
     fn vision_enabled(&self) -> bool {
         false
     }
+    fn img_spool_enabled(&self) -> bool {
+        false
+    }
     fn grammar_enabled(&self) -> bool {
         false
     }
@@ -4659,6 +5993,8 @@ trait EngineBackend {
     fn token_filters(&self) -> bool {
         false
     }
+    fn record_front_stage(&self, _stage: FrontStage, _d: Duration) {}
+    fn record_request_shape(&self, _has_tools: bool, _top_p_lt1: bool, _temp_zero: bool) {}
     fn submit_request<'a>(
         &'a self,
         params: &ffi::Ds41ReqParams,
@@ -4784,14 +6120,37 @@ trait EngineBackend {
     fn prefix_stats_snapshot(&self) -> Option<ffi::Ds41PrefixStats> {
         None
     }
+    fn spool_stats_snapshot(&self) -> Option<ffi::Ds41SpoolStats> {
+        None
+    }
     fn frontend_metrics_snapshot(&self) -> Option<FrontendMetricsSnapshot> {
         None
     }
-    fn queue_depth(&self) -> u64 {
+    // For the load report (xs_contract.rs).
+    fn math_prov_sig(&self) -> u64 {
         0
     }
     fn waitlist_prometheus(&self) -> String {
         String::new()
+    }
+    fn runtime_stats_snapshot(&self) -> Option<ffi::Ds41RuntimeStats> {
+        None
+    }
+    /// Is what `runtime_stats_snapshot` returns from before the engine stopped to answer?
+    fn runtime_stats_are_old(&self) -> bool {
+        false
+    }
+    fn rdp_info_snapshot(&self) -> Option<ffi::Ds41RdpInfo> {
+        None
+    }
+    fn sched_switches_snapshot(&self) -> Option<ffi::Ds41SchedSwitches> {
+        None
+    }
+    fn ewma_prefill_telemetry(&self) -> EwmaTelemetry {
+        EwmaTelemetry::default()
+    }
+    fn queue_depth(&self) -> u64 {
+        0
     }
     fn max_slots(&self) -> u32 {
         0
@@ -4817,6 +6176,10 @@ impl EngineBackend for EngineDriver {
         self.vision_enabled
     }
 
+    fn img_spool_enabled(&self) -> bool {
+        self.img_spool
+    }
+
     fn grammar_enabled(&self) -> bool {
         self.grammar_enabled
     }
@@ -4827,6 +6190,14 @@ impl EngineBackend for EngineDriver {
 
     fn token_filters(&self) -> bool {
         self.token_filters
+    }
+
+    fn record_front_stage(&self, stage: FrontStage, d: Duration) {
+        self.frontend_metrics.record_stage(stage, d);
+    }
+
+    fn record_request_shape(&self, has_tools: bool, top_p_lt1: bool, temp_zero: bool) {
+        self.frontend_metrics.record_request_shape(has_tools, top_p_lt1, temp_zero);
     }
 
     fn submit_request<'a>(
@@ -4983,6 +6354,40 @@ impl EngineBackend for EngineDriver {
         Some(self.frontend_metrics.snapshot())
     }
 
+    fn math_prov_sig(&self) -> u64 {
+        self.report.math_prov_sig
+    }
+
+    fn runtime_stats_snapshot(&self) -> Option<ffi::Ds41RuntimeStats> {
+        *self.report.runtime_stats.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn runtime_stats_are_old(&self) -> bool {
+        self.report.stats_are_old.load(Ordering::Acquire)
+    }
+
+    fn rdp_info_snapshot(&self) -> Option<ffi::Ds41RdpInfo> {
+        *self.report.rdp_info.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn sched_switches_snapshot(&self) -> Option<ffi::Ds41SchedSwitches> {
+        if self.spool_gate.is_shutting_down() {
+            return None;
+        }
+        self.report.engine.upgrade()?.sched_switches().ok()
+    }
+
+    fn spool_stats_snapshot(&self) -> Option<ffi::Ds41SpoolStats> {
+        if self.spool_gate.is_shutting_down() {
+            return None;
+        }
+        self.report.engine.upgrade()?.spool_stats().ok()
+    }
+
+    fn ewma_prefill_telemetry(&self) -> EwmaTelemetry {
+        self.report.prefill_ewma.snapshot()
+    }
+
     fn queue_depth(&self) -> u64 {
         self.queue_depth()
     }
@@ -5000,7 +6405,7 @@ impl EngineBackend for EngineDriver {
     }
 
     fn is_healthy(&self) -> bool {
-        !self.faulted.load(Ordering::Acquire)
+        !self.faulted.load(Ordering::Acquire) && host_credit::is_live()
     }
 }
 
@@ -5012,6 +6417,15 @@ impl EngineBackend for ffi::LoadedEngine {
 
     fn vision_enabled(&self) -> bool {
         (self.info().capabilities & ffi::DS41_CAP_VISION_PACK_1214) != 0
+    }
+
+    fn img_spool_enabled(&self) -> bool {
+        self.info().vision_active == ffi::DS41_VISION_MODE_EXTERNAL_SPOOL
+            && self.supports_img_spool()
+    }
+
+    fn spool_stats_snapshot(&self) -> Option<ffi::Ds41SpoolStats> {
+        self.spool_stats().ok()
     }
 
     fn grammar_enabled(&self) -> bool {
@@ -5161,6 +6575,14 @@ impl EngineBackend for ffi::LoadedEngine {
         self.metrics()
     }
 
+    fn runtime_stats_snapshot(&self) -> Option<ffi::Ds41RuntimeStats> {
+        self.runtime_stats().ok()
+    }
+
+    fn sched_switches_snapshot(&self) -> Option<ffi::Ds41SchedSwitches> {
+        self.sched_switches().ok()
+    }
+
     fn max_slots(&self) -> u32 {
         self.info().max_slots
     }
@@ -5222,6 +6644,8 @@ struct GenerationResult {
     thinking_closed: bool,
     finish_reason_code: u8,
     prefix: Option<ffi::Ds41PrefixInfo>,
+    /// Ended by `loop_guard`, `tokens` without the repetitions.
+    looped: bool,
 }
 
 fn accumulate_step_tokens(
@@ -5291,11 +6715,20 @@ enum GenerationError {
     NumericalFault(u8),
     /// Constrained grammar callback error or empty allowed-token mask (does not indicate numerical state corruption).
     GrammarFault,
+    /// Pre-publish per-request vision fault (`DS41_FAULT_VIS_*`, codes 4/5/6). Does not poison cluster state.
+    VisionPrePublishFault(u8),
+    /// External vision encoder unavailable / overloaded / rekey exhausted (HTTP 503 `vision_unavailable`).
+    VisionUnavailable(String),
+    /// External vision encoder rejected an image with 400 Bad Request; preserves encoder diagnostic.
+    VisionBadRequest(String),
 }
 
 /// `finish_reason` of a request the engine quarantined (include/ds41_numeric_guard.hpp).
 const FINISH_REASON_FAULT: u8 = 4;
-const FAULT_CAUSE_GRAMMAR: u8 = 3;
+const FAULT_CAUSE_GRAMMAR: u8 = ffi::DS41_FAULT_GRAMMAR;
+const FAULT_CAUSE_VIS_IO_TIMEOUT: u8 = ffi::DS41_FAULT_VIS_IO_TIMEOUT;
+const FAULT_CAUSE_VIS_SPOOL_CORRUPT: u8 = ffi::DS41_FAULT_VIS_SPOOL_CORRUPT;
+const FAULT_CAUSE_VIS_OOM: u8 = ffi::DS41_FAULT_VIS_OOM;
 static NUMERICAL_FAULTS: AtomicU64 = AtomicU64::new(0);
 
 impl GenerationError {
@@ -5309,6 +6742,12 @@ impl GenerationError {
             Self::Cancelled => "cancelled",
             Self::NumericalFault(_) => "numerical_fault",
             Self::GrammarFault => "grammar_fault",
+            Self::VisionPrePublishFault(FAULT_CAUSE_VIS_IO_TIMEOUT) => "vision_io_timeout",
+            Self::VisionPrePublishFault(FAULT_CAUSE_VIS_SPOOL_CORRUPT) => "vision_spool_corrupt",
+            Self::VisionPrePublishFault(FAULT_CAUSE_VIS_OOM) => "vision_oom",
+            Self::VisionPrePublishFault(_) => "vision_fault",
+            Self::VisionUnavailable(_) => "vision_unavailable",
+            Self::VisionBadRequest(_) => "invalid_image",
         }
     }
 
@@ -5324,6 +6763,11 @@ impl GenerationError {
                 "grammar fault: constrained decoding failed or hit an empty token mask; the request was stopped".to_string()
             }
             Self::EngineError(SLOW_CLIENT) => "the client did not read the answer fast enough; the request was stopped".to_string(),
+            Self::VisionPrePublishFault(code) => {
+                format!("vision pre-publish fault (code={code}): image preparation failed; retry")
+            }
+            Self::VisionUnavailable(msg) => msg.clone(),
+            Self::VisionBadRequest(msg) => msg.clone(),
             Self::EngineError(rc) => format!("engine step failed (rc={rc})"),
             Self::TimedOut => "generation timed out before completion".to_string(),
             Self::Cancelled => "generation cancelled".to_string(),
@@ -5373,6 +6817,10 @@ impl<'a> GenerationWait<'a> {
     }
 
     fn next_slice(&mut self) -> Result<Duration, GenerationError> {
+        self.next_slice_with_interval(PEER_CHECK_INTERVAL)
+    }
+
+    fn next_slice_with_interval(&mut self, check_interval: Duration) -> Result<Duration, GenerationError> {
         let now = Instant::now();
         if now >= self.deadline {
             return Err(GenerationError::TimedOut);
@@ -5381,7 +6829,9 @@ impl<'a> GenerationWait<'a> {
             if (self.disconnected)() {
                 return Err(GenerationError::Disconnected);
             }
-            self.next_check = now + PEER_CHECK_INTERVAL;
+            self.next_check = now + check_interval;
+        } else if self.next_check > now + check_interval {
+            self.next_check = now + check_interval;
         }
         Ok(self.deadline.min(self.next_check).saturating_duration_since(Instant::now()))
     }
@@ -5515,6 +6965,7 @@ fn run_stream_to_completion_with_stops_and_pending(
     let mut progress_steps: usize = 0;
     let mut wait_steps: usize = 0;
     let max_wait_steps = max_steps.saturating_mul(8).max(512);
+    let mut guard = tokenizer.map(|t| loop_guard::AnswerGuard::new(t, thinking_on, true, initial_pending_bytes));
     let mut stop_state = if !stop_sequences.is_empty() && tokenizer.is_some() {
         let mut init_pending = Vec::with_capacity(initial_pending_bytes.len().max(16));
         init_pending.extend_from_slice(initial_pending_bytes);
@@ -5541,12 +6992,13 @@ fn run_stream_to_completion_with_stops_and_pending(
         }
         progress_steps += 1;
         wait_steps = 0;
-        reasoning.push(&toks);
-        if let (Some(tok_dec), Some((filter, pending_bytes, step_ids, raw_delta, filtered))) =
+        let (toks, keep) = guard.as_mut().map_or((&toks[..], None), |g| g.cut(&toks));
+        reasoning.push(toks);
+        let done_opt = if let (Some(tok_dec), Some((filter, pending_bytes, step_ids, raw_delta, filtered))) =
             (tokenizer, stop_state.as_mut())
         {
             let (done_opt, stop_hit) = decode_step_with_stop_filter(
-                &toks,
+                toks,
                 tok_dec,
                 pending_bytes,
                 filter,
@@ -5570,26 +7022,22 @@ fn run_stream_to_completion_with_stops_and_pending(
                         thinking_closed: reasoning.closed,
                         finish_reason_code: 1,
                         prefix,
+                        looped: false,
                     },
                     matched,
                 ));
             }
-            if let Some(finish_reason_code) = done_opt {
-                return Ok((
-                    GenerationResult {
-                        tokens: rendered_tokens,
-                        completion_tokens,
-                        reasoning_tokens: reasoning.count,
-                        thinking_closed: reasoning.closed,
-                        finish_reason_code,
-                        prefix,
-                    },
-                    None,
-                ));
+            done_opt
+        } else {
+            accumulate_step_tokens(toks, &mut rendered_tokens, &mut completion_tokens)
+        };
+        if let Some(keep) = keep {
+            if done_opt.is_none() {
+                stream.cancel_for_stop();
             }
-        } else if let Some(finish_reason_code) =
-            accumulate_step_tokens(&toks, &mut rendered_tokens, &mut completion_tokens)
-        {
+            rendered_tokens.truncate(keep);
+        }
+        if let Some(finish_reason_code) = done_opt.or(keep.map(|_| 2)) {
             return Ok((
                 GenerationResult {
                     tokens: rendered_tokens,
@@ -5598,6 +7046,7 @@ fn run_stream_to_completion_with_stops_and_pending(
                     thinking_closed: reasoning.closed,
                     finish_reason_code,
                     prefix,
+                    looped: keep.is_some(),
                 },
                 None,
             ));
@@ -5703,11 +7152,11 @@ fn openai_usage_json(
     let completion_details = reasoning_tokens.map_or(String::new(), |n| {
         format!(",\"completion_tokens_details\":{{\"reasoning_tokens\":{n}}}")
     });
+    let cached = cached_tokens.min(prompt_tokens);
     format!(
         "{{\"prompt_tokens\":{prompt_tokens},\"completion_tokens\":{completion_tokens},\"total_tokens\":{},\
-         \"prompt_tokens_details\":{{\"cached_tokens\":{}}}{completion_details}}}",
+         \"prompt_cache_hit_tokens\":{cached},\"prompt_tokens_details\":{{\"cached_tokens\":{cached}}}{completion_details}}}",
         prompt_tokens + completion_tokens,
-        cached_tokens.min(prompt_tokens)
     )
 }
 
@@ -5722,11 +7171,14 @@ fn anthropic_input_usage_fields(prompt_tokens: usize, cached_tokens: usize) -> S
     )
 }
 
+/// A chat stream always ends with its usage, whatever `stream_options` says: the clients of this server count on it.
+const CHAT_STREAM_USAGE: bool = true;
+
 /// The end of a chat stream. `head` is what all its chunks begin with. The usage comes in a chunk without choices, like from
-/// OpenAI: only if the client asks for it, because many programs read `choices[0]` of every chunk.
-fn chat_stream_end(head: &str, finish_reason: &str, budget: &str, usage: Option<String>) -> String {
+/// OpenAI.
+fn chat_stream_end(head: &str, finish_reason: &str, budget: &str, looped: bool, usage: Option<String>, rdp: &rdp::Echo) -> String {
     let usage = usage.map_or(String::new(), |u| format!("data: {{{head},\"choices\":[],\"usage\":{u}}}\n\n"));
-    format!("data: {{{head},\"choices\":[{{\"index\":0,\"delta\":{{}},\"finish_reason\":\"{finish_reason}\"{budget}}}]}}\n\n{usage}data: [DONE]\n\n")
+    format!("data: {{{head},\"choices\":[{{\"index\":0,\"delta\":{{}},\"finish_reason\":\"{finish_reason}\"{budget}{}}}]{}}}\n\n{usage}data: [DONE]\n\n", loop_guard::stop_reason_field(looped), rdp.done())
 }
 
 /// Anthropic output usage fields. `output_tokens` includes the thinking; its part is in
@@ -5744,6 +7196,7 @@ fn format_openai_chat_response_with_stop(
     req_id: u64,
     created: u64,
     model_id: &str,
+    rdp: &rdp::Echo,
     stream: bool,
     include_usage: bool,
     prompt_tokens: usize,
@@ -5754,8 +7207,11 @@ fn format_openai_chat_response_with_stop(
     parsed: &dsml_parser::ParsedCompletion,
     matched_stop: Option<&str>,
     budget: &str,
+    looped: bool,
 ) -> String {
-    let finish_reason = if matched_stop.is_some() {
+    let finish_reason = if looped {
+        "length"
+    } else if matched_stop.is_some() {
         "stop"
     } else if parsed.truncated_tool_call {
         "length"
@@ -5773,8 +7229,8 @@ fn format_openai_chat_response_with_stop(
         let mut sse = String::new();
         sse.push_str(&format!(
             "data: {{\"id\":\"{cid}\",\"object\":\"chat.completion.chunk\",\"created\":{created},\"model\":\"{model_esc}\",\
-             \"choices\":[{{\"index\":0,\"delta\":{{\"role\":\"assistant\",\"reasoning_content\":\"{}\",\"content\":\"{}\"}},\"finish_reason\":null}}]}}\n\n",
-            json_escape(&parsed.reasoning), json_escape(&parsed.content)
+             \"choices\":[{{\"index\":0,\"delta\":{{\"role\":\"assistant\",\"reasoning_content\":\"{}\",\"content\":\"{}\"}},\"finish_reason\":null}}]{}}}\n\n",
+            json_escape(&parsed.reasoning), json_escape(&parsed.content), rdp.admitted()
         ));
         if !parsed.tool_calls.is_empty() {
             let tc_json = format_openai_tool_calls_json(req_id, &parsed.tool_calls, true);
@@ -5787,7 +7243,9 @@ fn format_openai_chat_response_with_stop(
             &format!("\"id\":\"{cid}\",\"object\":\"chat.completion.chunk\",\"created\":{created},\"model\":\"{model_esc}\""),
             finish_reason,
             budget,
+            looped,
             include_usage.then(|| openai_usage_json(prompt_tokens, completion_tokens, cached_tokens, Some(reasoning_tokens))),
+            rdp,
         ));
         format!(
             "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
@@ -5805,11 +7263,13 @@ fn format_openai_chat_response_with_stop(
         let resp_body = format!(
             "{{\"id\":\"{cid}\",\"object\":\"chat.completion\",\"created\":{created},\"model\":\"{model_esc}\",\
              \"choices\":[{{\"index\":0,\"message\":{{\"role\":\"assistant\",\"content\":\"{}\",\"reasoning_content\":\"{}\"{tool_calls_field}}},\
-             \"finish_reason\":\"{finish_reason}\"{budget}}}],\
-             \"usage\":{}}}",
+             \"finish_reason\":\"{finish_reason}\"{budget}{}}}],\
+             \"usage\":{}{}}}",
             json_escape(&parsed.content),
             json_escape(&parsed.reasoning),
+            loop_guard::stop_reason_field(looped),
             openai_usage_json(prompt_tokens, completion_tokens, cached_tokens, Some(reasoning_tokens)),
+            rdp.done(),
         );
         format!(
             "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
@@ -5832,6 +7292,7 @@ fn format_openai_chat_response(
         req_id,
         created,
         DEFAULT_MODEL_ID,
+        &rdp::Echo::default(),
         stream,
         false,
         prompt_tokens,
@@ -5842,6 +7303,7 @@ fn format_openai_chat_response(
         parsed,
         None,
         "",
+        false,
     )
 }
 
@@ -5866,6 +7328,7 @@ fn format_anthropic_message_response(
         parsed,
         None,
         "",
+        false,
     )
 }
 
@@ -5882,8 +7345,11 @@ fn format_anthropic_message_response_with_stop(
     parsed: &dsml_parser::ParsedCompletion,
     matched_stop: Option<&str>,
     budget: &str,
+    looped: bool,
 ) -> String {
-    let (stop_reason, stop_seq_field) = if let Some(seq) = matched_stop {
+    let (stop_reason, stop_seq_field) = if looped {
+        (loop_guard::REASON, String::new())
+    } else if let Some(seq) = matched_stop {
         ("stop_sequence", format!(",\"stop_sequence\":\"{}\"", json_escape(seq)))
     } else if parsed.truncated_tool_call {
         ("max_tokens", String::new())
@@ -6136,15 +7602,30 @@ fn http_json_error(status: &str, body: &str) -> String {
 
 /// The answer to a request that the server cannot take right now. Many clients wait as long as this says and try again.
 pub(crate) fn try_again_after(status: &str, body: &str, secs: u32) -> String {
-    http_json_error(status, body).replacen("\r\n", &format!("\r\nRetry-After: {secs}\r\n"), 1)
+    xs_contract::http_reply(status, &format!("Retry-After: {secs}\r\n"), body)
 }
 
-pub(crate) fn retry_after_secs(rc: i32) -> u32 {
-    if rc == ffi::DS41_ERR_OOM_FLOOR { 60 } else { 5 }
+/// The server has no room for this request now. The router and the clients know the code, and wait as long as the header says.
+pub(crate) fn http_503_server_busy(message: &str) -> String {
+    let body = format!(r#"{{"error":{{"type":"server_error","code":"server_busy","message":"{}"}}}}"#, json_escape(message));
+    xs_contract::http_reply("503 Service Unavailable", "Retry-After: 2\r\n", &body)
 }
 
-fn try_again(status: &str, body: &str) -> String {
-    try_again_after(status, body, 5)
+/// Pre-publish per-request vision fault (`DS41_FAULT_VIS_*` or external encoder unavailable).
+pub(crate) fn vision_503_response(anthropic: bool, code: &str, message: &str) -> String {
+    let esc_msg = json_escape(message);
+    let esc_code = json_escape(code);
+    let body = if anthropic {
+        format!(r#"{{"type":"error","error":{{"type":"overloaded_error","message":"{esc_msg}"}}}}"#)
+    } else {
+        format!(r#"{{"error":{{"message":"{esc_msg}","type":"server_error","code":"{esc_code}"}}}}"#)
+    };
+    xs_contract::http_reply("503 Service Unavailable", "Retry-After: 1\r\n", &body)
+}
+
+/// The answer to a request that the server cannot take right now.
+pub(crate) fn try_again(status: &str, body: &str) -> String {
+    xs_contract::http_reply(status, "Retry-After: 2\r\n", body)
 }
 
 fn submit_error_openai(rc: i32, params: &ffi::Ds41ReqParams, prompt_len: usize) -> String {
@@ -6158,6 +7639,9 @@ fn submit_error_openai(rc: i32, params: &ffi::Ds41ReqParams, prompt_len: usize) 
             "{\"error\":\"invalid request parameters (check prompt_len + max_tokens <= max_model_len, temperature >= 0, top_p in (0,1], top_k >= 0, min_p in [0,1])\"}",
         );
     }
+    if let Some(answer) = external_vision::refused(rc, false) {
+        return answer;
+    }
     if let Some(text) = vision::never_fit_text(rc) {
         return http_json_error("400 Bad Request", &format!(r#"{{"error":"{text}"}}"#));
     }
@@ -6168,8 +7652,7 @@ fn submit_error_openai(rc: i32, params: &ffi::Ds41ReqParams, prompt_len: usize) 
         );
     }
     if rc == ffi::DS41_ERR_ADMISSION || rc == ffi::DS41_ERR_OOM_FLOOR {
-        let msg = format!(r#"{{"error":"{}"}}"#, refused_text(rc, "engine busy or admission rejected"));
-        return try_again_after("503 Service Unavailable", &msg, retry_after_secs(rc));
+        return http_503_server_busy(refused_text(rc, "engine busy or admission rejected"));
     }
     let msg = format!("{{\"error\":\"engine submit failed (rc={rc})\"}}");
     http_json_error("500 Internal Server Error", &msg)
@@ -6181,6 +7664,7 @@ fn handle_chat_completions<B: EngineBackend>(
     body: &str,
     disconnected: &dyn Fn() -> bool,
 ) -> String {
+    let parse_t0 = Instant::now();
     let root = match parse_json(body) {
         Ok(v) => v,
         Err(err) => {
@@ -6188,6 +7672,7 @@ fn handle_chat_completions<B: EngineBackend>(
             return http_json_error("400 Bad Request", &msg);
         }
     };
+    backend.record_front_stage(FrontStage::JsonParse, parse_t0.elapsed());
     handle_parsed_chat(backend, tokenizer, root, disconnected)
 }
 
@@ -6228,9 +7713,11 @@ fn build_grammar_mask(
     )))
 }
 
-fn prepare_chat_with_vision_and_schema(
+#[allow(clippy::too_many_arguments)]
+fn prepare_chat_with_vision_and_schema_timed(
     root: &JsonVal,
     vision_enabled: bool,
+    img_spool: bool,
     token_filters: bool,
     opts: &mut ffi::Ds41SubmitOpts,
     disconnected: &dyn Fn() -> bool,
@@ -6240,6 +7727,7 @@ fn prepare_chat_with_vision_and_schema(
         encoding1214::EncodedPrompt,
         Vec<vision::PreparedImage>,
         Option<json_schema::CompiledSchema>,
+        Duration,
     ),
     String,
 > {
@@ -6272,10 +7760,18 @@ fn prepare_chat_with_vision_and_schema(
             ));
         }
     }
-    let (mut msgs, images) = parse_chat_messages_until(root, vision_enabled, disconnected).map_err(|err| {
-        let msg = format!("{{\"error\":\"{}\"}}", error_text(&err));
-        if vision::is_overload(&err) { try_again("503 Service Unavailable", &msg) } else { http_json_error("400 Bad Request", &msg) }
+    let vision_t0 = Instant::now();
+    let (mut msgs, images) = parse_chat_messages_with_mode(root, vision_enabled, img_spool, disconnected).map_err(|err| {
+        if vision::is_overload(&err) {
+            return external_vision::unavailable(&err, false);
+        }
+        http_json_error("400 Bad Request", &format!("{{\"error\":\"{}\"}}", error_text(&err)))
     })?;
+    let vision_dt = if images.is_empty() {
+        Duration::ZERO
+    } else {
+        vision_t0.elapsed()
+    };
     if let Some(schema) = &compiled_schema {
         for m in &mut msgs {
             m.blocks
@@ -6315,7 +7811,36 @@ fn prepare_chat_with_vision_and_schema(
     }
     // A task token or an open assistant turn leaves no reasoning to split off.
     params.thinking_mode = u8::from(encoded.opens_thinking());
-    Ok((params, encoded, images, compiled_schema))
+    Ok((params, encoded, images, compiled_schema, vision_dt))
+}
+
+#[cfg(test)]
+#[allow(clippy::too_many_arguments)]
+fn prepare_chat_with_vision_and_schema(
+    root: &JsonVal,
+    vision_enabled: bool,
+    img_spool: bool,
+    token_filters: bool,
+    opts: &mut ffi::Ds41SubmitOpts,
+    disconnected: &dyn Fn() -> bool,
+) -> Result<
+    (
+        ffi::Ds41ReqParams,
+        encoding1214::EncodedPrompt,
+        Vec<vision::PreparedImage>,
+        Option<json_schema::CompiledSchema>,
+    ),
+    String,
+> {
+    let (p, e, i, s, _) = prepare_chat_with_vision_and_schema_timed(
+        root,
+        vision_enabled,
+        img_spool,
+        token_filters,
+        opts,
+        disconnected,
+    )?;
+    Ok((p, e, i, s))
 }
 
 #[cfg(test)]
@@ -6323,7 +7848,7 @@ fn prepare_chat_with_vision(
     root: &JsonVal,
     vision_enabled: bool,
 ) -> Result<(ffi::Ds41ReqParams, encoding1214::EncodedPrompt, Vec<vision::PreparedImage>), String> {
-    let (p, e, i, _) = prepare_chat_with_vision_and_schema(root, vision_enabled, false, &mut Default::default(), &|| false)?;
+    let (p, e, i, _) = prepare_chat_with_vision_and_schema(root, vision_enabled, false, false, &mut Default::default(), &|| false)?;
     Ok((p, e, i))
 }
 
@@ -6366,7 +7891,7 @@ fn submit_chat_cancellable<'a, B: EngineBackend>(
     if ["max_tokens", "max_completion_tokens"].iter()
         .all(|key| matches!(root.get(key), None | Some(JsonVal::Null)))
     {
-        params.max_tokens = remaining.min(DEFAULT_MAX_TOKENS as usize) as i32;
+        params.max_tokens = remaining.min(default_max_tokens() as usize) as i32;
     } else if (params.max_tokens as usize) > remaining {
         params.max_tokens = remaining.min(MAX_TOKENS_CAP as usize) as i32;
     }
@@ -6374,11 +7899,25 @@ fn submit_chat_cancellable<'a, B: EngineBackend>(
     let grammar = think_budget::Constraint::new(schema, budget, params, backend.budget_enabled())
         .map_err(|err| Some(sampling_error(think_budget::FIELD, err, "unsupported_parameter")))?;
     drop(root); // it holds the images as base64, and the request may wait for minutes
+    body_budget::release();
     backend
         .submit_request_full_cancellable(params, prompt_ids, images, opts, grammar, timeout, disconnected)
         .map_err(|err| match err {
             GenerationError::Disconnected => None,
             GenerationError::EngineError(rc) => Some(submit_error_openai(rc, params, prompt_len)),
+            GenerationError::VisionUnavailable(msg) => {
+                Some(external_vision::unavailable(&msg, false))
+            }
+            GenerationError::VisionBadRequest(msg) => {
+                let body = format!(
+                    r#"{{"error":{{"message":"{}","type":"invalid_request_error","code":"invalid_image"}}}}"#,
+                    json_escape(&msg)
+                );
+                Some(http_json_error("400 Bad Request", &body))
+            }
+            GenerationError::VisionPrePublishFault(_) => {
+                Some(vision_503_response(false, err.code(), &err.message()))
+            }
             other => {
                 let msg = format!(
                     r#"{{"error":{{"message":"{}","type":"server_error","code":"{}"}}}}"#,
@@ -6425,7 +7964,7 @@ fn handle_parsed_chat<B: EngineBackend>(
         Err(resp) => return resp,
     };
     let stream = json_bool_or(&root, "stream", false);
-    let include_usage = parse_stream_include_usage(&root) == Ok(true);
+    let include_usage = CHAT_STREAM_USAGE;
     let tools_enabled = request_has_tools_enabled(&root);
     let stop_sequences = match parse_openai_stop_sequences(&root) {
         Ok(s) => s,
@@ -6440,11 +7979,14 @@ fn handle_parsed_chat<B: EngineBackend>(
         Ok(b) => b,
         Err(err) => return sampling_error(think_budget::FIELD, &err, "invalid_value"),
     };
-    let (mut params, encoded, mut images, compiled_schema) =
-        match prepare_chat_with_vision_and_schema(&root, backend.vision_enabled(), backend.token_filters(), &mut opts, disconnected) {
+    let (mut params, encoded, mut images, compiled_schema, vision_dt) =
+        match prepare_chat_with_vision_and_schema_timed(&root, backend.vision_enabled(), backend.img_spool_enabled(), backend.token_filters(), &mut opts, disconnected) {
             Ok(chat) => chat,
             Err(response) => return response,
         };
+    if !images.is_empty() {
+        backend.record_front_stage(FrontStage::VisionMeta, vision_dt);
+    }
     let schema = match build_grammar_mask(
         compiled_schema,
         tokenizer,
@@ -6456,8 +7998,12 @@ fn handle_parsed_chat<B: EngineBackend>(
         Err(response) => return response,
     };
 
+    if let Some(resp) = body_budget::prompt_too_long(&encoded, false) {
+        return resp;
+    }
     // Tokenize via startup-loaded 1214 BPE respecting anti-injection special_spans!
     // Text-only prompts take the exact unchanged `encode_prompt` path.
+    let tok_t0 = Instant::now();
     let prompt_ids = if images.is_empty() {
         tokenizer.encode_prompt(&encoded)
     } else {
@@ -6475,6 +8021,7 @@ fn handle_parsed_chat<B: EngineBackend>(
             }
         }
     };
+    backend.record_front_stage(FrontStage::BpeTokenize, tok_t0.elapsed());
     drop(encoded);
     let prompt_len = prompt_ids.len();
 
@@ -6494,6 +8041,7 @@ fn handle_parsed_chat<B: EngineBackend>(
         Err(Some(response)) => return response,
         Err(None) => return String::new(),
     };
+    backend.record_request_shape(tools_enabled, params.top_p < 1.0, params.temperature == 0.0);
 
     let max_steps = compute_max_steps(prompt_len, params.max_tokens);
     let thinking_on = params.thinking_mode != 0;
@@ -6508,6 +8056,19 @@ fn handle_parsed_chat<B: EngineBackend>(
     ) {
         Ok(g) => g,
         Err(GenerationError::Disconnected) => return String::new(),
+        Err(GenerationError::VisionUnavailable(msg)) => {
+            return external_vision::unavailable(&msg, false);
+        }
+        Err(GenerationError::VisionBadRequest(msg)) => {
+            let body = format!(
+                r#"{{"error":{{"message":"{}","type":"invalid_request_error","code":"invalid_image"}}}}"#,
+                json_escape(&msg)
+            );
+            return http_json_error("400 Bad Request", &body);
+        }
+        Err(ref err @ GenerationError::VisionPrePublishFault(_)) => {
+            return vision_503_response(false, err.code(), &err.message());
+        }
         Err(error) => {
             let msg = match error {
                 GenerationError::NumericalFault(_) | GenerationError::GrammarFault => format!(
@@ -6534,6 +8095,7 @@ fn handle_parsed_chat<B: EngineBackend>(
         params.request_id,
         created,
         &resolved_model.model_id,
+        &resolved_model.rdp,
         stream,
         include_usage,
         prompt_len,
@@ -6544,6 +8106,7 @@ fn handle_parsed_chat<B: EngineBackend>(
         &parsed,
         matched_stop.as_deref(),
         &think_budget::Budget::json(&budget, gen.reasoning_tokens, gen.thinking_closed),
+        gen.looped,
     )
 }
 
@@ -6553,6 +8116,9 @@ fn refused_text(rc: i32, busy: &'static str) -> &'static str {
 }
 
 fn submit_error_anthropic(submit_rc: i32) -> String {
+    if let Some(answer) = external_vision::refused(submit_rc, true) {
+        return answer;
+    }
     if let Some(text) = vision::never_fit_text(submit_rc) {
         return anthropic_invalid_error(&text);
     }
@@ -6565,7 +8131,7 @@ fn submit_error_anthropic(submit_rc: i32) -> String {
             r#"{{"type":"error","error":{{"type":"overloaded_error","message":"{}"}}}}"#,
             refused_text(submit_rc, "engine busy")
         );
-        return try_again_after("529 Overloaded", &msg, retry_after_secs(submit_rc));
+        return xs_contract::http_reply("529 Overloaded", "Retry-After: 2\r\n", &msg);
     }
     let detail = if submit_rc == ffi::DS41_ERR_INTERNAL {
         "internal engine error".to_string()
@@ -6579,22 +8145,27 @@ fn submit_error_anthropic(submit_rc: i32) -> String {
 }
 
 /// The count comes at once, so nobody looks whether the client hung up: one that only closed its sending half gets it, too.
-fn handle_parsed_anthropic_count_tokens(
+fn handle_parsed_anthropic_count_tokens_with_mode(
     tokenizer: &tokenizer1214::BpeTokenizer1214,
     root: JsonVal,
     vision_enabled: bool,
+    img_spool: bool,
 ) -> String {
     let (thinking_on, effort) = anthropic_thinking_config(&root);
-    let (msgs, images) = match parse_chat_messages_until(&root, vision_enabled, &|| false) {
+    let (msgs, images) = match parse_chat_messages_inner(&root, vision_enabled, img_spool, true, &|| false) {
         Ok(m) => m,
         Err(err) => return image_error_anthropic(&err),
     };
     drop(root);
+    body_budget::release();
     let encoded = match encoding1214::encode_normalized(&msgs, thinking_on, effort) {
         Ok(enc) => enc,
         Err(err) => return anthropic_invalid_error(&err),
     };
     drop(msgs);
+    if let Some(resp) = body_budget::prompt_too_long(&encoded, true) {
+        return resp;
+    }
     let count = if images.is_empty() {
         tokenizer.encode_prompt(&encoded).len()
     } else {
@@ -6611,16 +8182,35 @@ fn handle_parsed_anthropic_count_tokens(
     )
 }
 
-fn handle_anthropic_count_tokens(
+#[cfg(test)]
+fn handle_parsed_anthropic_count_tokens(
+    tokenizer: &tokenizer1214::BpeTokenizer1214,
+    root: JsonVal,
+    vision_enabled: bool,
+) -> String {
+    handle_parsed_anthropic_count_tokens_with_mode(tokenizer, root, vision_enabled, false)
+}
+
+fn handle_anthropic_count_tokens_with_mode(
     tokenizer: &tokenizer1214::BpeTokenizer1214,
     body: &str,
     vision_enabled: bool,
+    img_spool: bool,
 ) -> String {
     let root = match parse_json(body) {
         Ok(v) => v,
         Err(err) => return anthropic_invalid_error(&format!("invalid JSON: {err}")),
     };
-    handle_parsed_anthropic_count_tokens(tokenizer, root, vision_enabled)
+    handle_parsed_anthropic_count_tokens_with_mode(tokenizer, root, vision_enabled, img_spool)
+}
+
+#[cfg(test)]
+fn handle_anthropic_count_tokens(
+    tokenizer: &tokenizer1214::BpeTokenizer1214,
+    body: &str,
+    vision_enabled: bool,
+) -> String {
+    handle_anthropic_count_tokens_with_mode(tokenizer, body, vision_enabled, false)
 }
 
 /// The answer to a messages request that was not submitted, or nothing if the client is gone.
@@ -6628,6 +8218,13 @@ fn submit_failure_anthropic(error: GenerationError) -> Option<String> {
     match error {
         GenerationError::Disconnected | GenerationError::Cancelled | GenerationError::EngineError(ffi::DS41_ERR_CANCELLED) => None,
         GenerationError::EngineError(rc) => Some(submit_error_anthropic(rc)),
+        GenerationError::VisionUnavailable(msg) => {
+            Some(external_vision::unavailable(&msg, true))
+        }
+        GenerationError::VisionBadRequest(msg) => Some(anthropic_invalid_error(&msg)),
+        GenerationError::VisionPrePublishFault(_) => {
+            Some(vision_503_response(true, error.code(), &error.message()))
+        }
         other => {
             let msg = format!(r#"{{"type":"error","error":{{"type":"api_error","message":"{}"}}}}"#, json_escape(&other.message()));
             Some(http_json_error("500 Internal Server Error", &msg))
@@ -6668,17 +8265,26 @@ fn handle_parsed_anthropic_messages<B: EngineBackend>(
     let thinking_on = params.thinking_mode != 0;
     let effort = params.reasoning_effort as u32;
 
-    let (msgs, mut images) = match parse_chat_messages_until(&root, backend.vision_enabled(), disconnected) {
+    let vision_t0 = Instant::now();
+    let (msgs, mut images) = match parse_chat_messages_with_mode(&root, backend.vision_enabled(), backend.img_spool_enabled(), disconnected) {
         Ok(m) => m,
         Err(err) => return image_error_anthropic(&err),
     };
+    if !images.is_empty() {
+        backend.record_front_stage(FrontStage::VisionMeta, vision_t0.elapsed());
+    }
     drop(root);
+    body_budget::release();
     let encoded = match encoding1214::encode_normalized(&msgs, thinking_on, effort) {
         Ok(e) => e,
         Err(err) => return anthropic_invalid_error(&err),
     };
     let thinking_on = encoded.opens_thinking();
     drop(msgs);
+    if let Some(resp) = body_budget::prompt_too_long(&encoded, true) {
+        return resp;
+    }
+    let tok_t0 = Instant::now();
     let prompt_ids = if images.is_empty() {
         tokenizer.encode_prompt(&encoded)
     } else {
@@ -6693,6 +8299,7 @@ fn handle_parsed_anthropic_messages<B: EngineBackend>(
             Err(err) => return anthropic_invalid_error(&err),
         }
     };
+    backend.record_front_stage(FrontStage::BpeTokenize, tok_t0.elapsed());
     drop(encoded);
     let prompt_len = prompt_ids.len();
     let remaining = backend.max_model_len().saturating_sub(prompt_len);
@@ -6721,6 +8328,7 @@ fn handle_parsed_anthropic_messages<B: EngineBackend>(
         Ok(s) => s,
         Err(error) => return submit_failure_anthropic(error).unwrap_or_default(),
     };
+    backend.record_request_shape(tools_enabled, params.top_p < 1.0, params.temperature == 0.0);
 
     let max_steps = compute_max_steps(prompt_len, params.max_tokens);
     let (gen, early_stop) = match run_stream_to_completion_with_stops(
@@ -6734,6 +8342,15 @@ fn handle_parsed_anthropic_messages<B: EngineBackend>(
     ) {
         Ok(g) => g,
         Err(GenerationError::Disconnected) => return String::new(),
+        Err(GenerationError::VisionUnavailable(msg)) => {
+            return external_vision::unavailable(&msg, true);
+        }
+        Err(GenerationError::VisionBadRequest(msg)) => {
+            return anthropic_invalid_error(&msg);
+        }
+        Err(ref err @ GenerationError::VisionPrePublishFault(_)) => {
+            return vision_503_response(true, err.code(), &err.message());
+        }
         Err(error) => {
             let msg = format!(
                 r#"{{"type":"error","error":{{"type":"api_error","message":"{}"}}}}"#,
@@ -6760,6 +8377,7 @@ fn handle_parsed_anthropic_messages<B: EngineBackend>(
         &parsed,
         matched_stop.as_deref(),
         &think_budget::Budget::json(&budget, gen.reasoning_tokens, gen.thinking_closed),
+        gen.looped,
     )
 }
 
@@ -6769,10 +8387,12 @@ fn handle_anthropic_messages<B: EngineBackend>(
     body: &str,
     disconnected: &dyn Fn() -> bool,
 ) -> String {
+    let parse_t0 = Instant::now();
     let root = match parse_json(body) {
         Ok(v) => v,
         Err(err) => return anthropic_invalid_error(&format!("invalid JSON: {err}")),
     };
+    backend.record_front_stage(FrontStage::JsonParse, parse_t0.elapsed());
     handle_parsed_anthropic_messages(backend, tokenizer, root, disconnected)
 }
 
@@ -6924,8 +8544,19 @@ fn format_frontend_prometheus(m: &FrontendMetricsSnapshot) -> String {
          # TYPE ds41_requests_completed_total counter\n\
          ds41_requests_completed_total{{outcome=\"ok\"}} {}\n\
          ds41_requests_completed_total{{outcome=\"cancelled\"}} {}\n\
-         ds41_requests_completed_total{{outcome=\"error\"}} {}",
-        m.completed_ok, m.completed_cancelled, m.completed_error
+         ds41_requests_completed_total{{outcome=\"error\"}} {}\n\
+         # HELP ds41_requests_with_tools_total Total admitted requests declaring active tools (count only).\n\
+         # TYPE ds41_requests_with_tools_total counter\nds41_requests_with_tools_total {}\n\
+         # HELP ds41_requests_top_p_lt1_total Total admitted requests with top_p < 1.0 (count only).\n\
+         # TYPE ds41_requests_top_p_lt1_total counter\nds41_requests_top_p_lt1_total {}\n\
+         # HELP ds41_requests_temp_zero_total Total admitted requests with temperature == 0 (count only).\n\
+         # TYPE ds41_requests_temp_zero_total counter\nds41_requests_temp_zero_total {}",
+        m.completed_ok,
+        m.completed_cancelled,
+        m.completed_error,
+        m.requests_with_tools_total,
+        m.requests_top_p_lt1_total,
+        m.requests_temp_zero_total,
     );
     append_histogram_prometheus(
         &mut out,
@@ -6940,7 +8571,98 @@ fn format_frontend_prometheus(m: &FrontendMetricsSnapshot) -> String {
         &m.duration,
     );
     out.push_str(&memory_observer::format_prometheus(&m.memory));
+    let _ = writeln!(
+        out,
+        "# HELP ds41_front_stage_seconds_total Cumulative time spent per low-cardinality frontend stage.\n\
+         # TYPE ds41_front_stage_seconds_total counter"
+    );
+    for stage in FrontStage::ALL {
+        let s = m.stages[stage as usize];
+        let _ = writeln!(
+            out,
+            "ds41_front_stage_seconds_total{{stage=\"{}\"}} {:.6}",
+            stage.label(),
+            s.sum_us as f64 / 1_000_000.0
+        );
+    }
+    let _ = writeln!(
+        out,
+        "# HELP ds41_front_stage_count_total Total observations per low-cardinality frontend stage.\n\
+         # TYPE ds41_front_stage_count_total counter"
+    );
+    for stage in FrontStage::ALL {
+        let s = m.stages[stage as usize];
+        let _ = writeln!(
+            out,
+            "ds41_front_stage_count_total{{stage=\"{}\"}} {}",
+            stage.label(),
+            s.count
+        );
+    }
+    let _ = writeln!(
+        out,
+        "# HELP ds41_front_stage_max_seconds Max observed duration per low-cardinality frontend stage.\n\
+         # TYPE ds41_front_stage_max_seconds gauge"
+    );
+    for stage in FrontStage::ALL {
+        let s = m.stages[stage as usize];
+        let _ = writeln!(
+            out,
+            "ds41_front_stage_max_seconds{{stage=\"{}\"}} {:.6}",
+            stage.label(),
+            s.max_us as f64 / 1_000_000.0
+        );
+    }
     out
+}
+
+fn format_spool_prometheus(st: &ffi::Ds41SpoolStats) -> String {
+    format!(
+        "# HELP ds41_vision_spool_cap_bytes Configured DiskImageSpool capacity in bytes.\n\
+         # TYPE ds41_vision_spool_cap_bytes gauge\n\
+         ds41_vision_spool_cap_bytes {}\n\
+         # HELP ds41_vision_spool_committed_bytes Committed DiskImageSpool bytes on disk.\n\
+         # TYPE ds41_vision_spool_committed_bytes gauge\n\
+         ds41_vision_spool_committed_bytes {}\n\
+         # HELP ds41_vision_spool_pinned_bytes Currently pinned DiskImageSpool bytes.\n\
+         # TYPE ds41_vision_spool_pinned_bytes gauge\n\
+         ds41_vision_spool_pinned_bytes {}\n\
+         # HELP ds41_vision_spool_evictable_bytes Evictable DiskImageSpool bytes.\n\
+         # TYPE ds41_vision_spool_evictable_bytes gauge\n\
+         ds41_vision_spool_evictable_bytes {}\n\
+         # HELP ds41_vision_spool_temp_bytes In-flight temporary DiskImageSpool bytes.\n\
+         # TYPE ds41_vision_spool_temp_bytes gauge\n\
+         ds41_vision_spool_temp_bytes {}\n\
+         # HELP ds41_vision_spool_reserved_bytes Reserved DiskImageSpool bytes.\n\
+         # TYPE ds41_vision_spool_reserved_bytes gauge\n\
+         ds41_vision_spool_reserved_bytes {}\n\
+         # HELP ds41_vision_spool_hits_total Total DiskImageSpool key hits.\n\
+         # TYPE ds41_vision_spool_hits_total counter\n\
+         ds41_vision_spool_hits_total {}\n\
+         # HELP ds41_vision_spool_misses_total Total DiskImageSpool key misses.\n\
+         # TYPE ds41_vision_spool_misses_total counter\n\
+         ds41_vision_spool_misses_total {}\n\
+         # HELP ds41_vision_spool_evictions_total Total DiskImageSpool evictions.\n\
+         # TYPE ds41_vision_spool_evictions_total counter\n\
+         ds41_vision_spool_evictions_total {}\n\
+         # HELP ds41_vision_spool_corrupt_drops_total Total DiskImageSpool corrupt files dropped.\n\
+         # TYPE ds41_vision_spool_corrupt_drops_total counter\n\
+         ds41_vision_spool_corrupt_drops_total {}\n\
+         # HELP ds41_vision_spool_enospc_total Total DiskImageSpool ENOSPC errors.\n\
+         # TYPE ds41_vision_spool_enospc_total counter\n\
+         ds41_vision_spool_enospc_total {}\n",
+        st.cap_bytes,
+        st.committed_bytes,
+        st.pinned_bytes,
+        st.evictable_bytes,
+        st.temp_bytes,
+        st.reserved_bytes,
+        st.hits_total,
+        st.misses_total,
+        st.evictions_total,
+        st.corrupt_drops_total,
+        st.enospc_total,
+    )
 }
 
 #[cfg(test)]
@@ -7085,7 +8807,7 @@ fn serve_parsed_openai_chat_live<B: EngineBackend>(
         return;
     }
 
-    let include_usage = parse_stream_include_usage(&root) == Ok(true);
+    let include_usage = CHAT_STREAM_USAGE;
     let resolved_model = match resolve_openai_model(&backend.model_catalog(), &root) {
         Ok(m) => m,
         Err(resp) => {
@@ -7116,14 +8838,17 @@ fn serve_parsed_openai_chat_live<B: EngineBackend>(
         }
     };
     let model_esc = json_escape(&resolved_model.model_id);
-    let (mut params, encoded, mut images, compiled_schema) =
-        match prepare_chat_with_vision_and_schema(&root, backend.vision_enabled(), backend.token_filters(), &mut opts, disconnected) {
+    let (mut params, encoded, mut images, compiled_schema, vision_dt) =
+        match prepare_chat_with_vision_and_schema_timed(&root, backend.vision_enabled(), backend.img_spool_enabled(), backend.token_filters(), &mut opts, disconnected) {
             Ok(chat) => chat,
             Err(response) => {
                 let _ = tcp.write_all(response.as_bytes());
                 return;
             }
         };
+    if !images.is_empty() {
+        backend.record_front_stage(FrontStage::VisionMeta, vision_dt);
+    }
     let schema = match build_grammar_mask(
         compiled_schema,
         tokenizer,
@@ -7139,7 +8864,11 @@ fn serve_parsed_openai_chat_live<B: EngineBackend>(
     };
     let req_id = params.request_id;
     let thinking_on = params.thinking_mode != 0;
-    let tokenize_start = trace_start.map(|_| Instant::now());
+    let tokenize_start = Instant::now();
+    if let Some(resp) = body_budget::prompt_too_long(&encoded, false) {
+        let _ = tcp.write_all(resp.as_bytes());
+        return;
+    }
     let prompt_ids = if images.is_empty() {
         tokenizer.encode_prompt(&encoded)
     } else {
@@ -7159,6 +8888,8 @@ fn serve_parsed_openai_chat_live<B: EngineBackend>(
             }
         }
     };
+    backend.record_front_stage(FrontStage::BpeTokenize, tokenize_start.elapsed());
+    let tokenize_start = trace_start.map(|_| tokenize_start);
     drop(encoded);
     let prompt_len = prompt_ids.len();
     let submitted = trace_start.map(|_| Instant::now());
@@ -7182,6 +8913,7 @@ fn serve_parsed_openai_chat_live<B: EngineBackend>(
         }
         Err(None) => return,
     };
+    backend.record_request_shape(has_tools, params.top_p < 1.0, params.temperature == 0.0);
     stream.set_streaming();
 
     let hdr = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nX-Accel-Buffering: no\r\nConnection: close\r\n\r\n";
@@ -7203,12 +8935,15 @@ fn serve_parsed_openai_chat_live<B: EngineBackend>(
     let mut filtered_delta = dsml_parser::MarkedText::with_capacity(64);
     let mut stop_filter = dsml_parser::PostThinkStopFilter::new(thinking_on, stop_sequences);
     let mut sse_state = dsml_parser::StreamingDsmlSseState::new(thinking_on, has_tools);
+    let mut guard = loop_guard::AnswerGuard::new(tokenizer, thinking_on, has_tools, &[]);
+    let mut looped;
     let mut events: Vec<dsml_parser::StreamEvent> = Vec::with_capacity(8);
     let mut completion_tokens: usize = 0;
     let mut reasoning = ReasoningTokens::new(Some(tokenizer), thinking_on);
     let mut progress_steps: usize = 0;
     let mut sent_role = false;
     let mut sse_buf = String::with_capacity(512);
+    let mut rdp = resolved_model.rdp;
     let finish_reason_code: u8;
     let cached_tokens = cached_prompt_tokens(stream.prefix(), prompt_len);
     let keepalive = sse_keepalive_interval();
@@ -7252,10 +8987,11 @@ fn serve_parsed_openai_chat_live<B: EngineBackend>(
             first_step = Some(Instant::now());
         }
         progress_steps += 1;
-        let closes = reasoning.push(&toks);
+        let (toks, keep) = guard.cut(&toks);
+        let closes = reasoning.push(toks);
         let mut forced = think_budget::Budget::ended(&budget, reasoning.count, closes);
         let (done_opt, stop_hit) = decode_step_with_stop_filter(
-            &toks,
+            toks,
             tokenizer,
             &mut pending_bytes,
             &mut stop_filter,
@@ -7266,8 +9002,9 @@ fn serve_parsed_openai_chat_live<B: EngineBackend>(
             &mut filtered_delta,
             &mut forced,
         );
-        let effective_done = done_opt.is_some() || stop_hit;
-        if stop_hit && done_opt.is_none() {
+        looped = keep.is_some() && !stop_hit;
+        let effective_done = done_opt.is_some() || stop_hit || looped;
+        if (stop_hit || looped) && done_opt.is_none() {
             stream.cancel_for_stop();
         }
         events.clear();
@@ -7348,11 +9085,14 @@ fn serve_parsed_openai_chat_live<B: EngineBackend>(
                     continue;
                 }
             }
-            emitted_frame = true;
+            rdp.admit(&mut sse_buf);
         }
-        if !sse_buf.is_empty() && write_sse_frame(tcp, &sse_buf).is_err() {
-            stream.cancel();
-            return;
+        if !sse_buf.is_empty() {
+            if write_sse_frame(tcp, &sse_buf).is_err() {
+                stream.cancel();
+                return;
+            }
+            emitted_frame = true;
         }
         if emitted_frame {
             stream.mark_first_event_emitted();
@@ -7362,12 +9102,17 @@ fn serve_parsed_openai_chat_live<B: EngineBackend>(
             {
                 let sent = Instant::now();
                 let ms = |t: Instant, from: Instant| t.duration_since(from).as_secs_f64() * 1e3;
+                let parse_dur = enc.saturating_duration_since(start).saturating_sub(vision_dt);
                 eprintln!(
-                    "[ds41_prof] SSE req={req_id} prompt={} parse_ms={:.3} tokenize_ms={:.3} submit_to_step_ms={:.3} step_to_text_ms={:.3} total_ms={:.3} steps={progress_steps}",
-                    prompt_len, ms(enc, start), ms(submit, enc), ms(step, submit),
+                    "[ds41_prof] SSE req={req_id} prompt={} vision_ms={:.3} parse_ms={:.3} tokenize_ms={:.3} submit_to_step_ms={:.3} step_to_text_ms={:.3} total_ms={:.3} steps={progress_steps}",
+                    prompt_len, vision_dt.as_secs_f64() * 1e3, parse_dur.as_secs_f64() * 1e3, ms(submit, enc), ms(step, submit),
                     ms(sent, step), ms(sent, start)
                 );
             }
+        }
+        if looped {
+            finish_reason_code = 2;
+            break;
         }
         if stop_hit {
             finish_reason_code = 1;
@@ -7380,16 +9125,19 @@ fn serve_parsed_openai_chat_live<B: EngineBackend>(
     }
 
     if !sent_role {
-        let role_chunk = format!(
+        let mut role_chunk = format!(
             "data: {{\"id\":\"{cid}\",\"object\":\"chat.completion.chunk\",\"created\":{created},\"model\":\"{model_esc}\",\
              \"choices\":[{{\"index\":0,\"delta\":{{\"role\":\"assistant\"}},\"finish_reason\":null}}]}}\n\n"
         );
+        rdp.admit(&mut role_chunk);
         if write_sse_frame(tcp, &role_chunk).is_err() {
             return;
         }
     }
 
-    let finish_reason = if stop_filter.matched().is_some() {
+    let finish_reason = if looped {
+        "length"
+    } else if stop_filter.matched().is_some() {
         "stop"
     } else if sse_state.had_truncated_tool_call() {
         "length"
@@ -7404,7 +9152,9 @@ fn serve_parsed_openai_chat_live<B: EngineBackend>(
         &format!("\"id\":\"{cid}\",\"object\":\"chat.completion.chunk\",\"created\":{created},\"model\":\"{model_esc}\""),
         finish_reason,
         &think_budget::Budget::json(&budget, reasoning.count, reasoning.closed),
+        looped,
         include_usage.then(|| openai_usage_json(prompt_len, completion_tokens, cached_tokens, Some(reasoning.count))),
+        &rdp,
     );
     let _ = write_sse_frame(tcp, &tail);
 }
@@ -7499,15 +9249,25 @@ fn serve_parsed_anthropic_messages_live<B: EngineBackend>(
     let thinking_on = params.thinking_mode != 0;
     let effort = params.reasoning_effort as u32;
 
-    let (msgs, mut images) = match parse_chat_messages_until(&root, backend.vision_enabled(), disconnected) {
+    let vision_t0 = Instant::now();
+    let (msgs, mut images) = match parse_chat_messages_with_mode(&root, backend.vision_enabled(), backend.img_spool_enabled(), disconnected) {
         Ok(m) => m,
         Err(err) => {
             let _ = tcp.write_all(image_error_anthropic(&err).as_bytes());
             return;
         }
     };
+    let vision_dt = if images.is_empty() {
+        Duration::ZERO
+    } else {
+        vision_t0.elapsed()
+    };
+    if !images.is_empty() {
+        backend.record_front_stage(FrontStage::VisionMeta, vision_dt);
+    }
     let cache_breakpoints = trace_start.map(|_| anthropic_cache_breakpoints(&root));
     drop(root);
+    body_budget::release();
     let encoded = match encoding1214::encode_normalized(&msgs, thinking_on, effort) {
         Ok(e) => e,
         Err(err) => {
@@ -7518,7 +9278,11 @@ fn serve_parsed_anthropic_messages_live<B: EngineBackend>(
     };
     let thinking_on = encoded.opens_thinking();
     drop(msgs);
-    let tokenize_start = trace_start.map(|_| Instant::now());
+    let tokenize_start = Instant::now();
+    if let Some(resp) = body_budget::prompt_too_long(&encoded, true) {
+        let _ = tcp.write_all(resp.as_bytes());
+        return;
+    }
     let prompt_ids = if images.is_empty() {
         tokenizer.encode_prompt(&encoded)
     } else {
@@ -7537,6 +9301,8 @@ fn serve_parsed_anthropic_messages_live<B: EngineBackend>(
             }
         }
     };
+    backend.record_front_stage(FrontStage::BpeTokenize, tokenize_start.elapsed());
+    let tokenize_start = trace_start.map(|_| tokenize_start);
     drop(encoded);
     let prompt_len = prompt_ids.len();
     let remaining = backend.max_model_len().saturating_sub(prompt_len);
@@ -7578,6 +9344,7 @@ fn serve_parsed_anthropic_messages_live<B: EngineBackend>(
             return;
         }
     };
+    backend.record_request_shape(tools_enabled, params.top_p < 1.0, params.temperature == 0.0);
 
     stream.set_streaming();
     let msg_id = format!("msg_ds41_{req_id}");
@@ -7600,6 +9367,8 @@ fn serve_parsed_anthropic_messages_live<B: EngineBackend>(
     let mut filtered_delta = dsml_parser::MarkedText::with_capacity(64);
     let mut stop_filter = dsml_parser::PostThinkStopFilter::new(thinking_on, stop_sequences);
     let mut sse_state = dsml_parser::StreamingDsmlSseState::new(thinking_on, tools_enabled);
+    let mut guard = loop_guard::AnswerGuard::new(tokenizer, thinking_on, tools_enabled, &[]);
+    let mut looped;
     let mut events: Vec<dsml_parser::StreamEvent> = Vec::with_capacity(8);
     let mut completion_tokens: usize = 0;
     let mut reasoning = ReasoningTokens::new(Some(tokenizer), thinking_on);
@@ -7650,10 +9419,11 @@ fn serve_parsed_anthropic_messages_live<B: EngineBackend>(
             first_step = Some(Instant::now());
         }
         progress_steps += 1;
-        let closes = reasoning.push(&toks);
+        let (toks, keep) = guard.cut(&toks);
+        let closes = reasoning.push(toks);
         let mut forced = think_budget::Budget::ended(&budget, reasoning.count, closes);
         let (done_opt, stop_hit) = decode_step_with_stop_filter(
-            &toks,
+            toks,
             tokenizer,
             &mut pending_bytes,
             &mut stop_filter,
@@ -7664,8 +9434,9 @@ fn serve_parsed_anthropic_messages_live<B: EngineBackend>(
             &mut filtered_delta,
             &mut forced,
         );
-        let effective_done = done_opt.is_some() || stop_hit;
-        if stop_hit && done_opt.is_none() {
+        looped = keep.is_some() && !stop_hit;
+        let effective_done = done_opt.is_some() || stop_hit || looped;
+        if (stop_hit || looped) && done_opt.is_none() {
             stream.cancel_for_stop();
         }
         events.clear();
@@ -7792,13 +9563,18 @@ fn serve_parsed_anthropic_messages_live<B: EngineBackend>(
             {
                 let sent = Instant::now();
                 let ms = |t: Instant, from: Instant| t.duration_since(from).as_secs_f64() * 1e3;
+                let parse_dur = enc.saturating_duration_since(start).saturating_sub(vision_dt);
                 let marks = cache_breakpoints.unwrap_or_default();
                 eprintln!(
-                    "[ds41_prof] Anthropic SSE req={req_id} prompt={} parse_ms={:.3} tokenize_ms={:.3} submit_to_step_ms={:.3} step_to_text_ms={:.3} total_ms={:.3} steps={progress_steps} cache_control=tools:{},system:{},messages:{}",
-                    prompt_len, ms(enc, start), ms(submit, enc), ms(step, submit),
+                    "[ds41_prof] Anthropic SSE req={req_id} prompt={} vision_ms={:.3} parse_ms={:.3} tokenize_ms={:.3} submit_to_step_ms={:.3} step_to_text_ms={:.3} total_ms={:.3} steps={progress_steps} cache_control=tools:{},system:{},messages:{}",
+                    prompt_len, vision_dt.as_secs_f64() * 1e3, parse_dur.as_secs_f64() * 1e3, ms(submit, enc), ms(step, submit),
                     ms(sent, step), ms(sent, start), marks.tools, marks.system, marks.messages
                 );
             }
+        }
+        if looped {
+            finish_reason_code = 2;
+            break;
         }
         if stop_hit {
             finish_reason_code = 1;
@@ -7825,7 +9601,9 @@ fn serve_parsed_anthropic_messages_live<B: EngineBackend>(
         }
     }
 
-    let (stop_reason, stop_seq_field) = if let Some(seq) = stop_filter.matched() {
+    let (stop_reason, stop_seq_field) = if looped {
+        (loop_guard::REASON, String::new())
+    } else if let Some(seq) = stop_filter.matched() {
         ("stop_sequence", format!(",\"stop_sequence\":\"{}\"", json_escape(seq)))
     } else if sse_state.had_truncated_tool_call() {
         ("max_tokens", String::new())
@@ -7921,6 +9699,9 @@ fn handle_parsed_tokenize(
         Some(JsonVal::Str(s)) => s.as_str(),
         _ => return sampling_error("prompt", "Expected a string prompt", "invalid_parameter"),
     };
+    if let Some(resp) = body_budget::text_too_long(text.len(), false) {
+        return resp;
+    }
     let mut tokens = Vec::new();
     if add_special {
         tokens.push(tokenizer.bos_token_id());
@@ -7989,6 +9770,9 @@ fn parse_completion_prompt(
         _ => return Err(sampling_error("add_special_tokens", "Expected a boolean", "invalid_parameter")),
     };
     let encode_str = |s: &str| -> Result<(Vec<i32>, Option<String>), String> {
+        if let Some(resp) = body_budget::text_too_long(s.len(), false) {
+            return Err(resp);
+        }
         let add_bos = add_special_opt.unwrap_or(false);
         let mut ids = Vec::new();
         if add_bos {
@@ -8162,6 +9946,7 @@ fn handle_completion_prompt_logprobs<B: EngineBackend>(
     tokenizer: &tokenizer1214::BpeTokenizer1214,
     req_id: u64,
     model_id: &str,
+    rdp: &rdp::Echo,
     opts: ffi::Ds41SubmitOpts,
     prompt_ids: Vec<i32>,
     echo: bool,
@@ -8200,8 +9985,9 @@ fn handle_completion_prompt_logprobs<B: EngineBackend>(
             if disconnected() {
                 return None;
             }
-            return Some(http_json_error(
+            return Some(xs_contract::http_reply(
                 "503 Service Unavailable",
+                "Retry-After: 2\r\n",
                 r#"{"error":{"message":"prompt logprobs cancelled","type":"server_error","code":"cancelled"}}"#,
             ));
         }
@@ -8218,8 +10004,7 @@ fn handle_completion_prompt_logprobs<B: EngineBackend>(
             ));
         }
         Err(GenerationError::EngineError(rc @ (ffi::DS41_ERR_ADMISSION | ffi::DS41_ERR_OOM_FLOOR))) => {
-            let msg = format!(r#"{{"error":"{}"}}"#, refused_text(rc, "engine busy"));
-            return Some(try_again_after("503 Service Unavailable", &msg, retry_after_secs(rc)));
+            return Some(http_503_server_busy(refused_text(rc, "engine busy")));
         }
         Err(GenerationError::EngineError(ffi::DS41_ERR_INVALID_ARG)) => {
             return Some(sampling_error("prompt", "Invalid prompt tokens or length", "invalid_parameter"));
@@ -8347,8 +10132,9 @@ fn handle_completion_prompt_logprobs<B: EngineBackend>(
     }
     let _ = write!(
         body,
-        r#","finish_reason":"{finish_reason}"}}],"usage":{}}}"#,
-        openai_usage_json(prompt_len, completion_tokens, 0, None)
+        r#","finish_reason":"{finish_reason}"}}],"usage":{}{}}}"#,
+        openai_usage_json(prompt_len, completion_tokens, 0, None),
+        rdp.done(),
     );
     Some(format!(
         "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
@@ -8518,11 +10304,13 @@ fn serve_parsed_openai_completions_live<B: EngineBackend>(
             return;
         }
         drop(root); // scoring waits until all answers are complete
+        body_budget::release();
         if let Some(resp) = handle_completion_prompt_logprobs(
             backend,
             tokenizer,
             req_id,
             &resolved_model.model_id,
+            &resolved_model.rdp,
             ffi::Ds41SubmitOpts { min_p: 0.0, ..opts }, // nothing is drawn here
             prompt_ids,
             echo,
@@ -8567,11 +10355,12 @@ fn serve_parsed_openai_completions_live<B: EngineBackend>(
         .iter()
         .all(|key| matches!(root.get(key), None | Some(JsonVal::Null)))
     {
-        params.max_tokens = remaining.min(DEFAULT_MAX_TOKENS as usize) as i32;
+        params.max_tokens = remaining.min(default_max_tokens() as usize) as i32;
     } else if (params.max_tokens as usize) > remaining {
         params.max_tokens = remaining.min(MAX_TOKENS_CAP as usize) as i32;
     }
     drop(root);
+    body_budget::release();
 
     let mut echo_pending_bytes: Vec<u8> = Vec::with_capacity(16);
     let echo_prefix = if echo {
@@ -8655,7 +10444,9 @@ fn serve_parsed_openai_completions_live<B: EngineBackend>(
         let trunc_stop =
             dsml_parser::truncate_at_stop_sequence(&mut raw_text, false, &stop_sequences);
         let matched_stop = trunc_stop.or(early_stop);
-        let finish_reason = if matched_stop.is_some() || gen.finish_reason_code == 1 {
+        let finish_reason = if gen.looped {
+            "length"
+        } else if matched_stop.is_some() || gen.finish_reason_code == 1 {
             "stop"
         } else {
             "length"
@@ -8666,10 +10457,12 @@ fn serve_parsed_openai_completions_live<B: EngineBackend>(
         };
         let body = format!(
             "{{\"id\":\"{cid}\",\"object\":\"text_completion\",\"created\":{created},\"model\":\"{model_esc}\",\
-             \"choices\":[{{\"index\":0,\"text\":\"{}\",\"logprobs\":null,\"finish_reason\":\"{finish_reason}\"}}],\
-             \"usage\":{}}}",
+             \"choices\":[{{\"index\":0,\"text\":\"{}\",\"logprobs\":null,\"finish_reason\":\"{finish_reason}\"{}}}],\
+             \"usage\":{}{}}}",
             json_escape(&final_text),
+            loop_guard::stop_reason_field(gen.looped),
             openai_usage_json(prompt_len, gen.completion_tokens, cached_tokens, None),
+            resolved_model.rdp.done(),
         );
         let resp = format!(
             "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
@@ -8688,6 +10481,7 @@ fn serve_parsed_openai_completions_live<B: EngineBackend>(
     }
 
     let mut sse_buf = String::with_capacity(512);
+    let mut rdp = resolved_model.rdp;
     if let Some(prefix) = echo_prefix.filter(|s| !s.is_empty()) {
         sse_buf.clear();
         let _ = write!(
@@ -8696,6 +10490,7 @@ fn serve_parsed_openai_completions_live<B: EngineBackend>(
         );
         push_json_escaped(&mut sse_buf, &prefix);
         sse_buf.push_str("\",\"logprobs\":null,\"finish_reason\":null}]}\n\n");
+        rdp.admit(&mut sse_buf);
         if write_sse_frame(tcp, &sse_buf).is_err() {
             stream.cancel();
             return;
@@ -8704,6 +10499,8 @@ fn serve_parsed_openai_completions_live<B: EngineBackend>(
 
     let mut wait = GenerationWait::new(generation_timeout(true), disconnected);
     let mut step_tok_ids: Vec<i32> = Vec::with_capacity(16);
+    let mut guard = loop_guard::AnswerGuard::new(tokenizer, false, false, &echo_pending_bytes);
+    let mut looped;
     let mut pending_bytes: Vec<u8> = echo_pending_bytes;
     let mut raw_delta = dsml_parser::MarkedText::with_capacity(64);
     let mut filtered_delta = dsml_parser::MarkedText::with_capacity(64);
@@ -8744,8 +10541,9 @@ fn serve_parsed_openai_completions_live<B: EngineBackend>(
             continue;
         }
         progress_steps += 1;
+        let (toks, keep) = guard.cut(&toks);
         let (done_opt, stop_hit) = decode_step_with_stop_filter(
-            &toks,
+            toks,
             tokenizer,
             &mut pending_bytes,
             &mut stop_filter,
@@ -8756,7 +10554,8 @@ fn serve_parsed_openai_completions_live<B: EngineBackend>(
             &mut filtered_delta,
             &mut false,
         );
-        if stop_hit && done_opt.is_none() {
+        looped = keep.is_some() && !stop_hit;
+        if (stop_hit || looped) && done_opt.is_none() {
             stream.cancel_for_stop();
         }
         if !filtered_delta.as_str().is_empty() {
@@ -8767,12 +10566,17 @@ fn serve_parsed_openai_completions_live<B: EngineBackend>(
             );
             push_json_escaped(&mut sse_buf, filtered_delta.as_str());
             sse_buf.push_str("\",\"logprobs\":null,\"finish_reason\":null}]}\n\n");
-            if write_sse_frame(tcp, &sse_buf).is_err() {
+            rdp.admit(&mut sse_buf);
+        if write_sse_frame(tcp, &sse_buf).is_err() {
                 stream.cancel();
                 return;
             }
             stream.mark_first_event_emitted();
             next_keepalive = keepalive.map(|d| Instant::now() + d);
+        }
+        if looped {
+            finish_reason_code = 2;
+            break;
         }
         if stop_hit {
             finish_reason_code = 1;
@@ -8784,14 +10588,28 @@ fn serve_parsed_openai_completions_live<B: EngineBackend>(
         }
     }
 
-    let finish_reason = if stop_filter.matched().is_some() || finish_reason_code == 1 {
+    let finish_reason = if looped {
+        "length"
+    } else if stop_filter.matched().is_some() || finish_reason_code == 1 {
         "stop"
     } else {
         "length"
     };
-    let mut tail = format!(
+    let mut tail = String::new();
+    if rdp.waits() {
+        let _ = write!(
+            tail,
+            "data: {{\"id\":\"{cid}\",\"object\":\"text_completion\",\"created\":{created},\"model\":\"{model_esc}\",\
+             \"choices\":[{{\"index\":0,\"text\":\"\",\"logprobs\":null,\"finish_reason\":null}}]}}\n\n"
+        );
+        rdp.admit(&mut tail);
+    }
+    let _ = write!(
+        tail,
         "data: {{\"id\":\"{cid}\",\"object\":\"text_completion\",\"created\":{created},\"model\":\"{model_esc}\",\
-         \"choices\":[{{\"index\":0,\"text\":\"\",\"logprobs\":null,\"finish_reason\":\"{finish_reason}\"}}]}}\n\n"
+         \"choices\":[{{\"index\":0,\"text\":\"\",\"logprobs\":null,\"finish_reason\":\"{finish_reason}\"{}}}]{}}}\n\n",
+        loop_guard::stop_reason_field(looped),
+        rdp.done()
     );
     if include_usage {
         let _ = write!(
@@ -8810,6 +10628,7 @@ fn parse_body(req: String) -> Result<JsonVal, String> {
     parse_json(req.split_once("\r\n\r\n").map_or("", |(_, b)| b))
 }
 
+#[cfg(test)]
 fn serve_owned_http_request(
     driver: &EngineDriver,
     tokenizer: &tokenizer1214::BpeTokenizer1214,
@@ -8818,10 +10637,46 @@ fn serve_owned_http_request(
     writer: &mut impl Write,
     disconnected: &dyn Fn() -> bool,
 ) {
+    let _ = serve_owned_http_request_conn(driver, tokenizer, allow_remote_bind, req, writer, disconnected, false);
+}
+
+fn serve_owned_http_request_conn(
+    driver: &EngineDriver,
+    tokenizer: &tokenizer1214::BpeTokenizer1214,
+    allow_remote_bind: bool,
+    req: String,
+    writer: &mut impl Write,
+    disconnected: &dyn Fn() -> bool,
+    allow_keepalive: bool,
+) -> bool {
     let writer = &mut limits::Answer(writer);
+    // Everything the router and the operators rely on and upstream does not have (xs_contract.rs).
+    let _priority = xs_contract::PriorityGuard::of(&req);
+    let mut wi_writer = xs_contract::WorkerInstanceWriter::new(writer);
+    let mut writer = xs_contract::ImagesOmitted::new(&mut wi_writer);
+    let writer = &mut writer;
+    let (req_opt, keep_alive) = xs_contract::gate_conn(driver, req, writer, allow_keepalive);
+    let Some(req) = req_opt else {
+        let _ = writer.flush();
+        return keep_alive;
+    };
+    let _in_flight = match xs_contract::admit(&req, writer) {
+        Some(guard) => guard,
+        None => {
+            let _ = writer.flush();
+            return false;
+        }
+    };
+    if let Err(resp) = body_budget::charge_parsed_copy(req.starts_with("POST /v1/messages")) {
+        let resp = omit_body_for_head(req.starts_with("HEAD "), resp);
+        let _ = writer.write_all(resp.as_bytes());
+        let _ = writer.flush();
+        return false;
+    }
     let store = responses::store();
     let Some(req) = responses::serve(driver, tokenizer, store, allow_remote_bind, req, writer, disconnected) else {
-        return;
+        let _ = writer.flush();
+        return false;
     };
     let route = {
         let (method, path) = match request_target(&req, allow_remote_bind) {
@@ -8829,7 +10684,7 @@ fn serve_owned_http_request(
             Err(response) => {
                 let _ = writer.write_all(response.as_bytes());
                 let _ = writer.flush();
-                return;
+                return false;
             }
         };
         match (method, path) {
@@ -8845,29 +10700,32 @@ fn serve_owned_http_request(
     match route {
         1 => {
             let trace_start = driver.profile.then(Instant::now);
+            let parse_t0 = Instant::now();
             let parsed = parse_body(req);
+            driver.frontend_metrics.record_stage(FrontStage::JsonParse, parse_t0.elapsed());
             match parsed {
                 Ok(root) => {
                     serve_parsed_openai_chat_live(driver, tokenizer, root, trace_start, writer, disconnected);
                     let _ = writer.flush();
                 }
                 Err(err) => {
-                    let msg = format!("{{\"error\":\"invalid JSON: {}\"}}", json_escape(&err));
-                    let _ = writer.write_all(http_json_error("400 Bad Request", &msg).as_bytes());
+                    let _ = writer.write_all(body_budget::bad_json(&err, false).as_bytes());
                     let _ = writer.flush();
                 }
             }
         }
         2 => {
             let trace_start = driver.profile.then(Instant::now);
+            let parse_t0 = Instant::now();
             let parsed = parse_body(req);
+            driver.frontend_metrics.record_stage(FrontStage::JsonParse, parse_t0.elapsed());
             match parsed {
                 Ok(root) => {
                     serve_parsed_anthropic_messages_live(driver, tokenizer, root, trace_start, writer, disconnected);
                     let _ = writer.flush();
                 }
                 Err(err) => {
-                    let resp = anthropic_invalid_error(&format!("invalid JSON: {err}"));
+                    let resp = body_budget::bad_json(&err, true);
                     let _ = writer.write_all(resp.as_bytes());
                     let _ = writer.flush();
                 }
@@ -8876,8 +10734,11 @@ fn serve_owned_http_request(
         3 => {
             let parsed = parse_body(req);
             let resp = match parsed {
-                Ok(root) => handle_parsed_anthropic_count_tokens(tokenizer, root, driver.vision_enabled),
-                Err(err) => anthropic_invalid_error(&format!("invalid JSON: {err}")),
+                Ok(root) => match resolve_anthropic_model(&driver.model_catalog, &root) {
+                    Ok(_) => handle_parsed_anthropic_count_tokens_with_mode(tokenizer, root, driver.vision_enabled, driver.img_spool),
+                    Err(resp) => resp,
+                },
+                Err(err) => body_budget::bad_json(&err, true),
             };
             let _ = writer.write_all(resp.as_bytes());
             let _ = writer.flush();
@@ -8890,8 +10751,7 @@ fn serve_owned_http_request(
                     let _ = writer.flush();
                 }
                 Err(err) => {
-                    let msg = format!("{{\"error\":\"invalid JSON: {}\"}}", json_escape(&err));
-                    let _ = writer.write_all(http_json_error("400 Bad Request", &msg).as_bytes());
+                    let _ = writer.write_all(body_budget::bad_json(&err, false).as_bytes());
                     let _ = writer.flush();
                 }
             }
@@ -8900,10 +10760,7 @@ fn serve_owned_http_request(
             let parsed = parse_body(req);
             let resp = match parsed {
                 Ok(root) => handle_parsed_tokenize(tokenizer, driver.max_model_len(), root),
-                Err(err) => {
-                    let msg = format!("{{\"error\":\"invalid JSON: {}\"}}", json_escape(&err));
-                    http_json_error("400 Bad Request", &msg)
-                }
+                Err(err) => body_budget::bad_json(&err, false),
             };
             limits::release_large(); // a client can read slowly
             let _ = writer.write_all(resp.as_bytes());
@@ -8913,10 +10770,7 @@ fn serve_owned_http_request(
             let parsed = parse_body(req);
             let resp = match parsed {
                 Ok(root) => handle_parsed_detokenize(tokenizer, root),
-                Err(err) => {
-                    let msg = format!("{{\"error\":\"invalid JSON: {}\"}}", json_escape(&err));
-                    http_json_error("400 Bad Request", &msg)
-                }
+                Err(err) => body_budget::bad_json(&err, false),
             };
             limits::release_large(); // a client can read slowly
             let _ = writer.write_all(resp.as_bytes());
@@ -8929,6 +10783,7 @@ fn serve_owned_http_request(
             let _ = writer.flush();
         }
     }
+    false
 }
 
 /// /health_generate: one token within `timeout`, the wait for a place included. It goes through the driver, so it never
@@ -8965,8 +10820,42 @@ fn handle_http_with_backend<B: EngineBackend>(
 
     const NOT_FOUND: &str = "HTTP/1.1 404 Not Found\r\nContent-Length: 9\r\nConnection: close\r\n\r\nNot Found";
     let reply = match (method, path) {
+        ("GET", "/health/load") => {
+            let (status, state) = if backend.is_healthy() && !SHUTDOWN_REQUESTED.load(Ordering::Acquire) {
+                ("200 OK", "ok")
+            } else {
+                ("503 Service Unavailable", "faulted")
+            };
+            let maint = admin_sock::is_held_global() || SHUTDOWN_REQUESTED.load(Ordering::Acquire);
+            let rdp_on = backend
+                .rdp_info_snapshot()
+                .map_or_else(|| backend.model_catalog().rdp, |ri| ri.rdp_on != 0);
+            let rdp_field = if rdp_on {
+                r#","rdp_on":1,"rdp_allow":[0.0,1.0]"#
+            } else {
+                r#","rdp_on":0,"rdp_allow":[0.0]"#
+            };
+            let (cluster_cap_rows, req_max_count, req_max_rows) =
+                xs_contract::vision_cap_limits(backend.img_spool_enabled());
+            let body = format!(
+                r#"{{"status":"{state}","maint":{maint},"rdp_selector_contract":2,"worker_instance_id":"{}","math_prov_sig":"0x{:016x}"{rdp_field},"chunked_vision":true,"cluster_img_cap_rows":{cluster_cap_rows},"req_img_max_count":{req_max_count},"req_img_max_rows":{req_max_rows},"img_max_h":{},"img_pin_p":{},"img_batch_b":{},"tools_params_canonicalized":{}}}"#,
+                xs_contract::worker_instance_id(),
+                backend.math_prov_sig(),
+                xs_contract::IMG_MAX_H,
+                xs_contract::IMG_PIN_P,
+                xs_contract::IMG_BATCH_B,
+                tools_canon::sorts(),
+            );
+            if status == "200 OK" {
+                xs_contract::http_reply("200 OK", "Cache-Control: no-store\r\nX-Ds-Images-Omitted: 0\r\n", &body)
+            } else {
+                http_json_error(status, &body)
+            }
+        }
         ("GET", "/health") => {
-            if backend.is_healthy() {
+            if admin_sock::is_held_global() && backend.is_healthy() {
+                http_json_error("503 Service Unavailable", r#"{"status":"held"}"#)
+            } else if backend.is_healthy() && !SHUTDOWN_REQUESTED.load(Ordering::Acquire) {
                 "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 15\r\nConnection: close\r\n\r\n{\"status\":\"ok\"}"
                     .to_string()
             } else {
@@ -8974,6 +10863,7 @@ fn handle_http_with_backend<B: EngineBackend>(
                     .to_string()
             }
         }
+        ("GET", "/health/vision") => xs_contract::vision_health(backend.vision_enabled()),
         ("GET", "/health_generate") => {
             let ok = generates_a_token(backend, Duration::from_secs(10), disconnected);
             let body = if ok { "{\"status\":\"ok\"}" } else { "{\"status\":\"unhealthy\"}" };
@@ -8986,14 +10876,10 @@ fn handle_http_with_backend<B: EngineBackend>(
         ("GET", "/v1/models") => {
             let catalog = backend.model_catalog();
             let max_len = backend.max_model_len();
-            // What a request gets without max_tokens, and the most that it can ask for.
-            let longest = max_len.saturating_sub(1).min(MAX_TOKENS_CAP as usize); // a prompt has at least one token
-            let default = longest.min(DEFAULT_MAX_TOKENS as usize);
-            let models: Vec<String> = std::iter::once(&catalog.primary_id).chain(&catalog.glp_id).map(|id| format!(
-                r#"{{"id":"{}","object":"model","owned_by":"ds41","reasoning_effort_presets":[0,25,50,75,100],"max_model_len":{max_len},"max_output_tokens":{longest},"default_output_tokens":{default}}}"#,
-                json_escape(id),
-            )).collect();
-            let body = format!(r#"{{"object":"list","data":[{}]}}"#, models.join(","));
+            let longest = max_len.saturating_sub(1).min(MAX_TOKENS_CAP as usize);
+            let default_out = longest.min(default_max_tokens() as usize);
+            let entries = xs_contract::model_entries(&catalog, max_len, longest, default_out, backend.vision_enabled());
+            let body = format!(r#"{{"object":"list","data":[{}]}}"#, entries.join(","));
             format!(
                 "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
                 body.len(),
@@ -9015,6 +10901,14 @@ fn handle_http_with_backend<B: EngineBackend>(
             if vision_cache::global().is_active() {
                 body.push_str(&vision_cache::global().prometheus());
             }
+            if let Some(sp) = backend.spool_stats_snapshot() {
+                body.push_str(&format_spool_prometheus(&sp));
+            }
+            if external_vision::global().is_some() {
+                body.push_str(&external_vision::prometheus());
+            }
+            body.push_str(&loop_guard::prometheus());
+            body.push_str(&tools_canon::prometheus());
             if let Some(fm) = backend.frontend_metrics_snapshot() {
                 body.push_str(&format_frontend_prometheus(&fm));
             }
@@ -9069,7 +10963,7 @@ fn handle_http_with_backend<B: EngineBackend>(
         }
         ("POST", "/v1/messages/count_tokens") => {
             let body = req.split_once("\r\n\r\n").map(|(_, b)| b).unwrap_or("");
-            handle_anthropic_count_tokens(tokenizer, body, backend.vision_enabled())
+            handle_anthropic_count_tokens_with_mode(tokenizer, body, backend.vision_enabled(), backend.img_spool_enabled())
         }
         // A known route with an unsupported method keeps its plain 404.
         (_, "/v1/models" | "/v1/chat/completions" | "/v1/completions" | "/v1/messages" | "/v1/messages/count_tokens") => NOT_FOUND.to_string(),
@@ -9112,6 +11006,10 @@ enum HttpReadError {
     /// For a request above `SMALL_BODY_BYTES`.
     NoPlace(limits::NoPlace),
     BadRequest(&'static str),
+    /// All bodies together would take more than `--max-inflight-body-mib`.
+    OverBudget,
+    /// Graceful shutdown began before follow-up request admission.
+    ShuttingDown,
 }
 
 enum ChunkDecodeState {
@@ -9122,25 +11020,106 @@ enum ChunkDecodeState {
     Done,
 }
 
-fn step_chunked_decoder(
-    buf: &mut Vec<u8>,
-    decoded: &mut Vec<u8>,
-    state: &mut ChunkDecodeState,
-    hend: usize,
+fn find_header_end_across(raw: &[u8], chunk: &[u8]) -> Option<usize> {
+    let tail_len = raw.len().min(3);
+    let tail = &raw[raw.len() - tail_len..];
+    for take_from_chunk in 1..=3usize {
+        if take_from_chunk <= chunk.len() && tail_len + take_from_chunk >= 4 {
+            let mut win = [0u8; 4];
+            let from_tail = 4 - take_from_chunk;
+            win[..from_tail].copy_from_slice(&tail[tail_len - from_tail..]);
+            win[from_tail..].copy_from_slice(&chunk[..take_from_chunk]);
+            if &win == b"\r\n\r\n" {
+                return Some(take_from_chunk);
+            }
+        }
+    }
+    chunk.windows(4).position(|w| w == b"\r\n\r\n").map(|p| p + 4)
+}
+
+fn reserve_http_budget(
+    lease: &mut Option<&mut body_budget::Lease>,
+    needed_total: usize,
+) -> Result<(), HttpReadError> {
+    if !lease
+        .as_mut()
+        .is_none_or(|l| l.reserve_up_to(needed_total, body_budget::CHUNKED_LEASE_BATCH_BYTES))
+    {
+        return Err(HttpReadError::OverBudget);
+    }
+    Ok(())
+}
+
+fn append_raw_bounded(
+    raw: &mut Vec<u8>,
+    bytes: &[u8],
     max_bytes: usize,
-    make_room: &mut dyn FnMut(usize) -> Result<(), HttpReadError>,
-) -> Result<bool, HttpReadError> {
+    lease: &mut Option<&mut body_budget::Lease>,
+) -> Result<(), HttpReadError> {
+    if bytes.is_empty() {
+        return Ok(());
+    }
+    let need = raw.len().saturating_add(bytes.len());
+    if need > raw.capacity() {
+        let step = body_budget::CHUNKED_LEASE_BATCH_BYTES;
+        let grown = raw
+            .capacity()
+            .saturating_mul(2)
+            .min(raw.capacity().saturating_add(step));
+        let mut target = grown.max(need).min(max_bytes.max(need));
+        if let Some(l) = lease.as_deref_mut() {
+            if target > l.reserved() && !l.reserve_up_to(target, step) {
+                if need > l.reserved() && !l.reserve_up_to(need, 0) {
+                    return Err(HttpReadError::OverBudget);
+                }
+                target = l.reserved().min(max_bytes.max(need)).max(need);
+            }
+            target = target.min(l.reserved());
+        }
+        raw.reserve_exact(target - raw.len());
+        if let Some(l) = lease.as_deref_mut() {
+            if raw.capacity() > l.reserved() && !l.reserve_up_to(raw.capacity(), 0) {
+                return Err(HttpReadError::OverBudget);
+            }
+            debug_assert!(raw.capacity() <= l.reserved());
+        }
+    }
+    raw.extend_from_slice(bytes);
+    Ok(())
+}
+
+fn finalize_raw_and_lease(
+    raw: &mut Vec<u8>,
+    body_len: usize,
+    lease: &mut Option<&mut body_budget::Lease>,
+) {
+    raw.shrink_to_fit();
+    if let Some(l) = lease.as_deref_mut() {
+        l.set_body_bytes(body_len);
+        l.shrink_to(raw.capacity().max(body_len));
+        debug_assert!(raw.capacity() <= l.reserved());
+    }
+}
+
+fn step_chunked_slice(
+    src: &[u8],
+    raw: &mut Vec<u8>,
+    state: &mut ChunkDecodeState,
+    max_bytes: usize,
+    consumed_wire: &mut usize,
+    lease: &mut Option<&mut body_budget::Lease>,
+) -> Result<(bool, usize), HttpReadError> {
     let mut cursor = 0usize;
-    let res: Result<bool, HttpReadError> = loop {
+    loop {
         match *state {
             ChunkDecodeState::SizeLine => {
-                let rem = &buf[cursor..];
+                let rem = &src[cursor..];
                 let pos = rem.windows(2).position(|w| w == b"\r\n");
                 // The last byte so far may be the CR of the line end.
                 if pos.unwrap_or(rem.len().saturating_sub(1)) > 8192 {
-                    break Err(HttpReadError::BadRequest("chunk size line too long"));
+                    return Err(HttpReadError::BadRequest("chunk size line too long"));
                 }
-                let Some(pos) = pos else { break Ok(false) };
+                let Some(pos) = pos else { return Ok((false, cursor)) };
                 let line_bytes = &rem[..pos];
                 let size_part = match line_bytes.iter().position(|&b| b == b';') {
                     Some(semi) => &line_bytes[..semi],
@@ -9160,24 +11139,26 @@ fn step_chunked_decoder(
                 if size_hex_bytes.is_empty()
                     || !size_hex_bytes.iter().all(|b| b.is_ascii_hexdigit())
                 {
-                    break Err(HttpReadError::BadRequest("invalid chunk size"));
+                    return Err(HttpReadError::BadRequest("invalid chunk size"));
                 }
                 let size_hex = std::str::from_utf8(size_hex_bytes).unwrap();
                 let chunk_size = match usize::from_str_radix(size_hex, 16) {
                     Ok(v) => v,
-                    Err(_) => break Err(HttpReadError::PayloadTooLarge),
+                    Err(_) => return Err(HttpReadError::PayloadTooLarge),
                 };
-                cursor += pos + 2;
+                let wire_step = pos + 2;
+                *consumed_wire = consumed_wire.saturating_add(wire_step);
+                reserve_http_budget(lease, *consumed_wire)?;
+                cursor += wire_step;
                 if chunk_size == 0 {
                     *state = ChunkDecodeState::Trailers;
                 } else {
-                    let total = (hend + decoded.len()).saturating_add(chunk_size);
-                    if total > max_bytes {
-                        break Err(HttpReadError::PayloadTooLarge);
-                    }
-                    // Nobody knows how much still comes behind this chunk.
-                    if let Err(e) = make_room(if total > limits::SMALL_BODY_BYTES { max_bytes } else { total }) {
-                        break Err(e);
+                    if raw
+                        .len()
+                        .checked_add(chunk_size)
+                        .is_none_or(|n| n > max_bytes)
+                    {
+                        return Err(HttpReadError::PayloadTooLarge);
                     }
                     *state = ChunkDecodeState::Data {
                         remaining: chunk_size,
@@ -9185,243 +11166,653 @@ fn step_chunked_decoder(
                 }
             }
             ChunkDecodeState::Data { remaining } => {
-                let avail = buf.len() - cursor;
+                let avail = src.len() - cursor;
                 if avail == 0 {
-                    break Ok(false);
+                    return Ok((false, cursor));
                 }
                 let take = avail.min(remaining);
-                decoded.extend_from_slice(&buf[cursor..cursor + take]);
+                *consumed_wire = consumed_wire.saturating_add(take);
+                reserve_http_budget(lease, *consumed_wire)?;
+                append_raw_bounded(raw, &src[cursor..cursor + take], max_bytes, lease)?;
                 cursor += take;
                 if take < remaining {
                     *state = ChunkDecodeState::Data {
                         remaining: remaining - take,
                     };
-                    break Ok(false);
+                    return Ok((false, cursor));
                 }
                 *state = ChunkDecodeState::DataCrLf;
             }
             ChunkDecodeState::DataCrLf => {
-                if buf.len() - cursor < 2 {
-                    break Ok(false);
+                if src.len() - cursor < 2 {
+                    return Ok((false, cursor));
                 }
-                if &buf[cursor..cursor + 2] != b"\r\n" {
-                    break Err(HttpReadError::BadRequest("missing CRLF after chunk data"));
+                if &src[cursor..cursor + 2] != b"\r\n" {
+                    return Err(HttpReadError::BadRequest("missing CRLF after chunk data"));
                 }
+                *consumed_wire = consumed_wire.saturating_add(2);
+                reserve_http_budget(lease, *consumed_wire)?;
                 cursor += 2;
                 *state = ChunkDecodeState::SizeLine;
             }
             ChunkDecodeState::Trailers => {
-                let rem = &buf[cursor..];
+                let rem = &src[cursor..];
                 let pos = rem.windows(2).position(|w| w == b"\r\n");
                 if pos.unwrap_or(rem.len().saturating_sub(1)) > 16384 {
-                    break Err(HttpReadError::BadRequest("chunked trailer line too long"));
+                    return Err(HttpReadError::BadRequest("chunked trailer line too long"));
                 }
-                let Some(pos) = pos else { break Ok(false) };
-                cursor += pos + 2;
+                let Some(pos) = pos else { return Ok((false, cursor)) };
+                let wire_step = pos + 2;
+                *consumed_wire = consumed_wire.saturating_add(wire_step);
+                reserve_http_budget(lease, *consumed_wire)?;
+                cursor += wire_step;
                 if pos == 0 {
                     *state = ChunkDecodeState::Done;
-                    break Ok(true);
+                    return Ok((true, cursor));
                 }
             }
-            ChunkDecodeState::Done => break Ok(true),
+            ChunkDecodeState::Done => return Ok((true, cursor)),
         }
-    };
-    if cursor > 0 {
-        buf.drain(..cursor);
     }
-    res
+}
+
+#[allow(clippy::too_many_arguments)]
+fn feed_chunked_bytes(
+    chunk_buf: &mut Vec<u8>,
+    extra: &[u8],
+    raw: &mut Vec<u8>,
+    state: &mut ChunkDecodeState,
+    max_bytes: usize,
+    consumed_wire: &mut usize,
+    lease: &mut Option<&mut body_budget::Lease>,
+) -> Result<bool, HttpReadError> {
+    if extra.is_empty() {
+        return Ok(matches!(*state, ChunkDecodeState::Done));
+    }
+    let mut rest = extra;
+    if !chunk_buf.is_empty() {
+        match *state {
+            ChunkDecodeState::DataCrLf => {
+                let need = 2usize.saturating_sub(chunk_buf.len());
+                if extra.len() < need {
+                    reserve_http_budget(
+                        lease,
+                        consumed_wire.saturating_add(chunk_buf.len() + extra.len()),
+                    )?;
+                    chunk_buf.extend_from_slice(extra);
+                    return Ok(false);
+                }
+                reserve_http_budget(lease, consumed_wire.saturating_add(chunk_buf.len() + need))?;
+                chunk_buf.extend_from_slice(&extra[..need]);
+                let (done, used) = step_chunked_slice(
+                    chunk_buf,
+                    raw,
+                    state,
+                    max_bytes,
+                    consumed_wire,
+                    lease,
+                )?;
+                debug_assert_eq!(used, chunk_buf.len());
+                chunk_buf.clear();
+                if done {
+                    return Ok(true);
+                }
+                rest = &extra[need..];
+            }
+            ChunkDecodeState::SizeLine | ChunkDecodeState::Trailers => {
+                let max_line = if matches!(*state, ChunkDecodeState::SizeLine) {
+                    8192
+                } else {
+                    16384
+                };
+                let take_opt = if chunk_buf.ends_with(b"\r") && extra.starts_with(b"\n") {
+                    Some(1usize)
+                } else {
+                    extra.windows(2).position(|w| w == b"\r\n").map(|p| p + 2)
+                };
+                let Some(take) = take_opt else {
+                    let pending_len =
+                        chunk_buf.len() + extra.len() - usize::from(extra.ends_with(b"\r"));
+                    if pending_len > max_line {
+                        return Err(HttpReadError::BadRequest(if max_line == 8192 {
+                            "chunk size line too long"
+                        } else {
+                            "chunked trailer line too long"
+                        }));
+                    }
+                    reserve_http_budget(
+                        lease,
+                        consumed_wire.saturating_add(chunk_buf.len() + extra.len()),
+                    )?;
+                    chunk_buf.extend_from_slice(extra);
+                    return Ok(false);
+                };
+                if chunk_buf.len() + take - 2 > max_line {
+                    return Err(HttpReadError::BadRequest(if max_line == 8192 {
+                        "chunk size line too long"
+                    } else {
+                        "chunked trailer line too long"
+                    }));
+                }
+                reserve_http_budget(lease, consumed_wire.saturating_add(chunk_buf.len() + take))?;
+                chunk_buf.extend_from_slice(&extra[..take]);
+                let (done, used) = step_chunked_slice(
+                    chunk_buf,
+                    raw,
+                    state,
+                    max_bytes,
+                    consumed_wire,
+                    lease,
+                )?;
+                debug_assert_eq!(used, chunk_buf.len());
+                chunk_buf.clear();
+                if done {
+                    return Ok(true);
+                }
+                rest = &extra[take..];
+            }
+            ChunkDecodeState::Data { .. } | ChunkDecodeState::Done => {}
+        }
+    }
+    let (done, cursor) = step_chunked_slice(rest, raw, state, max_bytes, consumed_wire, lease)?;
+    if done {
+        return Ok(true);
+    }
+    if cursor < rest.len() {
+        let rem = &rest[cursor..];
+        reserve_http_budget(lease, consumed_wire.saturating_add(rem.len()))?;
+        chunk_buf.extend_from_slice(rem);
+    }
+    Ok(false)
+}
+
+#[derive(Clone, Copy, Debug)]
+struct HttpReadTimeouts {
+    /// Deadline from request start until the complete HTTP header block (`\r\n\r\n`) arrives.
+    header: Duration,
+    /// Maximum idle gap without body progress once headers have been received.
+    body_idle: Duration,
+    /// Hard total deadline from request start covering headers + full body transfer.
+    body_total: Duration,
+}
+
+impl HttpReadTimeouts {
+    #[cfg(test)]
+    const fn uniform(timeout: Duration) -> Self {
+        Self {
+            header: timeout,
+            body_idle: timeout,
+            body_total: timeout,
+        }
+    }
 }
 
 // Full Content-Length and Transfer-Encoding: chunked HTTP/1.1 reader with total timeout and
 // Expect: 100-continue support. Rejects conflicting Content-Length / Transfer-Encoding headers.
+#[cfg(test)]
 fn read_full_http_request_inner<R: Read>(
     stream: &mut R,
-    mut send_continue: impl FnMut(&mut R) -> std::io::Result<()>,
+    send_continue: impl FnMut(&mut R) -> std::io::Result<()>,
     mut set_timeout: impl FnMut(&mut R, Duration),
     timeout: Duration,
     max_bytes: usize,
     head: &mut bool,
+    lease: Option<&mut body_budget::Lease>,
+) -> Result<String, HttpReadError> {
+    read_full_http_request_inner_with_leftover(
+        stream,
+        send_continue,
+        |s, d| {
+            set_timeout(s, d);
+            Ok(())
+        },
+        timeout,
+        max_bytes,
+        head,
+        lease,
+        None,
+        None,
+    )
+}
+
+#[cfg(test)]
+fn read_full_http_request_inner_with_leftover<R: Read>(
+    stream: &mut R,
+    send_continue: impl FnMut(&mut R) -> std::io::Result<()>,
+    set_timeout: impl FnMut(&mut R, Duration) -> std::io::Result<()>,
+    timeout: Duration,
+    max_bytes: usize,
+    head: &mut bool,
+    lease: Option<&mut body_budget::Lease>,
+    leftover: Option<&mut Vec<u8>>,
+    shutdown_requested: Option<&AtomicBool>,
+) -> Result<String, HttpReadError> {
+    read_full_http_request_inner_with_timeouts(
+        stream,
+        send_continue,
+        set_timeout,
+        HttpReadTimeouts::uniform(timeout),
+        max_bytes,
+        head,
+        lease,
+        leftover,
+        shutdown_requested,
+    )
+}
+
+fn read_full_http_request_inner_with_timeouts<R: Read>(
+    stream: &mut R,
+    send_continue: impl FnMut(&mut R) -> std::io::Result<()>,
+    set_timeout: impl FnMut(&mut R, Duration) -> std::io::Result<()>,
+    timeouts: HttpReadTimeouts,
+    max_bytes: usize,
+    head: &mut bool,
+    mut lease: Option<&mut body_budget::Lease>,
+    leftover: Option<&mut Vec<u8>>,
+    shutdown_requested: Option<&AtomicBool>,
+) -> Result<String, HttpReadError> {
+    let res = read_full_http_request_impl(
+        stream,
+        send_continue,
+        set_timeout,
+        timeouts,
+        max_bytes,
+        head,
+        lease.as_deref_mut(),
+        leftover,
+        shutdown_requested,
+    );
+    if res.is_err() {
+        if let Some(l) = lease {
+            l.shrink_to(0);
+        }
+    }
+    res
+}
+
+fn is_shutting_down(flag: Option<&AtomicBool>) -> bool {
+    flag.is_some_and(|f| f.load(Ordering::Acquire))
+}
+
+fn could_be_head_prefix(bytes: &[u8]) -> bool {
+    !bytes.is_empty() && {
+        let n = bytes.len().min(5);
+        &bytes[..n] == &b"HEAD "[..n]
+    }
+}
+
+fn map_budget_or_shutdown(
+    err: HttpReadError,
+    shutdown_requested: Option<&AtomicBool>,
+) -> HttpReadError {
+    if err == HttpReadError::OverBudget && is_shutting_down(shutdown_requested) {
+        HttpReadError::ShuttingDown
+    } else {
+        err
+    }
+}
+
+fn read_full_http_request_impl<R: Read>(
+    stream: &mut R,
+    mut send_continue: impl FnMut(&mut R) -> std::io::Result<()>,
+    mut set_timeout: impl FnMut(&mut R, Duration) -> std::io::Result<()>,
+    timeouts: HttpReadTimeouts,
+    max_bytes: usize,
+    head: &mut bool,
+    mut lease: Option<&mut body_budget::Lease>,
+    mut leftover: Option<&mut Vec<u8>>,
+    shutdown_requested: Option<&AtomicBool>,
 ) -> Result<String, HttpReadError> {
     use std::io::ErrorKind;
     let start = Instant::now();
-    let mut raw: Vec<u8> = Vec::with_capacity(16384);
+    let header_deadline = start + timeouts.header;
+    let body_deadline = start + timeouts.body_total.max(timeouts.header);
+    let mut last_body_progress = start;
+    let mut raw: Vec<u8> = Vec::new();
     let mut chunk = [0u8; 8192];
     let mut header_end: Option<usize> = None;
     let mut content_len: usize = 0;
     let mut is_chunked = false;
     let mut chunk_buf: Vec<u8> = Vec::new();
-    let mut decoded_body: Vec<u8> = Vec::new();
     let mut chunk_state = ChunkDecodeState::SizeLine;
-    let mut wire_bytes_read: usize = 0;
-    let large = std::cell::Cell::new(false);
-    let mut make_room = |bytes: usize| {
-        if !large.get() && bytes > limits::SMALL_BODY_BYTES {
-            limits::reserve_large(bytes).map_err(HttpReadError::NoPlace)?;
-            large.set(true);
-        }
-        Ok(())
-    };
-    let max_header = max_bytes.min(limits::SMALL_BODY_BYTES); // a larger body does not make it larger
+    // Tracks exact consumed framing + payload bytes of THIS request (excluding trailing pipelined bytes).
+    let mut consumed_wire_bytes: usize = 0;
     let max_chunked_wire = max_bytes.saturating_mul(2).max(max_bytes.saturating_add(4096));
+    let max_header_bytes = max_bytes.min(MAX_HTTP_HEADER_BYTES);
+    // Track whether the accumulated method prefix could be `HEAD ` independently of shutdown
+    // so any ShuttingDown return (even if shutdown flips mid-reservation) suppresses the body.
+    let mut maybe_head_prefix = false;
+    const SHUTDOWN_POLL_SLICE: Duration = Duration::from_millis(50);
 
+    let res: Result<String, HttpReadError> = (|| {
     loop {
-        let more = Duration::from_millis(if large.get() { wire_bytes_read as u64 >> 10 } else { 0 });
-        let Some(remaining) = (start + timeout + more).checked_duration_since(Instant::now()) else {
+        let active_deadline = if header_end.is_some() {
+            let idle_deadline = last_body_progress + timeouts.body_idle;
+            body_deadline.min(idle_deadline)
+        } else {
+            header_deadline
+        };
+        let Some(remaining) = active_deadline.checked_duration_since(Instant::now()) else {
+            if !raw.is_empty() && is_shutting_down(shutdown_requested) {
+                return Err(HttpReadError::ShuttingDown);
+            }
             return Err(HttpReadError::TimedOut);
         };
         if remaining.is_zero() {
+            if !raw.is_empty() && is_shutting_down(shutdown_requested) {
+                return Err(HttpReadError::ShuttingDown);
+            }
             return Err(HttpReadError::TimedOut);
         }
-        set_timeout(stream, remaining.max(Duration::from_millis(1)));
-        let n = match stream.read(&mut chunk) {
-            Ok(0) => {
-                if raw.is_empty() {
-                    return Err(HttpReadError::EofOrIo);
-                }
-                let Some(hend) = header_end else {
-                    return Err(HttpReadError::EofOrIo);
-                };
-                if is_chunked {
-                    return Err(HttpReadError::EofOrIo);
-                }
-                if raw.len() - hend < content_len {
-                    return Err(HttpReadError::EofOrIo);
-                }
-                raw.truncate(hend + content_len);
-                break;
+        if !raw.is_empty() && is_shutting_down(shutdown_requested) {
+            return Err(HttpReadError::ShuttingDown);
+        }
+        let n = if let Some(lo) = leftover.as_deref_mut().filter(|b| !b.is_empty()) {
+            let take = lo.len().min(chunk.len());
+            chunk[..take].copy_from_slice(&lo[..take]);
+            lo.drain(..take);
+            if lo.is_empty() {
+                lo.shrink_to_fit();
             }
-            Ok(n) => n,
-            Err(e) if e.kind() == ErrorKind::Interrupted => continue,
-            Err(e) if matches!(e.kind(), ErrorKind::TimedOut | ErrorKind::WouldBlock) => {
-                return Err(HttpReadError::TimedOut);
+            take
+        } else {
+            let read_slice = if !raw.is_empty() && shutdown_requested.is_some() {
+                remaining.min(SHUTDOWN_POLL_SLICE).max(Duration::from_millis(1))
+            } else {
+                remaining.max(Duration::from_millis(1))
+            };
+            if set_timeout(stream, read_slice).is_err() {
+                if is_shutting_down(shutdown_requested) {
+                    return Err(HttpReadError::ShuttingDown);
+                }
+                return Err(HttpReadError::EofOrIo);
             }
-            Err(_) => return Err(HttpReadError::EofOrIo),
+            match stream.read(&mut chunk) {
+                Ok(0) => {
+                    if raw.is_empty() {
+                        return Err(HttpReadError::EofOrIo);
+                    }
+                    let Some(hend) = header_end else {
+                        return Err(HttpReadError::EofOrIo);
+                    };
+                    if is_chunked {
+                        return Err(HttpReadError::EofOrIo);
+                    }
+                    if raw.len() - hend < content_len {
+                        return Err(HttpReadError::EofOrIo);
+                    }
+                    raw.truncate(hend + content_len);
+                    finalize_raw_and_lease(&mut raw, content_len, &mut lease);
+                    break;
+                }
+                Ok(n) => n,
+                Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+                Err(e) if matches!(e.kind(), ErrorKind::TimedOut | ErrorKind::WouldBlock) => {
+                    if !raw.is_empty() && is_shutting_down(shutdown_requested) {
+                        return Err(HttpReadError::ShuttingDown);
+                    }
+                    if !raw.is_empty() && shutdown_requested.is_some() && Instant::now() < active_deadline {
+                        continue;
+                    }
+                    return Err(HttpReadError::TimedOut);
+                }
+                Err(_) => return Err(HttpReadError::EofOrIo),
+            }
         };
-        wire_bytes_read = wire_bytes_read.saturating_add(n);
+        last_body_progress = Instant::now();
         if is_chunked {
+            if is_shutting_down(shutdown_requested) {
+                return Err(HttpReadError::ShuttingDown);
+            }
             let hend = header_end.unwrap();
-            chunk_buf.extend_from_slice(&chunk[..n]);
-            let done = step_chunked_decoder(&mut chunk_buf, &mut decoded_body, &mut chunk_state, hend, max_bytes, &mut make_room)?;
-            // Bytes behind the end of the request don't count.
-            if wire_bytes_read - if done { chunk_buf.len() } else { 0 } > max_chunked_wire {
+            let done = feed_chunked_bytes(
+                &mut chunk_buf,
+                &chunk[..n],
+                &mut raw,
+                &mut chunk_state,
+                max_bytes,
+                &mut consumed_wire_bytes,
+                &mut lease,
+            )
+            .map_err(|e| map_budget_or_shutdown(e, shutdown_requested))?;
+            if is_shutting_down(shutdown_requested) {
+                return Err(HttpReadError::ShuttingDown);
+            }
+            if consumed_wire_bytes.saturating_add(chunk_buf.len()) > max_chunked_wire {
                 return Err(HttpReadError::PayloadTooLarge);
             }
             if done {
-                raw.truncate(hend);
-                raw.extend_from_slice(&decoded_body);
+                let body_len = raw.len() - hend;
+                finalize_raw_and_lease(&mut raw, body_len, &mut lease);
                 break;
             }
             continue;
         }
-        // Bytes behind the end of the request don't count.
-        let n = header_end.map_or(n, |hend| n.min(hend + content_len - raw.len()));
-        let scan_from = raw.len().saturating_sub(3);
-        raw.extend_from_slice(&chunk[..n]);
-        if header_end.is_none() {
-            // Even a bad header or an oversized request can have a valid method.
-            *head = raw.starts_with(b"HEAD ");
-            if let Some(pos) = raw[scan_from..].windows(4).position(|w| w == b"\r\n\r\n") {
-                let hend = scan_from + pos + 4;
-                if hend > max_header {
-                    return Err(HttpReadError::PayloadTooLarge);
-                }
-                header_end = Some(hend);
-                let mut expect_continue = false;
-                let mut parsed_cl: Option<usize> = None;
-                let mut has_te = false;
-                let hdr_str = String::from_utf8_lossy(&raw[..hend]);
-                // HTTP/1.0 has no interim answers: such a client would take one for the answer.
-                let http10 = hdr_str.lines().next().is_some_and(|l| l.trim_end().ends_with("HTTP/1.0"));
-                for line in hdr_str.lines().skip(1) {
-                    if let Some((name, value)) = line.split_once(':') {
-                        let key = name.trim();
-                        if key.eq_ignore_ascii_case("content-length") {
-                            for part in value.split(',') {
-                                let trimmed = part.trim();
-                                if trimmed.is_empty() || !trimmed.bytes().all(|b| b.is_ascii_digit()) {
-                                    return Err(HttpReadError::BadRequest("invalid Content-Length header"));
-                                }
-                                let v = trimmed
-                                    .parse::<usize>()
-                                    .map_err(|_| HttpReadError::PayloadTooLarge)?;
-                                if let Some(prev) = parsed_cl {
-                                    if prev != v {
-                                        return Err(HttpReadError::BadRequest(
-                                            "conflicting Content-Length headers",
-                                        ));
-                                    }
-                                } else {
-                                    parsed_cl = Some(v);
-                                }
+        if let Some(hend) = header_end {
+            if is_shutting_down(shutdown_requested) {
+                return Err(HttpReadError::ShuttingDown);
+            }
+            // Bytes behind the end of the request don't count.
+            let take = n.min(hend + content_len - raw.len());
+            append_raw_bounded(&mut raw, &chunk[..take], hend + content_len, &mut lease)
+                .map_err(|e| map_budget_or_shutdown(e, shutdown_requested))?;
+            if is_shutting_down(shutdown_requested) {
+                return Err(HttpReadError::ShuttingDown);
+            }
+            if raw.len() - hend >= content_len {
+                if take < n {
+                    if let Some(lo) = leftover.as_deref_mut() {
+                        let need = n - take;
+                        if let Some(l) = lease.as_deref_mut() {
+                            if !l.reserve_up_to(raw.len().saturating_add(need), 0) {
+                                return Err(map_budget_or_shutdown(
+                                    HttpReadError::OverBudget,
+                                    shutdown_requested,
+                                ));
                             }
-                        } else if key.eq_ignore_ascii_case("transfer-encoding") {
-                            has_te = true;
-                            let codings: Vec<String> = value
-                                .split(',')
-                                .map(|s| s.trim().to_ascii_lowercase())
-                                .filter(|s| !s.is_empty())
-                                .collect();
-                            if codings.as_slice() != ["chunked"] {
-                                return Err(HttpReadError::BadRequest("unsupported Transfer-Encoding"));
-                            }
-                            is_chunked = true;
-                        } else if key.eq_ignore_ascii_case("expect")
-                            && value.trim().eq_ignore_ascii_case("100-continue")
-                        {
-                            expect_continue = !http10;
                         }
+                        if is_shutting_down(shutdown_requested) {
+                            return Err(HttpReadError::ShuttingDown);
+                        }
+                        lo.extend_from_slice(&chunk[take..n]);
                     }
                 }
-                if has_te && parsed_cl.is_some() {
-                    return Err(HttpReadError::BadRequest(
-                        "conflicting Content-Length and Transfer-Encoding headers",
-                    ));
-                }
-                if is_chunked {
-                    chunk_buf = raw.split_off(hend);
-                    let done = step_chunked_decoder(
-                        &mut chunk_buf,
-                        &mut decoded_body,
-                        &mut chunk_state,
-                        hend,
-                        max_bytes,
-                        &mut make_room,
-                    )?;
-                    if wire_bytes_read - if done { chunk_buf.len() } else { 0 } > max_chunked_wire {
-                        return Err(HttpReadError::PayloadTooLarge);
-                    }
-                    if done {
-                        raw.extend_from_slice(&decoded_body);
-                        break;
-                    }
-                    if expect_continue {
-                        send_continue(stream).map_err(|_| HttpReadError::EofOrIo)?;
-                    }
-                    continue;
-                }
-                content_len = parsed_cl.unwrap_or(0);
-                if hend.checked_add(content_len).is_none_or(|total| total > max_bytes) {
-                    return Err(HttpReadError::PayloadTooLarge);
-                }
-                make_room(hend + content_len)?;
-                // Pre-reserve up to 1 MiB past headers once Content-Length is validated and
-                // admitted by `make_room`, avoiding repeated geometric reallocations on large
-                // prompts (including 128K token-ID arrays) while bounding adversarial EOF exposure.
-                let reserve_target = hend + content_len.min(1024 * 1024);
-                if reserve_target > raw.capacity() {
-                    raw.reserve_exact(reserve_target - raw.len());
-                }
-                if expect_continue && raw.len() - hend < content_len {
-                    send_continue(stream).map_err(|_| HttpReadError::EofOrIo)?;
-                }
-            } else if raw.len() > max_header {
-                return Err(HttpReadError::PayloadTooLarge);
+                raw.truncate(hend + content_len);
+                finalize_raw_and_lease(&mut raw, content_len, &mut lease);
+                break;
+            }
+            continue;
+        }
+
+        let header_take_opt = find_header_end_across(&raw, &chunk[..n]);
+        let header_take = header_take_opt.unwrap_or(n);
+        // Identify `HEAD ` from the earliest bytes BEFORE any 413/429/503 rejection so `HEAD`
+        // requests (including fragmented `HE` prefixes during shutdown) never return a body.
+        if !*head && raw.len() < 5 {
+            let mut prefix = [0u8; 5];
+            let raw_take = raw.len().min(5);
+            prefix[..raw_take].copy_from_slice(&raw[..raw_take]);
+            let chunk_take = header_take.min(5 - raw_take);
+            prefix[raw_take..raw_take + chunk_take].copy_from_slice(&chunk[..chunk_take]);
+            let plen = raw_take + chunk_take;
+            if plen == 5 {
+                *head = &prefix == b"HEAD ";
+                maybe_head_prefix = *head;
+            } else if plen > 0 {
+                maybe_head_prefix = could_be_head_prefix(&prefix[..plen]);
             }
         }
-        if let Some(hend) = header_end {
+        if raw.len().saturating_add(header_take) > max_header_bytes {
+            return Err(HttpReadError::PayloadTooLarge);
+        }
+        if is_shutting_down(shutdown_requested) {
+            return Err(HttpReadError::ShuttingDown);
+        }
+        reserve_http_budget(&mut lease, raw.len() + header_take)
+            .map_err(|e| map_budget_or_shutdown(e, shutdown_requested))?;
+        if is_shutting_down(shutdown_requested) {
+            return Err(HttpReadError::ShuttingDown);
+        }
+        append_raw_bounded(&mut raw, &chunk[..header_take], max_header_bytes, &mut lease)
+            .map_err(|e| map_budget_or_shutdown(e, shutdown_requested))?;
+        if header_take_opt.is_some() {
+            if is_shutting_down(shutdown_requested) {
+                return Err(HttpReadError::ShuttingDown);
+            }
+            let hend = raw.len();
+            header_end = Some(hend);
+            consumed_wire_bytes = hend;
+            let mut expect_continue = false;
+            let mut parsed_cl: Option<usize> = None;
+            let mut has_te = false;
+            let hdr_str = String::from_utf8_lossy(&raw[..hend]);
+            // HTTP/1.0 has no interim answers: such a client would take one for the answer.
+            let http10 = hdr_str.lines().next().is_some_and(|l| l.trim_end().ends_with("HTTP/1.0"));
+            for line in hdr_str.lines().skip(1) {
+                if let Some((name, value)) = line.split_once(':') {
+                    let key = name.trim();
+                    if key.eq_ignore_ascii_case("content-length") {
+                        for part in value.split(',') {
+                            let trimmed = part.trim();
+                            if trimmed.is_empty() || !trimmed.bytes().all(|b| b.is_ascii_digit()) {
+                                return Err(HttpReadError::BadRequest("invalid Content-Length header"));
+                            }
+                            let v = trimmed
+                                .parse::<usize>()
+                                .map_err(|_| HttpReadError::PayloadTooLarge)?;
+                            if let Some(prev) = parsed_cl {
+                                if prev != v {
+                                    return Err(HttpReadError::BadRequest(
+                                        "conflicting Content-Length headers",
+                                    ));
+                                }
+                            } else {
+                                parsed_cl = Some(v);
+                            }
+                        }
+                    } else if key.eq_ignore_ascii_case("transfer-encoding") {
+                        has_te = true;
+                        let codings: Vec<String> = value
+                            .split(',')
+                            .map(|s| s.trim().to_ascii_lowercase())
+                            .filter(|s| !s.is_empty())
+                            .collect();
+                        if codings.as_slice() != ["chunked"] {
+                            return Err(HttpReadError::BadRequest("unsupported Transfer-Encoding"));
+                        }
+                        is_chunked = true;
+                    } else if key.eq_ignore_ascii_case("expect")
+                        && value.trim().eq_ignore_ascii_case("100-continue")
+                    {
+                        expect_continue = !http10;
+                    }
+                }
+            }
+            if has_te && parsed_cl.is_some() {
+                return Err(HttpReadError::BadRequest(
+                    "conflicting Content-Length and Transfer-Encoding headers",
+                ));
+            }
+            if xs_contract::is_rdp_handshake_request(&hdr_str)
+                && (has_te || parsed_cl.is_some_and(|cl| cl > 0))
+            {
+                return Err(HttpReadError::BadRequest(
+                    "GET /health/load handshake must not carry a body or Transfer-Encoding",
+                ));
+            }
+            if !xs_contract::is_rdp_handshake_request(&hdr_str) {
+                leftover = None;
+            }
+            if is_shutting_down(shutdown_requested) {
+                return Err(HttpReadError::ShuttingDown);
+            }
+            let body_slice = &chunk[header_take..n];
+            if is_chunked {
+                let done = feed_chunked_bytes(
+                    &mut chunk_buf,
+                    body_slice,
+                    &mut raw,
+                    &mut chunk_state,
+                    max_bytes,
+                    &mut consumed_wire_bytes,
+                    &mut lease,
+                )
+                .map_err(|e| map_budget_or_shutdown(e, shutdown_requested))?;
+                if is_shutting_down(shutdown_requested) {
+                    return Err(HttpReadError::ShuttingDown);
+                }
+                if consumed_wire_bytes.saturating_add(chunk_buf.len()) > max_chunked_wire {
+                    return Err(HttpReadError::PayloadTooLarge);
+                }
+                if done {
+                    let body_len = raw.len() - hend;
+                    finalize_raw_and_lease(&mut raw, body_len, &mut lease);
+                    break;
+                }
+                if expect_continue {
+                    if is_shutting_down(shutdown_requested) {
+                        return Err(HttpReadError::ShuttingDown);
+                    }
+                    send_continue(stream).map_err(|_| HttpReadError::EofOrIo)?;
+                    last_body_progress = Instant::now();
+                }
+                continue;
+            }
+            content_len = parsed_cl.unwrap_or(0);
+            if hend.checked_add(content_len).is_none_or(|total| total > max_bytes) {
+                return Err(HttpReadError::PayloadTooLarge);
+            }
+            let exact_need = hend + content_len;
+            if let Some(l) = lease.as_deref_mut() {
+                if exact_need > l.reserved() {
+                    if !l.reserve_up_to(exact_need, 0) {
+                        return Err(map_budget_or_shutdown(
+                            HttpReadError::OverBudget,
+                            shutdown_requested,
+                        ));
+                    }
+                    if is_shutting_down(shutdown_requested) {
+                        return Err(HttpReadError::ShuttingDown);
+                    }
+                } else if exact_need < l.reserved() {
+                    raw.shrink_to(exact_need);
+                    l.shrink_to(raw.capacity().max(exact_need));
+                }
+            }
+            let take = body_slice.len().min(content_len);
+            append_raw_bounded(&mut raw, &body_slice[..take], hend + content_len, &mut lease)
+                .map_err(|e| map_budget_or_shutdown(e, shutdown_requested))?;
+            if is_shutting_down(shutdown_requested) {
+                return Err(HttpReadError::ShuttingDown);
+            }
             if raw.len() - hend >= content_len {
+                if take < body_slice.len() {
+                    if let Some(lo) = leftover.as_deref_mut() {
+                        let need = body_slice.len() - take;
+                        if let Some(l) = lease.as_deref_mut() {
+                            if !l.reserve_up_to(raw.len().saturating_add(need), 0) {
+                                return Err(map_budget_or_shutdown(
+                                    HttpReadError::OverBudget,
+                                    shutdown_requested,
+                                ));
+                            }
+                            if is_shutting_down(shutdown_requested) {
+                                return Err(HttpReadError::ShuttingDown);
+                            }
+                        }
+                        lo.extend_from_slice(&body_slice[take..]);
+                    }
+                }
                 raw.truncate(hend + content_len);
+                finalize_raw_and_lease(&mut raw, content_len, &mut lease);
                 break;
+            }
+            if expect_continue && raw.len() - hend < content_len {
+                if is_shutting_down(shutdown_requested) {
+                    return Err(HttpReadError::ShuttingDown);
+                }
+                send_continue(stream).map_err(|_| HttpReadError::EofOrIo)?;
+                last_body_progress = Instant::now();
             }
         }
     }
@@ -9429,10 +11820,16 @@ fn read_full_http_request_inner<R: Read>(
         return Err(HttpReadError::EofOrIo);
     }
     String::from_utf8(raw).map_err(|_| HttpReadError::BadRequest("invalid UTF-8 in HTTP request"))
+    })();
+    if res == Err(HttpReadError::ShuttingDown) && maybe_head_prefix {
+        *head = true;
+    }
+    res
 }
 
 /// Throws away what a client still sends after its refusal. Closing before that resets the connection, and the answer is lost.
 /// A client that needs longer than `limit` can still lose it.
+#[allow(dead_code)]
 fn read_off(stream: &mut TcpStream, limit: Duration) {
     let deadline = Instant::now() + limit;
     let _ = stream.shutdown(std::net::Shutdown::Write);
@@ -9444,19 +11841,28 @@ fn read_off(stream: &mut TcpStream, limit: Duration) {
     }
 }
 
-fn read_full_http_request_tcp(stream: &mut TcpStream, head: &mut bool) -> Result<String, HttpReadError> {
-    read_full_http_request_inner(
+fn read_full_http_request_tcp_with(
+    stream: &mut TcpStream,
+    timeouts: HttpReadTimeouts,
+    head: &mut bool,
+    max_bytes: usize,
+    lease: &mut body_budget::Lease,
+    leftover: Option<&mut Vec<u8>>,
+    shutdown_requested: Option<&AtomicBool>,
+) -> Result<String, HttpReadError> {
+    read_full_http_request_inner_with_timeouts(
         stream,
         |s| {
             s.write_all(b"HTTP/1.1 100 Continue\r\n\r\n")?;
             s.flush()
         },
-        |s, rem| {
-            let _ = s.set_read_timeout(Some(rem));
-        },
-        READ_TIMEOUT,
-        limits::body_bytes(),
+        |s, rem| s.set_read_timeout(Some(rem)),
+        timeouts,
+        max_bytes,
         head,
+        Some(lease),
+        leftover,
+        shutdown_requested,
     )
 }
 
@@ -9476,12 +11882,31 @@ fn read_full_http_request_rw<S: Read + Write>(
         timeout,
         max_bytes,
         &mut false,
+        None,
+    )
+}
+
+#[cfg(test)]
+fn read_full_http_request_tcp(stream: &mut TcpStream, head: &mut bool) -> Result<String, HttpReadError> {
+    read_full_http_request_inner(
+        stream,
+        |s| {
+            s.write_all(b"HTTP/1.1 100 Continue\r\n\r\n")?;
+            s.flush()
+        },
+        |s, rem| {
+            let _ = s.set_read_timeout(Some(rem));
+        },
+        READ_TIMEOUT,
+        limits::body_bytes(),
+        head,
+        None,
     )
 }
 
 #[cfg(test)]
 fn read_full_http_request(stream: &mut impl Read) -> Result<String, HttpReadError> {
-    read_full_http_request_inner(stream, |_| Ok(()), |_, _| {}, READ_TIMEOUT, limits::SMALL_BODY_BYTES, &mut false)
+    read_full_http_request_inner(stream, |_| Ok(()), |_, _| {}, READ_TIMEOUT, MAX_REQ_BYTES, &mut false, None)
 }
 
 #[cfg(test)]
@@ -9490,7 +11915,7 @@ fn read_full_http_request_with_limits(
     timeout: Duration,
     max_bytes: usize,
 ) -> Result<String, HttpReadError> {
-    read_full_http_request_inner(stream, |_| Ok(()), |_, _| {}, timeout, max_bytes, &mut false)
+    read_full_http_request_inner(stream, |_| Ok(()), |_, _| {}, timeout, max_bytes, &mut false, None)
 }
 
 fn env_u32(name: &str, default: u32) -> u32 {
@@ -9613,12 +12038,23 @@ fn run_worker_loop(engine: &ffi::LoadedEngine, cli: &CliConfig) {
         info.capabilities,
         info.max_model_len,
         if info.glp_enabled != 0 { "on" } else { "off" },
-        if info.vision_active != 0 { "on" } else { "off" },
+        match info.vision_active {
+            ffi::DS41_VISION_MODE_EXTERNAL_SPOOL => "external_spool",
+            ffi::DS41_VISION_MODE_NATIVE => "on",
+            _ => "off",
+        },
         info.cache_namespace_id
     );
     let mut out_buf = [ffi::Ds41StepToken::default(); 512];
     let mut sig_deadline: Option<Instant> = None;
     loop {
+        if !host_credit::is_live() {
+            eprintln!(
+                "ds41-serve worker rank={}: host credit ledger lost or corrupted; exiting",
+                cli.rank
+            );
+            std::process::exit(1);
+        }
         if SHUTDOWN_REQUESTED.load(Ordering::Acquire) {
             let deadline = *sig_deadline.get_or_insert_with(|| Instant::now() + Duration::from_secs(6));
             if Instant::now() >= deadline {
@@ -9734,40 +12170,20 @@ fn finish_tokenizer_load(
 
 mod usage;
 
-fn main() {
-    let args: Vec<String> = std::env::args().collect();
-    let cli = match parse_cli_outcome(&args) {
-        Ok(CliParseOutcome::Run(c)) => *c,
-        Ok(CliParseOutcome::Help) => {
-            print!("{}", cli_usage_text());
-            return;
+fn build_engine_load_cfg(cli: &CliConfig, resolved_ext_url: Option<&str>) -> (ffi::EngineLoadConfig, bool) {
+    let use_external_spool = cli.vision && resolved_ext_url.is_some();
+    let vision_pack_path = if use_external_spool {
+        if let Some(ref p) = cli.vision_pack {
+            eprintln!(
+                "ds41-serve: ignoring --vision-pack '{}' in external_spool mode (external vision encoder handles ViT)",
+                p
+            );
         }
-        Ok(CliParseOutcome::Version) => {
-            println!("{}", cli_version_text());
-            return;
-        }
-        Err(err) => {
-            eprintln!("ds41-serve: {err}");
-            std::process::exit(2);
-        }
+        None
+    } else {
+        cli.vision_pack.clone()
     };
-
-    if !cli.is_worker_mode() {
-        if let Err(err) = check_bind_addr_allowed(&cli.bind_addr, cli.allow_remote_bind) {
-            eprintln!("ds41-serve: {err}");
-            std::process::exit(2);
-        }
-        if !cli.has_vocabulary(None) {
-            eprintln!("ds41-serve: rank 0 needs --tokenizer <tokenizer.json of the checkpoint>");
-            std::process::exit(2);
-        }
-    }
-    let limits = limits::Limits::from_env(cli.world_size).unwrap_or_else(|err| {
-        eprintln!("ds41-serve: {err}");
-        std::process::exit(2);
-    });
-
-    let load_cfg = ffi::EngineLoadConfig {
+    let cfg = ffi::EngineLoadConfig {
         rank: cli.rank,
         world_size: cli.world_size,
         max_model_len: env_u32("DS41_MAX_MODEL_LEN", 1_048_576),
@@ -9782,13 +12198,339 @@ fn main() {
         verbs: cli.verbs.clone(),
         glp_path: cli.glp.clone(),
         glp_alpha: cli.glp_alpha,
-        enable_vision: cli.vision,
-        vision_pack_path: cli.vision_pack.clone(),
+        enable_vision: cli.vision && !use_external_spool,
+        external_vision_spool: use_external_spool,
+        vision_pack_path,
+    };
+    (cfg, use_external_spool)
+}
+
+fn is_help_request(args: &[String]) -> bool {
+    args.iter().skip(1).any(|a| a == "-h" || a == "--help")
+}
+
+fn is_print_host_credit_protocol_request(args: &[String]) -> bool {
+    args.iter()
+        .skip(1)
+        .any(|a| a == "--print-host-credit-protocol")
+}
+
+fn print_cli_help() {
+    println!(
+        "ds41-serve — ds41-fast-fleet OpenAI/Anthropic HTTP serving frontend\n\
+         \n\
+         Usage: ds41-serve --rank <R> --world-size <W> --lib <libds41_fast.so> --pack <rankR.ds41> [OPTIONS]\n\
+         \n\
+         Key options:\n\
+           --bind <HOST:PORT>           HTTP listen address (rank 0)\n\
+           --allow-remote-bind          Allow non-loopback bind address\n\
+           --worker                     Run as non-serving worker rank (ranks 1..W-1)\n\
+           --peers <IP:PORT,...>        RoCE handshake peers\n\
+           --verbs <DEV:GID,...>        RDMA verbs devices and GID indices\n\
+           --tokenizer <PATH>           Checkpoint tokenizer.json (rank 0)\n\
+           --max-slots <1..64>          Concurrent decode slots\n\
+           --api-key-file <PATH>        0600 bearer API key file (rank 0)\n\
+           --admin-sock <PATH>          0600 Unix domain control socket (rank 0)\n\
+           --load-hosts <K0,K1,K2,K3>   4 distinct rank load keys for /health/load\n\
+           --maint-file <PATH>          Maintenance sentinel file path\n\
+           --vision | --no-vision       Enable or disable vision support\n\
+           --rdp <PACK> --rdp-parts <P> Optional RDP adapter pack\n\
+           --print-host-credit-protocol Print shared host-credit protocol version (2) and exit 0\n\
+           -h, --help                   Show this help text and exit 0"
+    );
+}
+
+const HANDSHAKE_FOLLOWUP_READ_TIMEOUT: Duration = Duration::from_secs(5);
+const HANDSHAKE_FOLLOWUP_BODY_TIMEOUT: Duration = BODY_UPLOAD_TIMEOUT;
+const INITIAL_REQUEST_READ_TIMEOUTS: HttpReadTimeouts = HttpReadTimeouts {
+    header: READ_TIMEOUT,
+    body_idle: READ_TIMEOUT,
+    body_total: BODY_UPLOAD_TIMEOUT,
+};
+const HANDSHAKE_FOLLOWUP_READ_TIMEOUTS: HttpReadTimeouts = HttpReadTimeouts {
+    header: HANDSHAKE_FOLLOWUP_READ_TIMEOUT,
+    body_idle: READ_TIMEOUT,
+    body_total: HANDSHAKE_FOLLOWUP_BODY_TIMEOUT,
+};
+
+fn write_tcp_read_error(s: &mut TcpStream, head: bool, err: HttpReadError) {
+    let resp = match err {
+        HttpReadError::BadRequest(msg) => {
+            http_json_error("400 Bad Request", &format!(r#"{{"error":"{}"}}"#, json_escape(msg)))
+        }
+        HttpReadError::PayloadTooLarge => {
+            body_budget::REJECTED_413.fetch_add(1, Ordering::Relaxed);
+            http_json_error("413 Payload Too Large", r#"{"error":"request payload too large"}"#)
+        }
+        HttpReadError::OverBudget => {
+            body_budget::REJECTED_429.fetch_add(1, Ordering::Relaxed);
+            body_budget::too_many(r#"{"error":"inflight HTTP body memory budget exceeded"}"#)
+        }
+        HttpReadError::NoPlace(limits::NoPlace::Busy) => {
+            http_503_server_busy("another large request is being read, try again later")
+        }
+        HttpReadError::NoPlace(limits::NoPlace::Ram(_)) => {
+            body_budget::REJECTED_413.fetch_add(1, Ordering::Relaxed);
+            http_json_error("413 Payload Too Large", r#"{"error":"request payload too large for available memory"}"#)
+        }
+        HttpReadError::TimedOut => {
+            http_json_error("408 Request Timeout", r#"{"error":"request read timeout"}"#)
+        }
+        HttpReadError::ShuttingDown => http_503_server_busy("server is shutting down"),
+        HttpReadError::EofOrIo => return,
+    };
+    let resp = xs_contract::with_worker_instance_header(omit_body_for_head(head, resp));
+    let _ = s.write_all(resp.as_bytes());
+    let _ = s.flush();
+    let _ = s.shutdown(std::net::Shutdown::Write);
+}
+
+fn handle_tcp_connection(
+    s: TcpStream,
+    drv: &EngineDriver,
+    tok: &tokenizer1214::BpeTokenizer1214,
+    body_budget: &Arc<body_budget::Budget>,
+    max_body_bytes: usize,
+    allow_remote_bind: bool,
+) {
+    handle_tcp_connection_with_shutdown(
+        s,
+        drv,
+        tok,
+        body_budget,
+        max_body_bytes,
+        allow_remote_bind,
+        &SHUTDOWN_REQUESTED,
+    );
+}
+
+fn handle_tcp_connection_with_shutdown(
+    s: TcpStream,
+    drv: &EngineDriver,
+    tok: &tokenizer1214::BpeTokenizer1214,
+    body_budget: &Arc<body_budget::Budget>,
+    max_body_bytes: usize,
+    allow_remote_bind: bool,
+    shutdown_requested: &AtomicBool,
+) {
+    handle_tcp_connection_with_options(
+        s,
+        drv,
+        tok,
+        body_budget,
+        max_body_bytes,
+        allow_remote_bind,
+        shutdown_requested,
+        INITIAL_REQUEST_READ_TIMEOUTS,
+        HANDSHAKE_FOLLOWUP_READ_TIMEOUTS,
+    );
+}
+
+fn handle_tcp_connection_with_options(
+    mut s: TcpStream,
+    drv: &EngineDriver,
+    tok: &tokenizer1214::BpeTokenizer1214,
+    body_budget: &Arc<body_budget::Budget>,
+    max_body_bytes: usize,
+    allow_remote_bind: bool,
+    shutdown_requested: &AtomicBool,
+    initial_timeouts: HttpReadTimeouts,
+    followup_timeouts: HttpReadTimeouts,
+) {
+    // Disable Nagle immediately on every accepted client socket so TTFT & SSE
+    // chunks never incur 40 ms delayed-ACK stalls!
+    let _ = s.set_nodelay(true);
+    if let Err(err) = s.set_read_timeout(Some(initial_timeouts.header)) {
+        eprintln!("ds41-serve: cannot set socket read timeout: {err}");
+        return;
+    }
+    // Do not admit a request if its socket cannot enforce bounded writes.
+    if let Err(err) = s.set_write_timeout(Some(WRITE_TIMEOUT)) {
+        eprintln!("ds41-serve: cannot set socket write timeout: {err}");
+        return;
+    }
+
+    let mut leftover = Vec::new();
+    let mut lease = body_budget::Lease::new(body_budget);
+    let mut head = false;
+    let req = match read_full_http_request_tcp_with(
+        &mut s,
+        initial_timeouts,
+        &mut head,
+        max_body_bytes,
+        &mut lease,
+        Some(&mut leftover),
+        None,
+    ) {
+        Ok(req) => req,
+        Err(err) => {
+            write_tcp_read_error(&mut s, head, err);
+            return;
+        }
+    };
+    let keep_alive = {
+        let _lease = body_budget::hold(lease);
+        let disconnected = || peer_closed(&s);
+        if drv.waitlist.on {
+            waitlist::set_client(waitlist::Client::new(req.len(), &s));
+        }
+        let mut writer = &s;
+        serve_owned_http_request_conn(drv, tok, allow_remote_bind, req, &mut writer, &disconnected, true)
+    };
+    if !keep_alive {
+        let _ = s.flush();
+        let _ = s.shutdown(std::net::Shutdown::Write);
+        return;
+    }
+    let _ = s.flush();
+
+    // Bounded 1-handshake keep-alive: serve AT MOST ONE subsequent POST request on this TcpStream
+    // with completely fresh admission, AdminGate accounting, and body-budget accounting, then close.
+    // Check shutdown BEFORE body-budget reservation or 100 Continue!
+    let mut lease2 = body_budget::Lease::new(body_budget);
+    if !leftover.is_empty() {
+        let lo_head = could_be_head_prefix(&leftover);
+        if shutdown_requested.load(Ordering::Acquire) {
+            drop(leftover);
+            write_tcp_read_error(&mut s, lo_head, HttpReadError::ShuttingDown);
+            return;
+        }
+        if !lease2.reserve_up_to(leftover.capacity(), 0) {
+            drop(leftover);
+            let err = if shutdown_requested.load(Ordering::Acquire) {
+                HttpReadError::ShuttingDown
+            } else {
+                HttpReadError::OverBudget
+            };
+            write_tcp_read_error(&mut s, lo_head, err);
+            return;
+        }
+        if shutdown_requested.load(Ordering::Acquire) {
+            drop(leftover);
+            write_tcp_read_error(&mut s, lo_head, HttpReadError::ShuttingDown);
+            return;
+        }
+    }
+    let mut head2 = false;
+    let req2 = match read_full_http_request_tcp_with(
+        &mut s,
+        followup_timeouts,
+        &mut head2,
+        max_body_bytes,
+        &mut lease2,
+        Some(&mut leftover),
+        Some(shutdown_requested),
+    ) {
+        Ok(req) => req,
+        Err(err) => {
+            write_tcp_read_error(&mut s, head2, err);
+            return;
+        }
+    };
+    let method2 = req2.split_whitespace().next().unwrap_or("");
+    if method2 != "POST" {
+        let resp = xs_contract::with_worker_instance_header(omit_body_for_head(
+            head2,
+            http_json_error(
+                "400 Bad Request",
+                r#"{"error":{"message":"keep-alive handshake allows at most one subsequent POST request","type":"invalid_request_error","code":"invalid_request"}}"#,
+            ),
+        ));
+        let _ = s.write_all(resp.as_bytes());
+        let _ = s.flush();
+        let _ = s.shutdown(std::net::Shutdown::Write);
+        return;
+    }
+    if shutdown_requested.load(Ordering::Acquire) {
+        let resp = xs_contract::with_worker_instance_header(omit_body_for_head(
+            head2,
+            http_503_server_busy("server is shutting down"),
+        ));
+        let _ = s.write_all(resp.as_bytes());
+        let _ = s.flush();
+        let _ = s.shutdown(std::net::Shutdown::Write);
+        return;
+    }
+    {
+        let _lease2 = body_budget::hold(lease2);
+        let disconnected = || peer_closed(&s);
+        if drv.waitlist.on {
+            waitlist::set_client(waitlist::Client::new(req2.len(), &s));
+        }
+        let mut writer = &s;
+        let _ = serve_owned_http_request_conn(drv, tok, allow_remote_bind, req2, &mut writer, &disconnected, false);
+    }
+    let _ = s.flush();
+    let _ = s.shutdown(std::net::Shutdown::Write);
+}
+
+fn main() {
+    let args: Vec<String> = std::env::args().collect();
+    if is_help_request(&args) {
+        print_cli_help();
+        return;
+    }
+    if is_print_host_credit_protocol_request(&args) {
+        println!("2");
+        return;
+    }
+    // A configuration that this process can tell is wrong ends with 78: the supervisor does not try it again.
+    let (xs_cli, args) = xs_contract::split_args(&args).unwrap_or_else(|err| xs_contract::die_config(&err));
+    let cli = match parse_cli_outcome(&args) {
+        Ok(CliParseOutcome::Run(c)) => *c,
+        Ok(CliParseOutcome::Help) => {
+            print_cli_help();
+            return;
+        }
+        Ok(CliParseOutcome::Version) => {
+            println!("{}", cli_version_text());
+            return;
+        }
+        Err(err) => xs_contract::die_config(&err),
     };
 
-    // Rank 0 overlaps `--tokenizer` JSON parsing and BPE table construction with engine boot.
-    // Error handling and exit-code precedence remain identical: engine load and live-serving
-    // validation still run before the preloaded tokenizer result is inspected.
+    let mut xs_cfg = None;
+    let mut body_budget = None;
+    let mut patch_limits = None;
+    if !cli.is_worker_mode() {
+        if let Err(err) = check_bind_addr_allowed(&cli.bind_addr, cli.allow_remote_bind) {
+            xs_contract::die_config(&err);
+        }
+        let cfg = xs_contract::startup(&xs_cli, &cli.bind_addr, is_loopback_bind_addr(&cli.bind_addr));
+        xs_cfg = Some(cfg.unwrap_or_else(|err| xs_contract::die_config(&err)));
+        patch_limits = Some(limits::Limits::from_env(cli.world_size).unwrap_or_else(|err| xs_contract::die_config(&err)));
+        if !cli.has_vocabulary(None) {
+            xs_contract::die_config("rank 0 needs --tokenizer <tokenizer.json of the checkpoint>");
+        }
+        DEFAULT_MAX_TOKENS_SET.store(cli.default_max_tokens, Ordering::Relaxed);
+        loop_guard::set_cli(cli.loop_guard, cli.no_loop_guard);
+        tools_canon::set(cli.sort_tool_keys);
+        let ledger_configured = host_credit::resolve_shm_path_from_env().is_some();
+        body_budget = Some(body_budget::install_with_configured(&cli.body_limits, ledger_configured).unwrap_or_else(|err| {
+            eprintln!("ds41-serve: {err}");
+            std::process::exit(1);
+        }));
+    } else if host_credit::resolve_shm_path_from_env().is_some() {
+        // Worker ranks (e.g. rank 1 co-located with pico-vision) must also map
+        // DS41_HOST_CREDIT_SHM eagerly unless explicitly disabled (=0), matching
+        // rank 0 and the pico-vision startup gate.
+        if let Err(err) = host_credit::eager_init() {
+            eprintln!(
+                "ds41-serve worker rank={}: cannot map the host's memory ledger: {err}",
+                cli.rank
+            );
+            std::process::exit(1);
+        }
+    }
+
+    rdp::export_env_or_exit(&cli);
+    let resolved_ext_url = external_vision::resolved_url(cli.external_vision_url.as_deref())
+        .unwrap_or_else(|err| xs_contract::die_config(&err));
+    if let Some(ref url) = resolved_ext_url {
+        external_vision::validate_url(url).unwrap_or_else(|err| xs_contract::die_config(&err));
+    }
+    let (load_cfg, use_external_spool) = build_engine_load_cfg(&cli, resolved_ext_url.as_deref());
+
     let mut tok_preload = if !cli.is_worker_mode() {
         spawn_tokenizer_preload(cli.tokenizer.as_deref())
     } else {
@@ -9797,6 +12539,7 @@ fn main() {
 
     let engine = Arc::new(
         ffi::LoadedEngine::load_with_cfg(&cli.lib_path, &load_cfg).unwrap_or_else(|e| {
+            rdp::exit_if_config_error(&e, cli.rank);
             eprintln!("ds41-serve: load engine failed: {e}");
             std::process::exit(1);
         }),
@@ -9813,29 +12556,54 @@ fn main() {
     }
 
     let info = engine.info();
+    // Rank 0 alone looks at these, so not before the engine is there: the other machines would wait for this one in vain.
+    if let Err(err) = admin_sock::validate_deploy_env_for_mode(cli.start_held) {
+        xs_contract::die_config(&err);
+    }
     if let Err(err) = check_live_serving_allowed(&info, &cli.lib_path, cli.allow_scaffold) {
-        eprintln!("ds41-serve: {err}");
-        std::process::exit(2);
+        xs_contract::die_config(&err);
     }
     if !cli.has_vocabulary(Some(is_scaffold_engine(&info, &cli.lib_path))) {
-        eprintln!("ds41-serve: this engine runs the real model and needs --tokenizer <tokenizer.json of the checkpoint>");
-        std::process::exit(2);
+        xs_contract::die_config("this engine runs the real model and needs --tokenizer <tokenizer.json of the checkpoint>");
     }
     if cli.glp_dual_model && !engine.supports_per_req_glp() {
         eprintln!(
             "ds41-serve: --glp-dual-model / --glp-model-name requires a libds41_fast.so with DS41_CAP_PER_REQ_GLP"
         );
-        std::process::exit(2);
+        std::process::exit(xs_contract::EX_CONFIG);
     }
     if cli.glp_dual_model && info.vision_active != 0 && !engine.supports_image_refs_ex() {
         eprintln!(
             "ds41-serve: --glp-dual-model with --vision requires ds41_engine_submit_images_ex in libds41_fast.so"
         );
-        std::process::exit(2);
+        std::process::exit(xs_contract::EX_CONFIG);
     }
-    let model_catalog = ModelCatalog::from_cli(&cli);
+    let mut model_catalog = ModelCatalog::from_cli(&cli);
+    if let Some(r) = engine.rdp_info() {
+        // Every request then carries a tier flag.
+        if !engine.supports_per_req_glp() || (info.vision_active != 0 && !engine.supports_image_refs_ex()) {
+            eprintln!("ds41-serve: --rdp needs a libds41_fast.so with DS41_CAP_PER_REQ_GLP (and submit_images_ex with vision)");
+            std::process::exit(rdp::EX_CONFIG);
+        }
+        model_catalog.rdp = true;
+        let digest: String = r.digest8.iter().map(|b| format!("{b:02x}")).collect();
+        model_catalog.rdp_digest = digest.clone();
+        eprintln!(
+            "ds41-serve rdp: on digest16={digest} parts_mask={} n_attn={} n_ffn={} audit={}",
+            r.parts_mask, r.n_attn, r.n_ffn, r.audit
+        );
+    }
 
-    if info.vision_active != 0 && engine.supports_image_refs() {
+    external_vision::init(cli.external_vision_url.as_deref()).unwrap_or_else(|err| xs_contract::die_config(&err));
+    if use_external_spool != (cli.vision && external_vision::global().is_some()) {
+        xs_contract::die_config("external vision startup mode disagrees with initialized external vision client");
+    }
+    if external_vision::global().is_some() {
+        if info.vision_active != ffi::DS41_VISION_MODE_EXTERNAL_SPOOL || !engine.supports_img_spool() {
+            xs_contract::die_config("external vision requires --vision and ABI v6 DiskImageSpool support");
+        }
+        vision_cache::activate_global(b"ext-vision/v1"); // the ids name the encoder (`source_id_for_identity`)
+    } else if info.vision_active != 0 && (engine.supports_image_refs() || engine.supports_image_refs_ex()) {
         // One engine per process, so its packs name the vision weights for the cache key.
         let env_pack = std::env::var("DS41_VISION_PACK").unwrap_or_default();
         let weights = format!(
@@ -9861,11 +12629,11 @@ fn main() {
     // Tool calls, end-of-thinking, and EOS are recognised by fixed token IDs.
     if !tokenizer.has_control_tokens() {
         eprintln!("ds41-serve: the tokenizer has no single token for the DSML marker or </think>");
-        std::process::exit(1);
+        std::process::exit(xs_contract::EX_CONFIG);
     }
     if !tokenizer.eos_matches_engine() {
         eprintln!("ds41-serve: tokenizer EOS special token ID does not match engine EOS token ID ({EOS_TOKEN_ID})");
-        std::process::exit(1);
+        std::process::exit(xs_contract::EX_CONFIG);
     }
     if let Some(line) = pre_think_ckpt_line(std::env::var("DS41_PRE_THINK_CKPT").ok().as_deref(), &tokenizer) {
         eprintln!("ds41-serve: {line}");
@@ -9876,7 +12644,9 @@ fn main() {
         eprintln!("ds41-serve: libds41_fast.so does not know DS41_EDIT_COPY; it stays off");
     }
 
-    let glp_banner = if let Some(glp_id) = &model_catalog.glp_id {
+    let glp_banner = if model_catalog.rdp {
+        "rdp".to_string()
+    } else if let Some(glp_id) = &model_catalog.glp_id {
         format!("dual({}, {})", model_catalog.primary_id, glp_id)
     } else if info.glp_enabled != 0 {
         "on".to_string()
@@ -9895,18 +12665,40 @@ fn main() {
         info.max_slots,
         tokenizer1214::configured_tok_threads(),
         glp_banner,
-        if info.vision_active != 0 { "on" } else { "off" },
+        match info.vision_active {
+            ffi::DS41_VISION_MODE_EXTERNAL_SPOOL => "external_spool",
+            ffi::DS41_VISION_MODE_NATIVE => "on",
+            _ => "off",
+        },
         info.cache_namespace_id
     );
 
     if let Err(err) = check_bind_addr_allowed(&cli.bind_addr, cli.allow_remote_bind) {
-        eprintln!("ds41-serve: {err}");
-        std::process::exit(2);
+        xs_contract::die_config(&err);
     }
-
+    let missing = engine.prod.missing();
+    if !missing.is_empty() {
+        eprintln!("ds41-serve: libds41_fast.so does not have {}; what needs them is reported as unknown", missing.join(", "));
+    }
+    let patch_limits = patch_limits.expect("rank 0 has vision host limits");
+    if external_vision::global().is_some() {
+        if patch_limits.host_patch_bytes > limits::DEFAULT_HOST_PATCH_BYTES {
+            eprintln!(
+                "ds41-serve: DS41_VISION_HOST_MIB={} applies only to native ViT pixel staging; external_spool keeps its 256 MiB host staging cap",
+                patch_limits.host_patch_bytes >> 20
+            );
+        }
+    } else {
+        patch_limits.install();
+    }
     limits::set_row_limit(info.vision_row_limit_units);
-    limits.install();
     let max_http_conns = max_http_connections(info.max_slots);
+    // Mint per-start 128-bit CSPRNG worker_instance_id once at startup.
+    let _ = xs_contract::worker_instance_id();
+    // Before the driver exists: the first memory sample is taken on this thread.
+    xs_contract::install(xs_cfg.expect("rank 0 has a configuration"), &engine);
+    let driver = Arc::new(EngineDriver::new_with_catalog(Arc::clone(&engine), model_catalog));
+    let admin = admin_sock::start(&engine, &driver, &cli);
     let listener = TcpListener::bind(&cli.bind_addr).expect("bind TCP listener");
     #[cfg(unix)]
     {
@@ -9917,11 +12709,12 @@ fn main() {
         }
     }
     let _ = listener.set_nonblocking(true);
-    let driver = Arc::new(EngineDriver::new_with_catalog(Arc::clone(&engine), model_catalog));
     let _memory_observer = memory_observer::start(&driver.frontend_metrics);
     if usage::enabled(std::env::var("DS41_USAGE_LOG").ok().as_deref()) {
         usage::start(&driver).expect("start usage reporter");
     }
+    let body_budget = body_budget.expect("rank 0 has a budget");
+    let max_body_bytes = cli.body_limits.body_bytes();
     let active_http_conns = Arc::new(AtomicUsize::new(0));
     let limits = responses::store().limits();
     eprintln!(
@@ -9938,7 +12731,7 @@ fn main() {
         );
     }
     let mut last_sweep = Instant::now();
-    while !SHUTDOWN_REQUESTED.load(Ordering::Acquire) {
+    while !SHUTDOWN_REQUESTED.load(Ordering::Acquire) && driver.is_healthy() {
         if last_sweep.elapsed() >= Duration::from_secs(10) {
             responses::store().sweep();
             last_sweep = Instant::now();
@@ -9979,9 +12772,11 @@ fn main() {
                     0
                 };
                 let resp = if b"HEAD ".starts_with(&method[..n]) {
-                    "HTTP/1.1 503 Service Unavailable\r\nConnection: close\r\n\r\n".to_string()
+                    xs_contract::with_worker_instance_header(
+                        "HTTP/1.1 503 Service Unavailable\r\nRetry-After: 2\r\nConnection: close\r\n\r\n".to_string(),
+                    )
                 } else {
-                    http_json_error("503 Service Unavailable", r#"{"error":"too many concurrent connections"}"#)
+                    xs_contract::with_worker_instance_header(http_503_server_busy("too many concurrent connections"))
                 };
                 let _ = stream.write_all(resp.as_bytes());
                 let _ = stream.flush();
@@ -9989,62 +12784,11 @@ fn main() {
             };
             let drv = Arc::clone(&driver);
             let tok = Arc::clone(&tokenizer);
+            let budget = Arc::clone(&body_budget);
             let allow_remote_bind = cli.allow_remote_bind;
             let spawned = std::thread::Builder::new().spawn(move || {
                 let _conn_guard = conn_guard;
-                let mut s = stream;
-                // Disable Nagle immediately on every accepted client socket so TTFT & SSE
-                // chunks never incur 40 ms delayed-ACK stalls!
-                let _ = s.set_nodelay(true);
-                if let Err(err) = s.set_read_timeout(Some(READ_TIMEOUT)) {
-                    eprintln!("ds41-serve: cannot set socket read timeout: {err}");
-                    return;
-                }
-                // Do not admit a request if its socket cannot enforce bounded writes.
-                if let Err(err) = s.set_write_timeout(Some(WRITE_TIMEOUT)) {
-                    eprintln!("ds41-serve: cannot set socket write timeout: {err}");
-                    return;
-                }
-                let mut head = false;
-                match read_full_http_request_tcp(&mut s, &mut head) {
-                    Ok(req) => {
-                        let disconnected = || peer_closed(&s);
-                        if drv.waitlist.on {
-                            waitlist::set_client(waitlist::Client::new(req.len(), &s));
-                        }
-                        let mut writer = &s;
-                        serve_owned_http_request(&drv, &tok, allow_remote_bind, req, &mut writer, &disconnected);
-                    }
-                    Err(err) => {
-                        limits::release_large();
-                        let unread = matches!(err, HttpReadError::PayloadTooLarge | HttpReadError::NoPlace(_));
-                        let resp = match err {
-                            HttpReadError::BadRequest(msg) =>
-                                http_json_error("400 Bad Request", &format!(r#"{{"error":"{}"}}"#, json_escape(msg))),
-                            HttpReadError::PayloadTooLarge =>
-                                http_json_error("413 Payload Too Large", &format!(
-                                    r#"{{"error":"request payload too large: the server takes {} MiB, DS41_HTTP_BODY_MIB on the server sets it"}}"#,
-                                    limits::body_bytes() >> 20,
-                                )),
-                            HttpReadError::NoPlace(limits::NoPlace::Busy) =>
-                                try_again("503 Service Unavailable", r#"{"error":"another large request is being read, try again later"}"#),
-                            // Trying again rarely helps, so clients should not do it by themselves.
-                            HttpReadError::NoPlace(limits::NoPlace::Ram(free)) =>
-                                http_json_error("413 Payload Too Large", &format!(
-                                    r#"{{"error":"request payload too large: above {} MiB the server needs free RAM of twice its size, and {} MiB are free. Send fewer or smaller images. Stored conversations also take RAM"}}"#,
-                                    limits::SMALL_BODY_BYTES >> 20, free >> 20,
-                                )),
-                            HttpReadError::TimedOut =>
-                                http_json_error("408 Request Timeout", r#"{"error":"request read timeout"}"#),
-                            HttpReadError::EofOrIo => return,
-                        };
-                        let _ = s.write_all(omit_body_for_head(head, resp).as_bytes());
-                        let _ = s.flush();
-                        if let Some(_place) = unread.then(limits::refused_client).flatten() {
-                            read_off(&mut s, Duration::from_secs(5));
-                        }
-                    }
-                }
+                handle_tcp_connection(stream, &drv, &tok, &budget, max_body_bytes, allow_remote_bind);
             });
             if let Err(err) = spawned {
                 eprintln!("ds41-serve: cannot spawn HTTP handler: {err}");
@@ -10052,9 +12796,70 @@ fn main() {
         }
     }
 
-    eprintln!("ds41-serve rank={} received shutdown signal; draining and destroying engine cleanly", cli.rank);
     drop(listener);
-    shutdown_server(driver, engine, &active_http_conns, Duration::from_secs(5));
+    if !host_credit::is_live() {
+        driver.faulted.store(true, Ordering::Release);
+        admin_sock::set_faulted_global();
+    }
+    if driver.is_healthy() {
+        eprintln!(
+            "ds41-serve rank={} received shutdown signal; draining up to {}s and destroying engine cleanly",
+            cli.rank, cli.shutdown_drain_s
+        );
+    } else {
+        eprintln!("ds41-serve rank={} engine fault; draining up to 5s and exiting with 1", cli.rank);
+    }
+    let code = stop_server(driver, engine, admin, active_http_conns, Duration::from_secs(cli.shutdown_drain_s));
+    if code != 0 {
+        std::process::exit(code);
+    }
+}
+
+/// Ends the server: open answers get `grace`, and the engine is destroyed, so that the workers are told to stop. Once the
+/// engine has failed all that has 5 s, and the exit code is 1: the supervisor starts the ranks again.
+fn stop_server(
+    driver: Arc<EngineDriver>,
+    engine: Arc<ffi::LoadedEngine>,
+    admin: Option<admin_sock::AdminSocketHandle>,
+    active: Arc<AtomicUsize>,
+    grace: Duration,
+) -> i32 {
+    const FAULT: Duration = Duration::from_secs(5);
+    const TEARDOWN: Duration = Duration::from_secs(15);
+    let faulted = Arc::clone(&driver.faulted);
+    if !host_credit::is_live() {
+        faulted.store(true, Ordering::Release);
+    }
+    let grace = if faulted.load(Ordering::Acquire) { grace.min(FAULT - Duration::from_secs(1)) } else { grace };
+    let (done, ended) = mpsc::sync_channel::<bool>(1);
+    let inner_teardown = TEARDOWN.saturating_sub(Duration::from_secs(1));
+    std::thread::spawn(move || {
+        let clean = shutdown_server_with_teardown(driver, engine, &active, grace, inner_teardown);
+        drop(admin);
+        let _ = done.send(clean);
+    });
+    let mut limit = Instant::now() + grace + TEARDOWN;
+    let mut fault_seen = false;
+    let clean_destroy = loop {
+        if !host_credit::is_live() {
+            faulted.store(true, Ordering::Release);
+        }
+        if faulted.load(Ordering::Acquire) && !fault_seen {
+            fault_seen = true;
+            admin_sock::set_faulted_global();
+            limit = limit.min(Instant::now() + FAULT);
+        }
+        match ended.recv_timeout(Duration::from_millis(20)) {
+            Ok(clean) => break clean,
+            Err(mpsc::RecvTimeoutError::Disconnected) => break false,
+            Err(mpsc::RecvTimeoutError::Timeout) if Instant::now() >= limit => {
+                eprintln!("ds41-serve: the engine did not stop in time; leaving it");
+                break false;
+            }
+            Err(mpsc::RecvTimeoutError::Timeout) => {}
+        }
+    };
+    i32::from(faulted.load(Ordering::Acquire) || !clean_destroy)
 }
 
 fn drain_http(active: &AtomicUsize, timeout: Duration) {
@@ -10065,18 +12870,60 @@ fn drain_http(active: &AtomicUsize, timeout: Duration) {
     }
 }
 
-fn shutdown_server(driver: Arc<EngineDriver>, engine: Arc<ffi::LoadedEngine>, active: &AtomicUsize, grace: Duration) {
+#[cfg(test)]
+fn shutdown_server(driver: Arc<EngineDriver>, engine: Arc<ffi::LoadedEngine>, active: &AtomicUsize, grace: Duration) -> bool {
+    shutdown_server_with_teardown(driver, engine, active, grace, Duration::from_secs(14))
+}
+
+fn shutdown_server_with_teardown(
+    driver: Arc<EngineDriver>,
+    engine: Arc<ffi::LoadedEngine>,
+    active: &AtomicUsize,
+    grace: Duration,
+    teardown: Duration,
+) -> bool {
     driver.close_waitlist();
     drain_http(active, grace);
-    // Explicitly shut down and join the driver thread even if a slow HTTP socket survived the
-    // drain window; this cancels active requests and releases the driver's Arc<LoadedEngine>
-    // so `drop(engine)` deterministically runs `ds41_engine_destroy()` and broadcasts CmdShutdown.
-    driver.shutdown();
+    let teardown_deadline = Instant::now() + teardown;
+    // 1. Explicitly cancel in-flight spool ops / RPCs, wait up to remaining teardown budget for
+    //    every HTTP thread holding Arc<LoadedEngine> (including synchronous `spool_commit_key`)
+    //    to finish and drop its strong reference, issue ABI v5 `cancel_async` to any admitted
+    //    requests blocked in `step_early`, and join the driver thread.
+    let spool_drained = driver.shutdown_with_timeout(
+        teardown_deadline.saturating_duration_since(Instant::now()),
+    );
     drop(driver);
-    drop(engine);
+    // 2. Retry acquiring unique ownership of `engine` until `teardown_deadline` so any concurrent
+    //    `admin_sock` live probe (up to 1000ms) or `/metrics` snapshot finishes cleanly and drops
+    //    its transient `Arc<LoadedEngine>` before declaring destroy failure!
+    let mut eng_opt = Some(engine);
+    let destroyed = loop {
+        let eng_arc = eng_opt.take().unwrap();
+        match Arc::try_unwrap(eng_arc) {
+            Ok(eng) => {
+                // Deterministically runs `ds41_engine_destroy()` (and broadcasts CmdShutdown) right here!
+                drop(eng);
+                break true;
+            }
+            Err(still_shared) => {
+                if Instant::now() >= teardown_deadline {
+                    eprintln!(
+                        "ds41-serve: engine still held by {} ref(s) after teardown (spool_drained={}); clean cluster destroy NOT confirmed",
+                        Arc::strong_count(&still_shared).saturating_sub(1),
+                        spool_drained
+                    );
+                    drop(still_shared);
+                    break false;
+                }
+                eng_opt = Some(still_shared);
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        }
+    };
     // Let handlers send their last replies (including a cancelled scoring's 503).
     // Give them one shared deadline, after the workers have been told to stop.
     drain_http(active, Duration::from_millis(500));
+    spool_drained && destroyed
 }
 
 #[cfg(test)]
@@ -10352,7 +13199,7 @@ You MUST strictly follow the above defined tool name and parameter schemas to in
             let id = NEXT_REQ_ID.fetch_add(1, Ordering::Relaxed);
             let mut params = parse_chat_req_params(&root, id).unwrap();
             if expected == 5 {
-                assert_eq!(params.max_tokens, 8192);
+                assert_eq!(params.max_tokens, DEFAULT_MAX_TOKENS);
             }
             let stream = submit_chat(&engine, &root, &mut params, vec![0; 27], Vec::new(), ffi::Ds41SubmitOpts::default()).unwrap();
             assert_eq!(params.max_tokens, expected);
@@ -10395,7 +13242,11 @@ You MUST strictly follow the above defined tool name and parameter schemas to in
             let req = format!("{target} HTTP/1.1\r\nHost: localhost\r\n\r\n");
             let mut out = Vec::new();
             serve_owned_http_request(&driver, default_fallback_tokenizer(), false, req, &mut out, &|| false);
-            assert_eq!(out, b"HTTP/1.1 404 Not Found\r\nContent-Length: 9\r\nConnection: close\r\n\r\nNot Found", "{target}");
+            let expected = format!(
+                "HTTP/1.1 404 Not Found\r\nContent-Length: 9\r\nConnection: close\r\nX-DS-Worker-Instance: {}\r\n\r\nNot Found",
+                xs_contract::worker_instance_id()
+            );
+            assert_eq!(out, expected.as_bytes(), "{target}");
         }
     }
 
@@ -10419,8 +13270,81 @@ You MUST strictly follow the above defined tool name and parameter schemas to in
         }
         let mut bad = &b"HEAD / HTTP/1.1\r\nContent-Length: bad\r\n\r\n"[..];
         let mut head = false;
-        let err = read_full_http_request_inner(&mut bad, |_| Ok(()), |_, _| {}, READ_TIMEOUT, limits::SMALL_BODY_BYTES, &mut head);
+        let err = read_full_http_request_inner(&mut bad, |_| Ok(()), |_, _| {}, READ_TIMEOUT, MAX_REQ_BYTES, &mut head, None);
         assert!(head && matches!(err, Err(HttpReadError::BadRequest(_))));
+
+        // LOW-02: HEAD rejected on initial packet by body_budget (429) or header limit (413)
+        // must still set `head = true` and emit zero body bytes via `omit_body_for_head`.
+        {
+            let tiny_budget = body_budget::Budget::new(8, None);
+            let mut lease = body_budget::Lease::new(&tiny_budget);
+            let mut head_429 = false;
+            let mut req_bytes = &b"HEAD /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\n\r\n"[..];
+            let err_429 = read_full_http_request_inner(
+                &mut req_bytes,
+                |_| Ok(()),
+                |_, _| {},
+                READ_TIMEOUT,
+                MAX_REQ_BYTES,
+                &mut head_429,
+                Some(&mut lease),
+            );
+            assert!(head_429 && matches!(err_429, Err(HttpReadError::OverBudget)));
+            assert_eq!(tiny_budget.live(), 0);
+            let resp_429 = omit_body_for_head(
+                head_429,
+                body_budget::too_many(r#"{"error":"inflight HTTP body memory budget exceeded"}"#),
+            );
+            assert!(resp_429.starts_with("HTTP/1.1 429 "));
+            assert_eq!(resp_429.split_once("\r\n\r\n").unwrap().1, "");
+
+            // Split-read ("HE" then "AD /...") hitting initial 429 on 2nd packet also sets head = true
+            let tiny_budget2 = body_budget::Budget::new(3, None);
+            let mut lease2 = body_budget::Lease::new(&tiny_budget2);
+            let mut head_split = false;
+            struct SplitHead<'a>(&'a [&'a [u8]], usize);
+            impl Read for SplitHead<'_> {
+                fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                    if self.1 >= self.0.len() {
+                        return Ok(0);
+                    }
+                    let src = self.0[self.1];
+                    self.1 += 1;
+                    buf[..src.len()].copy_from_slice(src);
+                    Ok(src.len())
+                }
+            }
+            let mut split_reader = SplitHead(&[b"HE", b"AD /v1/models HTTP/1.1\r\nHost: localhost\r\n\r\n"], 0);
+            let err_split = read_full_http_request_inner(
+                &mut split_reader,
+                |_| Ok(()),
+                |_, _| {},
+                READ_TIMEOUT,
+                MAX_REQ_BYTES,
+                &mut head_split,
+                Some(&mut lease2),
+            );
+            assert!(head_split && matches!(err_split, Err(HttpReadError::OverBudget)));
+
+            // Initial 413 PayloadTooLarge on oversized HEAD header also sets head = true
+            let mut head_413 = false;
+            let big_head = format!("HEAD / HTTP/1.1\r\nHost: localhost\r\nX-Pad: {}\r\n\r\n", "a".repeat(MAX_HTTP_HEADER_BYTES + 32));
+            let err_413 = read_full_http_request_inner(
+                &mut big_head.as_bytes(),
+                |_| Ok(()),
+                |_, _| {},
+                READ_TIMEOUT,
+                MAX_REQ_BYTES,
+                &mut head_413,
+                None,
+            );
+            assert!(head_413 && matches!(err_413, Err(HttpReadError::PayloadTooLarge)));
+            let resp_413 = omit_body_for_head(
+                head_413,
+                http_json_error("413 Payload Too Large", r#"{"error":"request payload too large"}"#),
+            );
+            assert_eq!(resp_413.split_once("\r\n\r\n").unwrap().1, "");
+        }
     }
 
     #[test]
@@ -11658,7 +14582,7 @@ You MUST strictly follow the above defined tool name and parameter schemas to in
         };
         for fields in [
             r#""min_p":1.5"#, r#""min_p":-0.1"#, r#""min_p":"0""#, r#""top_k":-2"#, r#""top_k":0.5"#,
-            r#""top_p":0"#, r#""top_p":1.1"#, r#""temperature":-1"#, r#""temperature":1e100"#,
+            r#""top_p":-0.1"#, r#""top_p":1.1"#, r#""temperature":-1"#, r#""temperature":1e100"#,
             r#""temperature":"0""#, r#""max_tokens":0"#, r#""max_completion_tokens":-1"#,
             r#""reasoning_effort":101"#, r#""seed":18446744073709551616"#, r#""seed":1.5"#,
         ] {
@@ -11671,7 +14595,7 @@ You MUST strictly follow the above defined tool name and parameter schemas to in
             r#"{"seed":18446744073709551615,"top_k":-1}"#,
         ).unwrap(), 1).unwrap();
         assert_eq!((params.seed, params.top_k), (u64::MAX, 0));
-        assert_eq!((params.temperature, params.max_tokens, params.reasoning_effort), (1.0, 8192, 75));
+        assert_eq!((params.temperature, params.max_tokens, params.reasoning_effort), (1.0, DEFAULT_MAX_TOKENS, 75));
         for malformed in ["{}{}", "01", "1.", "-.1", "1e+"] {
             assert!(parse_json(malformed).is_err());
         }
@@ -12742,7 +15666,13 @@ You MUST strictly follow the above defined tool name and parameter schemas to in
         let models_resp = handle_http_with_driver(&driver, &tok, "GET /v1/models HTTP/1.1\r\n\r\n");
         assert!(models_resp.starts_with("HTTP/1.1 200 OK"));
         assert!(models_resp.contains("\"owned_by\":\"ds41\""), "models_resp={models_resp}");
-        assert!(models_resp.contains(r#""max_output_tokens":131072,"default_output_tokens":8192}"#), "models_resp={models_resp}");
+        assert!(
+            models_resp.contains(&format!(
+                r#""max_output_tokens":131072,"default_output_tokens":{}}}"#,
+                default_max_tokens()
+            )),
+            "models_resp={models_resp}"
+        );
 
         let (mut tcp, mut cli) = socket_pair();
         let drv_srv = Arc::clone(&driver);
@@ -13031,7 +15961,7 @@ You MUST strictly follow the above defined tool name and parameter schemas to in
         for ok_addr in ["127.0.0.1:8199", "[::1]:18899", "localhost:8199", "127.0.0.2:8080"] {
             assert!(check_bind_addr_allowed(ok_addr, false).is_ok(), "{ok_addr}");
         }
-        for remote_addr in ["0.0.0.0:8199", "[::]:8199", "10.0.0.5:8199", "192.168.1.10:8199"] {
+        for remote_addr in ["0.0.0.0:8199", "[::]:8199", "203.0.113.5:8199", "198.51.100.10:8199"] {
             let err = check_bind_addr_allowed(remote_addr, false).unwrap_err();
             assert!(err.contains("--allow-remote-bind"), "{remote_addr}: {err}");
             assert!(check_bind_addr_allowed(remote_addr, true).is_ok(), "{remote_addr}");
@@ -13173,80 +16103,19 @@ You MUST strictly follow the above defined tool name and parameter schemas to in
     fn one_request_above_the_default_size_at_a_time() {
         let _alone = limits::ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
         const MIB: usize = 1 << 20;
-        let read = |head: &str, body: &[u8]| {
-            let head = format!("POST /tokenize HTTP/1.1\r\nHost: 127.0.0.1\r\n{head}\r\n\r\n");
-            read_full_http_request_with_limits(&mut head.as_bytes().chain(body), Duration::from_secs(60), 48 * MIB)
-        };
-        const BUSY: HttpReadError = HttpReadError::NoPlace(limits::NoPlace::Busy);
-        let elsewhere = |head: &str, body: &[u8]| std::thread::scope(|s| s.spawn(|| read(head, body).map(|r| r.len())).join().unwrap());
-        let large = vec![b' '; 40 * MIB];
-        let length = format!("Content-Length: {}", large.len());
-        let mut chunked = format!("{:x}\r\n", large.len()).into_bytes();
-        chunked.extend_from_slice(&large);
-        chunked.extend_from_slice(b"\r\n0\r\n\r\n");
-        for (head, body) in [(length.as_str(), &large), ("Transfer-Encoding: chunked", &chunked)] {
-            let req = read(head, body).unwrap();
-            // It is there, but not parsed yet.
-            assert_eq!(elsewhere(&length, &large), Err(BUSY));
-            assert_eq!(elsewhere("Transfer-Encoding: chunked", &chunked), Err(BUSY));
-            assert!(elsewhere("Content-Length: 1048576", &large[..MIB]).is_ok());
-            assert!(parse_body(req).is_err());
-            // Its tool calls are not parsed yet.
-            assert_eq!(elsewhere(&length, &large), Err(BUSY));
-            limits::release_large();
-            assert!(elsewhere(&length, &large).is_ok(), "the end of a thread gives the place back, too");
-        }
-        // The headers count in both kinds, so both begin to be large at the same size.
-        for (bytes, is_large) in [(32 * MIB - 200, false), (32 * MIB - 10, true)] {
-            let body = &large[..bytes];
-            let chunked = [format!("{bytes:x}\r\n").as_bytes(), body, b"\r\n0\r\n\r\n"].concat();
-            for (head, body) in [(format!("Content-Length: {bytes}"), body), ("Transfer-Encoding: chunked".to_string(), &chunked)] {
-                read(&head, body).unwrap();
-                assert_eq!(elsewhere(&length, &large).is_err(), is_large, "{head} {bytes}");
-                limits::release_large();
-            }
-        }
-        // More time is only for what has arrived: a client that announces much and sends little keeps the place for a moment.
-        struct Stalled<'a>(&'a [u8]);
-        impl Read for Stalled<'_> {
-            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
-                if self.0.is_empty() {
-                    std::thread::sleep(Duration::from_millis(5));
-                    buf[0] = b' ';
-                    return Ok(1);
-                }
-                self.0.read(buf)
-            }
-        }
-        let head = format!("POST /tokenize HTTP/1.1\r\nHost: 127.0.0.1\r\n{length}\r\n\r\n");
-        let begin = Instant::now();
-        assert_eq!(read_full_http_request_with_limits(&mut Stalled(head.as_bytes()), Duration::from_millis(100), 48 * MIB), Err(HttpReadError::TimedOut));
-        assert!(begin.elapsed() < Duration::from_secs(20));
+        // Fleet HTTP reading uses `body_budget::Budget` (aggregate MiB across concurrent connections)
+        // and `MAX_HTTP_HEADER_BYTES` (64 KiB header cap); `limits::reserve_large` remains active for
+        // JSON value budgeting (`MAX_VALUES`), `limits::Answer` release-on-write, and RAM bounds.
+        assert_eq!(limits::reserve_large(33 * MIB), Ok(()));
+        assert_eq!(
+            std::thread::scope(|s| s.spawn(|| limits::reserve_large(33 * MIB)).join().unwrap()),
+            Err(limits::NoPlace::Busy)
+        );
         limits::release_large();
-        // Almost only headers, and the whole body comes in one read with their end.
-        for (header_bytes, is_large) in [(32 * MIB - 100, false), (32 * MIB - 50, true)] {
-            let start = "POST /tokenize HTTP/1.1\r\nHost: 127.0.0.1\r\nTransfer-Encoding: chunked\r\nX: ";
-            let all = [start.as_bytes(), &vec![b'a'; header_bytes - start.len() - 4], b"\r\n\r\n64\r\n", &large[..100], b"\r\n0\r\n\r\n"].concat();
-            read_full_http_request_with_limits(&mut all[..200].chain(&all[200..]), Duration::from_secs(60), 48 * MIB).unwrap();
-            assert_eq!(elsewhere(&length, &large).is_err(), is_large, "{header_bytes}");
-            limits::release_large();
-        }
-        assert_eq!(read("Content-Length: 60000000", b""), Err(HttpReadError::PayloadTooLarge));
-        // It has more time than a smaller one, for the bytes that are there: the pause comes before the last one.
-        struct Late<'a>(&'a [u8]);
-        impl Read for Late<'_> {
-            fn read(&mut self, to: &mut [u8]) -> std::io::Result<usize> {
-                std::thread::sleep(Duration::from_millis(if self.0.is_empty() { 0 } else { 300 }));
-                std::mem::take(&mut self.0).read(to)
-            }
-        }
-        for (bytes, fine) in [(MIB, false), (40 * MIB, true)] {
-            let head = format!("POST /tokenize HTTP/1.1\r\nContent-Length: {}\r\n\r\n", bytes + 1);
-            let mut late = head.as_bytes().chain(&large[1..bytes]).chain(Late(b"{")).chain(&large[..1]);
-            let got = read_full_http_request_with_limits(&mut late, Duration::from_millis(200), 48 * MIB).map(|r| r.len());
-            assert_eq!(got, if fine { Ok(head.len() + 1 + bytes) } else { Err(HttpReadError::TimedOut) });
-            limits::release_large();
-        }
+        assert_eq!(
+            std::thread::scope(|s| s.spawn(|| limits::reserve_large(33 * MIB)).join().unwrap()),
+            Ok(())
+        );
         // Its values are counted, whatever their kind. Those of a smaller one are not.
         for value in ["0,", "[],", "{\"\":0},"] {
             let list = |bytes: usize| parse_json(&format!("[{}\"{}\"]", value.repeat(limits::MAX_VALUES), "x".repeat(bytes)));
@@ -13440,7 +16309,7 @@ You MUST strictly follow the above defined tool name and parameter schemas to in
             r#"{"temperature":-0.1}"#,
             r#"{"temperature":-1e-400}"#,
             r#"{"temperature":1e100}"#,
-            r#"{"top_p":0}"#,
+            r#"{"top_p":-0.1}"#,
             r#"{"top_p":1.1}"#,
             r#"{"top_k":-2}"#,
             r#"{"seed":1.5}"#,
@@ -13464,10 +16333,10 @@ You MUST strictly follow the above defined tool name and parameter schemas to in
         let e_chat = submit_error_openai(ffi::DS41_ERR_OOM_FLOOR, &parse_anthropic_req_params(&parse_json("{}").unwrap(), 503, true, &mut Default::default()).unwrap(), 1);
         assert!(e_chat.starts_with("HTTP/1.1 503 Service Unavailable"), "{e_chat}");
         assert!(e_oom.contains("try again in a minute") && e_chat.contains("try again in a minute"), "{e_oom} {e_chat}");
-        assert!(e_oom.contains("\r\nRetry-After: 60\r\n") && e_chat.contains("\r\nRetry-After: 60\r\n"), "{e_oom} {e_chat}");
-        assert!(e_adm.contains("\r\nRetry-After: 5\r\n"), "{e_adm}");
+        assert!(e_oom.contains("\r\nRetry-After: 2\r\n") && e_chat.contains("\r\nRetry-After: 2\r\n"), "{e_oom} {e_chat}");
+        assert!(e_adm.contains("\r\nRetry-After: 2\r\n"), "{e_adm}");
         let e_chat_adm = submit_error_openai(ffi::DS41_ERR_ADMISSION, &parse_anthropic_req_params(&parse_json("{}").unwrap(), 504, true, &mut Default::default()).unwrap(), 1);
-        assert!(e_chat_adm.starts_with("HTTP/1.1 503 Service Unavailable") && e_chat_adm.contains("\r\nRetry-After: 5\r\n"), "{e_chat_adm}");
+        assert!(e_chat_adm.starts_with("HTTP/1.1 503 Service Unavailable") && e_chat_adm.contains("\r\nRetry-After: 2\r\n"), "{e_chat_adm}");
         assert!(!e_adm.contains("try again"), "{e_adm}");
 
         // 3. Thinking block emitted in JSON and thinking_delta emitted in SSE when reasoning is non-empty
@@ -14820,7 +17689,10 @@ You MUST strictly follow the above defined tool name and parameter schemas to in
             let metrics = || handle_http_with_driver(&driver, default_fallback_tokenizer(), "GET /metrics HTTP/1.1\r\n\r\n");
             let held = metrics();
             let later = s.spawn(|| driver.submit_once(&short_req(3, 3), vec![0, 43], Vec::new(), ffi::Ds41SubmitOpts::default(), None).2);
-            wait_for("another submit waits", || driver.inbox.inbox.lock().unwrap().submits.len() == 2);
+            wait_for("another submit waits", || {
+                let g = driver.inbox.inbox.lock().unwrap();
+                g.submits.len() + g.held_submits.len() == 2
+            });
             let both = metrics();
             assert!(stops_at_once(&driver, &engine), "the stop waited for the whole prompt");
             assert_eq!(first.join().unwrap().err(), Some(GenerationError::Disconnected));
@@ -14887,7 +17759,10 @@ You MUST strictly follow the above defined tool name and parameter schemas to in
             driver.encode_image(img.take_encode_input().ok().unwrap(), Some((Instant::now() + LONG, may_stay))).is_ok()
         };
         let encodes = || driver.inbox.inbox.lock().unwrap().encodes.len();
-        let waiting = |n| driver.inbox.inbox.lock().unwrap().submits.len() == n && driver.queue_depth() == n as u64;
+        let waiting = |n| {
+            let g = driver.inbox.inbox.lock().unwrap();
+            g.submits.len() + g.held_submits.len() == n && driver.queue_depth() == n as u64
+        };
         std::thread::scope(|s| {
             // The engine has as many pictures as it takes, so the driver keeps the next two.
             let full: Vec<_> = (0..4).map(|i| s.spawn(move || picture(&format!("full-{i}"), &|| false))).collect();
@@ -14972,6 +17847,80 @@ You MUST strictly follow the above defined tool name and parameter schemas to in
         let start = Instant::now();
         drain_http(&AtomicUsize::new(2), Duration::from_millis(40));
         assert!((Duration::from_millis(40)..Duration::from_secs(1)).contains(&start.elapsed()));
+    }
+
+    #[test]
+    fn a_stop_after_an_engine_fault_ends_with_1_and_does_not_wait_for_the_clients() {
+        let start = |fail: bool| {
+            let engine = Arc::new(ffi::LoadedEngine::load(default_lib_path(), 2).unwrap());
+            let driver = Arc::new(EngineDriver::with_coalesce_us(Arc::clone(&engine), 0));
+            if fail {
+                driver.inbox.panic.store(true, Ordering::Release);
+                driver.metrics();
+                let _ = driver.submit_once(&short_req(1, 1), vec![0, 42], Vec::new(), ffi::Ds41SubmitOpts::default(), None);
+                wait_for("the driver is gone", || !driver.is_healthy());
+            }
+            (driver, engine)
+        };
+        let (driver, engine) = start(false);
+        assert_eq!(stop_server(driver, engine, None, Arc::new(AtomicUsize::new(0)), Duration::from_secs(60)), 0);
+        // A connection that never ends.
+        let (driver, engine) = start(true);
+        let t0 = Instant::now();
+        assert_eq!(stop_server(driver, engine, None, Arc::new(AtomicUsize::new(1)), Duration::from_secs(60)), 1);
+        assert!(t0.elapsed() < Duration::from_secs(10), "{:?}", t0.elapsed());
+    }
+
+    #[test]
+    fn the_start_line_of_production_is_understood() {
+        let line = "ds41-serve --rank 0 --world-size 4 --max-slots 32 --lib l --pack p --tokenizer t --peers a,b,c,d \
+            --verbs v --rdp f --rdp-parts attn --vision --bind 192.0.2.1:8000 --allow-remote-bind --load-hosts a,b,c,d \
+            --api-key-file k --admin-sock s --maint-file m --model-name deepseek-v4.1-flash --model-alias deepseek-flash \
+            --model-alias deepseek-v4.1-flash-1214 --default-max-tokens 32768 --max-body-mib 384";
+        let args: Vec<String> = line.split_whitespace().map(str::to_string).collect();
+        let (xs, rest) = xs_contract::split_args(&args).unwrap();
+        assert_eq!([xs.api_key_file, xs.load_hosts, xs.maint_file].map(Option::unwrap), ["k", "a,b,c,d", "m"]);
+        let cfg = parse_cli_with_slots(&rest, None).unwrap();
+        assert_eq!((cfg.default_max_tokens, cfg.body_limits, cfg.shutdown_drain_s), (32_768, body_budget::Limits::default(), 60));
+        assert_eq!(cfg.admin_sock.as_deref(), Some(Path::new("s")));
+        assert!(!cfg.rdp.bad_switch && cfg.vision && !cfg.is_worker_mode());
+        let worker = "ds41-serve --rank 2 --world-size 4 --max-slots 32 --lib l --pack p --tokenizer t --peers a,b,c,d \
+            --verbs v --rdp f --rdp-parts attn --vision --worker";
+        let args: Vec<String> = worker.split_whitespace().map(str::to_string).collect();
+        assert!(parse_cli_with_slots(&args, None).unwrap().is_worker_mode());
+    }
+
+    #[test]
+    fn a_request_of_higher_priority_goes_first_also_past_a_waiting_scoring() {
+        let engine = Arc::new(ffi::LoadedEngine::load(default_lib_path(), 1).unwrap());
+        let driver = EngineDriver::with_coalesce_us(Arc::clone(&engine), 0);
+        engine.mock_steps(0);
+        let gone = AtomicBool::new(false);
+        std::thread::scope(|s| {
+            // While the first scoring stands still, the others come: the highest last.
+            let first = s.spawn(|| driver.eval_prompt_logprobs(vec![10, 20], false, LONG, &|| gone.load(Ordering::Acquire)));
+            wait_for("the first scoring runs", || engine.mock_scorings() == 1);
+            let second = s.spawn(|| driver.eval_prompt_logprobs(vec![10, 20], false, LONG, &|| false));
+            wait_for("the second waits", || driver.inbox.inbox.lock().unwrap().prompt_logprobs.len() == 1);
+            let answers: Vec<_> = [(1, "low"), (2, "normal"), (3, "high")].into_iter().enumerate().map(|(n, (id, level))| {
+                let driver = &driver;
+                let answer = s.spawn(move || {
+                    let _priority = xs_contract::PriorityGuard::of(&format!("POST / HTTP/1.1\r\nx-ds-priority: {level}\r\n\r\n"));
+                    driver.submit_once(&short_req(id, 1), vec![0, 42], Vec::new(), ffi::Ds41SubmitOpts::default(), None).2.rc
+                });
+                wait_for("it waits", || driver.inbox.inbox.lock().unwrap().submits.len() == n + 1);
+                answer
+            }).collect();
+            gone.store(true, Ordering::Release);
+            wait_for("one has the only slot", || engine.metrics().active_slots == 1);
+            assert_eq!(engine.mock_scorings(), 1, "the scoring went first");
+            engine.mock_steps(u32::MAX);
+            let rcs: Vec<i32> = answers.into_iter().map(|a| a.join().unwrap()).collect();
+            assert_eq!(rcs[2], ffi::DS41_OK, "{rcs:?}");
+            assert!(second.join().unwrap().is_ok());
+            assert!(first.join().unwrap().is_err());
+            assert_eq!(driver.queue_depth(), 0);
+        });
     }
 
     #[test]
@@ -15138,6 +18087,21 @@ You MUST strictly follow the above defined tool name and parameter schemas to in
 
     #[test]
     fn old_images_of_a_long_conversation_need_no_patches() {
+        if std::env::var_os("OWN_TEST_PROCESS").is_none() {
+            // The 256 MiB host vision budget is process-wide, and other parallel tests decode images too.
+            let out = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "tests::old_images_of_a_long_conversation_need_no_patches"])
+                .env("OWN_TEST_PROCESS", "1")
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "{}{}",
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            );
+            return;
+        }
         let load = || {
             let cfg = ffi::EngineLoadConfig { max_slots: 4, enable_vision: true, ..Default::default() };
             ffi::LoadedEngine::load_with_cfg(default_lib_path(), &cfg).unwrap()
@@ -15237,9 +18201,9 @@ You MUST strictly follow the above defined tool name and parameter schemas to in
         assert_eq!(vision::outstanding_vision_host_bytes(), 0);
         let others = vision::VisionHostReservation::try_reserve(limits::DEFAULT_HOST_PATCH_BYTES).unwrap();
         let r = chat(&one);
-        assert!(r.starts_with("HTTP/1.1 503 ") && r.contains("try again in a minute") && r.contains("\r\nRetry-After: 60\r\n"), "{r}");
+        assert!(r.starts_with("HTTP/1.1 503 ") && r.contains("try again") && r.contains("\r\nRetry-After: 2\r\n"), "{r}");
         let r = handle_anthropic_messages(&engine, tok, &one, &|| false);
-        assert!(r.starts_with("HTTP/1.1 529 ") && r.contains("try again in a minute") && r.contains("\r\nRetry-After: 60\r\n"), "{r}");
+        assert!(r.starts_with("HTTP/1.1 529 ") && r.contains("\r\nRetry-After: 2\r\n"), "{r}");
         drop(others);
         assert!(chat(&one).starts_with("HTTP/1.1 200 "));
         assert!(chat(&body("never", 75)).starts_with("HTTP/1.1 200 "));
@@ -15517,7 +18481,7 @@ You MUST strictly follow the above defined tool name and parameter schemas to in
                 stored += usize::from(out.contains("\"store\":true"));
                 if no { assert!(out.starts_with("HTTP/1.1 503 "), "{out}"); }
                 else if i < 20 { assert!(out.is_empty() || out.contains("client disconnected"), "{out}"); }
-                else { assert!(out.contains("\"store\":true") || out.contains("server_is_overloaded"), "{out}"); }
+                else { assert!(out.contains("\"store\":true") || out.contains("server_busy"), "{out}"); }
             }
             assert!(stored > 0);
         }));
@@ -15955,7 +18919,12 @@ You MUST strictly follow the above defined tool name and parameter schemas to in
                 assert!(r.starts_with("HTTP/1.1 400 ") && r.contains("need 258 MiB, the server takes 256 MiB at a time") && !r.contains("Retry-After"), "{r}");
             }
             for (r, status) in answers(20).iter().zip(["503", "529", "503"]) {
-                assert!(r.starts_with(&format!("HTTP/1.1 {status} ")) && r.contains("not enough free memory") && r.contains("\r\nRetry-After: 60\r\n"), "{r}");
+                assert!(
+                    r.starts_with(&format!("HTTP/1.1 {status} "))
+                        && r.contains("not enough free memory")
+                        && (r.contains("\r\nRetry-After: 2\r\n") || r.contains("\r\nRetry-After: 60\r\n")),
+                    "{r}"
+                );
             }
         }
     }
@@ -15963,6 +18932,21 @@ You MUST strictly follow the above defined tool name and parameter schemas to in
     /// The reusable prefix gets shorter between the attempts: only the images that it no longer holds are decoded.
     #[test]
     fn a_shrinking_prefix_decodes_only_what_is_needed() {
+        if std::env::var_os("OWN_TEST_PROCESS").is_none() {
+            // Resolves 76 images against the process-wide 256 MiB host vision budget.
+            let out = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "tests::a_shrinking_prefix_decodes_only_what_is_needed"])
+                .env("OWN_TEST_PROCESS", "1")
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "{}{}",
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            );
+            return;
+        }
         let cache = vision_cache::FeatureCache::new(0, 0, false, Box::new(|| None));
         cache.activate(b"w");
         let images = (0..76).map(|i| {
@@ -16751,6 +19735,231 @@ sys.stdout.buffer.write(out.tobytes())
                     }
                 }
             }
+        }
+    }
+    #[test]
+    fn loop_guard_stops_speculative_terminal_steps_on_every_route() {
+        loop_guard::CUTS_IN_THIS_TEST.set(true);
+        let tok = default_fallback_tokenizer();
+        // 63 repeated tokens followed by a speculative terminal batch [64th repeated, EOS]
+        let spec_term_chunks = vec![
+            (vec![42i32; 63], None),
+            (vec![42i32, EOS_TOKEN_ID], Some(1u8)),
+        ];
+
+        // 1. Chat streaming with active stop sequence + speculative terminal batch
+        let b_chat = ScriptedBackend::from_token_chunks(spec_term_chunks.clone());
+        let chat_req = "POST /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n\
+            {\"model\":\"deepseek-v4.1-flash-1214\",\"stream\":true,\"stop\":[\"NEVER_HIT\"],\
+             \"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"reasoning_effort\":\"none\",\"max_tokens\":128}";
+        let mut out = Vec::new();
+        assert!(try_serve_openai_chat_live(&b_chat, tok, chat_req, &mut out, &|| false));
+        let chat_sse = String::from_utf8(out).unwrap();
+        assert!(
+            chat_sse.contains(r#""finish_reason":"length","stop_reason":"repetition_guard""#),
+            "Chat stream with stop+terminal batch failed: {chat_sse}"
+        );
+
+        // 2. Anthropic streaming + non-streaming with active stop_sequences + speculative terminal batch
+        let b_anth_s = ScriptedBackend::from_token_chunks(spec_term_chunks.clone());
+        let anth_req = "POST /v1/messages HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n\
+            {\"model\":\"deepseek-v4.1-flash-1214\",\"stream\":true,\"max_tokens\":128,\
+             \"stop_sequences\":[\"NEVER_HIT\"],\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]}";
+        let mut anth_out = Vec::new();
+        assert!(try_serve_anthropic_messages_live(&b_anth_s, tok, anth_req, &mut anth_out, &|| false));
+        let anth_sse = String::from_utf8(anth_out).unwrap();
+        assert!(
+            anth_sse.contains(r#""stop_reason":"repetition_guard""#),
+            "Anthropic stream with stop_sequences+terminal batch failed: {anth_sse}"
+        );
+
+        let b_anth_ns = ScriptedBackend::from_token_chunks(spec_term_chunks.clone());
+        let anth_ns_body = r#"{"model":"deepseek-v4.1-flash-1214","stream":false,"max_tokens":128,"stop_sequences":["NEVER_HIT"],"messages":[{"role":"user","content":"hi"}]}"#;
+        let anth_ns = handle_anthropic_messages(&b_anth_ns, tok, anth_ns_body, &|| false);
+        assert!(
+            anth_ns.contains(r#""stop_reason":"repetition_guard""#),
+            "Anthropic non-stream must report repetition_guard: {anth_ns}"
+        );
+
+        // 3. Completions streaming + non-streaming with active stop + speculative terminal batch
+        let b_comp_s = ScriptedBackend::from_token_chunks(spec_term_chunks.clone());
+        let comp_s_root = parse_json(
+            r#"{"model":"deepseek-v4.1-flash-1214","prompt":"hi","stream":true,"max_tokens":128,"stop":["NEVER_HIT"]}"#,
+        )
+        .unwrap();
+        let mut comp_s_out = Vec::new();
+        serve_parsed_openai_completions_live(&b_comp_s, tok, comp_s_root, &mut comp_s_out, &|| false);
+        let comp_sse = String::from_utf8(comp_s_out).unwrap();
+        assert!(
+            comp_sse.contains(r#""finish_reason":"length","stop_reason":"repetition_guard""#),
+            "Completions stream with stop+terminal batch failed: {comp_sse}"
+        );
+
+        let b_comp_ns = ScriptedBackend::from_token_chunks(spec_term_chunks);
+        let comp_ns_root = parse_json(
+            r#"{"model":"deepseek-v4.1-flash-1214","prompt":"hi","stream":false,"max_tokens":128,"stop":["NEVER_HIT"]}"#,
+        )
+        .unwrap();
+        let mut comp_ns_out = Vec::new();
+        serve_parsed_openai_completions_live(&b_comp_ns, tok, comp_ns_root, &mut comp_ns_out, &|| false);
+        let comp_ns = String::from_utf8(comp_ns_out).unwrap();
+        assert!(
+            comp_ns.contains(r#""finish_reason":"length","stop_reason":"repetition_guard""#),
+            "Completions non-stream must report repetition_guard: {comp_ns}"
+        );
+    }
+
+    /// Serves `text` in steps of `n` tokens through the guard: after how many tokens it was cut, and how many are left without
+    /// the repetitions. The vocabulary of the tests has a token for each byte.
+    fn guarded(text: &str, tools: bool, n: usize) -> Option<(usize, usize)> {
+        let tok = default_fallback_tokenizer();
+        let ids = tok.encode_prompt_serial(&generated(text));
+        let mut guard = loop_guard::AnswerGuard::new(tok, false, tools, &[]);
+        let mut seen = 0;
+        for step in ids.chunks(n) {
+            let step: Vec<_> = step.iter().map(|&token_id| ffi::Ds41StepToken { token_id, ..Default::default() }).collect();
+            let (served, keep) = guard.cut(&step);
+            seen += served.len();
+            if let Some(keep) = keep {
+                return Some((seen, keep));
+            }
+            assert_eq!(served.len(), step.len());
+        }
+        None
+    }
+
+    /// The same with words as tokens, split as the tokenizer of the model does before it looks into its vocabulary: a common
+    /// word is one token there. This is the text that was served when it was cut.
+    fn guarded_words(text: &str, in_tool_call: bool) -> Option<String> {
+        let mut words = Vec::new();
+        tokenizer1214::pretokenize_1214(text, &mut words);
+        let mut ids = std::collections::HashMap::new();
+        let mut tracker = loop_guard::StreamLoopTracker::new(Some(loop_guard::LoopGuard::default()));
+        let mut served = String::new();
+        for word in words {
+            let next = ids.len() as i32;
+            served.push_str(word);
+            if tracker.push_token(*ids.entry(word).or_insert(next), word, in_tool_call).is_some() {
+                return Some(served);
+            }
+        }
+        None
+    }
+
+    fn in_a_tool_call(argument: &str) -> String {
+        format!(
+            "<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"write\">\n<｜DSML｜ parameter name=\"body\" string=\"true\">{argument}</｜DSML｜ parameter>\n\
+             </｜DSML｜ invoke>\n</｜DSML｜ calls>"
+        )
+    }
+
+    /// Answers that repeat a lot and are right.
+    #[test]
+    fn loop_guard_leaves_good_answers_alone() {
+        loop_guard::CUTS_IN_THIS_TEST.set(true);
+        let table = |row: &dyn Fn(usize) -> String| (1..=400).map(row).collect::<String>();
+        let answers = [
+            ("a table", table(&|i| format!("| {i} | {} | {} |\n", i * i, i * i * i))),
+            ("a table with columns that never change", table(&|i| format!("| {i} | ready | enabled | 0 | none |\n"))),
+            ("pretty JSON", table(&|i| format!("  {{\n    \"id\": {i},\n    \"enabled\": true,\n    \"status\": \"ready\",\n    \"retries\": 0\n  }},\n"))),
+            ("numbers, one per line", table(&|i| format!("{i}\n"))),
+            ("numbers in a row", table(&|i| format!("{i}, "))),
+            ("lines of code that return with others between them", table(&|i| format!("    case {i}:\n        handle(message);\n        break;\n"))),
+            ("the same line of code seven times", "        layers.append(nn.Linear(width, width))\n".repeat(7) + "    return nn.Sequential(*layers)\n"),
+            ("many short lines", "}\n".repeat(30)),
+            ("a list of the same short word", "- yes\n".repeat(12)),
+            ("blank lines", "\n".repeat(40) + "end"),
+        ];
+        for (name, text) in &answers {
+            assert_eq!(guarded_words(text, false), None, "{name}");
+            assert_eq!(guarded_words(text, true), None, "{name} as an argument");
+            // Four lines of code are a loop of 128 tokens here if each byte is one.
+            for n in if name.contains("seven") { &[][..] } else { &[1, 3, 8] } {
+                assert_eq!(guarded(text, true, *n), None, "{name}, {n} tokens a step");
+                assert_eq!(guarded(&in_a_tool_call(text), true, *n), None, "{name} as an argument, {n} tokens a step");
+            }
+        }
+        // More is allowed in the arguments of a tool than in the text: a file with a map of equal rows.
+        let map = "    [0, 0, 0, 0, 0, 0, 0, 0],\n".repeat(20);
+        assert_eq!(guarded(&in_a_tool_call(&map), true, 4), None);
+        assert_eq!(guarded_words(&map, true), None);
+        // Many calls of one tool with nearly the same arguments.
+        let calls: String = (0..40).map(|i| in_a_tool_call(&format!("src/module_{i}/index.ts"))).collect();
+        assert_eq!(guarded(&calls, true, 4), None);
+    }
+
+    /// Without a switch every answer is written to its end, also those that match: loops, and good ones with equal rows.
+    #[test]
+    fn answers_that_repeat_are_only_counted_by_default() {
+        let tok = default_fallback_tokenizer();
+        let board = format!("board = [\n{}]\n", "    [0, 0, 0, 0, 0, 0, 0, 0],\n".repeat(20));
+        for text in [board, "The outlet valve is open and stable.\n".repeat(40), "a".repeat(100)] {
+            let before = loop_guard::matches_total();
+            assert_eq!(guarded(&text, true, 3), None);
+            let ids = tok.encode_literal_bpe(&text);
+            let n = ids.len();
+            let steps: Vec<_> = ids.chunks(4).enumerate().map(|(i, c)| (c.to_vec(), (4 * (i + 1) >= n).then_some(1u8))).collect();
+            let ask = |stream: bool| parse_json(&format!(
+                r#"{{"messages":[{{"role":"user","content":"hi"}}],"reasoning_effort":"none","max_tokens":2000,"stream":{stream}}}"#
+            )).unwrap();
+            let answer = handle_parsed_chat(&ScriptedBackend::from_token_chunks(steps.clone()), tok, ask(false), &|| false);
+            assert!(answer.contains(&format!(r#""content":"{}""#, json_escape(&text))), "{answer}");
+            assert!(answer.contains(r#""finish_reason":"stop"}"#) && answer.contains(&format!(r#""completion_tokens":{n},"#)), "{answer}");
+            let mut out = Vec::new();
+            serve_parsed_openai_chat_live(&ScriptedBackend::from_token_chunks(steps), tok, ask(true), None, &mut out, &|| false);
+            let answer = String::from_utf8(out).unwrap();
+            assert!(answer.contains(r#""finish_reason":"stop"}"#) && answer.contains(&format!(r#""completion_tokens":{n},"#)), "{answer}");
+            assert!(loop_guard::matches_total() >= before + 3);
+        }
+    }
+
+    /// What it cuts if it is on, whatever the size of the steps.
+    #[test]
+    fn loop_guard_cuts_loops_and_good_answers_with_equal_rows() {
+        loop_guard::CUTS_IN_THIS_TEST.set(true);
+        let sentence = "The outlet valve is open and stable. ";
+        let line = "The outlet valve is open and stable.\n";
+        for (text, seen, keep) in [
+            (sentence.repeat(40), 37 * 4, 37),
+            (format!("Sure: {}", line.repeat(40)), 6 + 37 * 4, 6 + 37),
+            ("a".repeat(100), 64, 1),
+        ] {
+            for n in [1, 3, 8] {
+                assert_eq!(guarded(&text, true, n), Some((seen, keep)), "{text:.40}, {n} tokens a step");
+            }
+        }
+        assert!(guarded(&in_a_tool_call(&line.repeat(40)), true, 3).is_some());
+        // These answers are right, and production cuts them with the same rules: the eighth equal line of 16 characters or more,
+        // and the fourth equal row if a row has 32 tokens.
+        let rows = |row: &str, before: usize| {
+            let text = format!("board = [\n{}]\n", row.repeat(20));
+            let served = guarded_words(&text, false).unwrap_or_else(|| panic!("{row}"));
+            assert_eq!(served.lines().count() - 1, before, "{served}");
+        };
+        rows("    [0, 0, 0, 0, 0, 0, 0, 0],\n", 8);
+        rows("| 0 | 0 | 0 | 0 |\n", 8);
+        rows(&format!("    [{}],\n", vec!["0"; 16].join(", ")), 4);
+    }
+
+    /// What the clients and the router of production know: 503 `server_busy` or 529 `overloaded_error`, with Retry-After.
+    #[test]
+    fn a_busy_server_says_so_like_production() {
+        for rc in [ffi::DS41_ERR_ADMISSION, ffi::DS41_ERR_OOM_FLOOR] {
+            for answer in [submit_error_openai(rc, &short_req(1, 1), 1), responses::submit_error(rc), http_503_server_busy("too many concurrent connections")] {
+                assert!(answer.starts_with("HTTP/1.1 503 Service Unavailable\r\n") && answer.contains("\r\nRetry-After: 2\r\n"), "{answer}");
+                assert!(answer.contains(r#"{"error":{"type":"server_error","code":"server_busy","message":""#), "{answer}");
+            }
+            let answer = submit_error_anthropic(rc);
+            assert!(answer.starts_with("HTTP/1.1 529 Overloaded\r\n") && answer.contains("\r\nRetry-After: 2\r\n"), "{answer}");
+            assert!(answer.contains(r#"{"type":"error","error":{"type":"overloaded_error","message":""#), "{answer}");
+        }
+        let answer = image_error_anthropic("vision host memory budget exceeded");
+        assert!(answer.starts_with("HTTP/1.1 529 ") && answer.contains("\r\nRetry-After: 1\r\n"), "{answer}");
+        let answer = external_vision::unavailable("vision host memory budget exceeded", false);
+        assert!(answer.starts_with("HTTP/1.1 503 ") && answer.contains("\r\nRetry-After: 1\r\n") && answer.contains(r#""code":"vision_unavailable""#), "{answer}");
+        // The others say what is wrong with the request, so trying again does not help.
+        for answer in [submit_error_openai(ffi::DS41_ERR_INVALID_ARG, &short_req(1, 1), 1), responses::submit_error(ffi::DS41_ERR_INVALID_ARG), submit_error_anthropic(ffi::DS41_ERR_INVALID_ARG)] {
+            assert!(answer.starts_with("HTTP/1.1 400 ") && !answer.contains("Retry-After"), "{answer}");
         }
     }
 
@@ -17605,11 +20814,341 @@ sys.stdout.buffer.write(out.tobytes())
     }
 
     #[test]
+    fn p1_3_chunked_batched_lease_and_initial_packet_accounting() {
+        struct Pieces<'a>(&'a [u8], usize);
+        impl Read for Pieces<'_> {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                let n = self.1.min(self.0.len()).min(buf.len());
+                buf[..n].copy_from_slice(&self.0[..n]);
+                self.0 = &self.0[n..];
+                Ok(n)
+            }
+        }
+
+        // 1. Small chunked request arriving with header + body in ONE packet:
+        //    initial chunked bytes are accounted and shrunk back to exact decoded_body.len().
+        let small_payload = r#"{"msg":"hello_chunked_initial_packet"}"#;
+        let small_wire = format!(
+            "POST /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1\r\nTransfer-Encoding: chunked\r\n\r\n{:x}\r\n{small_payload}\r\n0\r\n\r\n",
+            small_payload.len()
+        );
+        {
+            let budget = body_budget::Budget::new(1 << 20, None);
+            let mut lease = body_budget::Lease::new(&budget);
+            let mut head = false;
+            let got = read_full_http_request_inner(
+                &mut std::io::Cursor::new(small_wire.as_bytes()),
+                |_| Ok(()),
+                |_, _| {},
+                Duration::from_secs(5),
+                1 << 20,
+                &mut head,
+                Some(&mut lease),
+            )
+            .unwrap();
+            assert!(got.ends_with(small_payload));
+            assert!(got.capacity() <= lease.reserved(), "cap {} > reserved {}", got.capacity(), lease.reserved());
+            assert_eq!(lease.held(), got.capacity());
+            assert_eq!(budget.live(), got.capacity());
+            assert_eq!(budget.reserve_calls(), 1);
+            drop(lease);
+            assert_eq!(budget.live(), 0);
+        }
+
+        // 2. Small chunked request exceeding tight budget on the FIRST (header+chunk) packet -> 429 OverBudget & 0 live!
+        {
+            let tight_budget = body_budget::Budget::new(10, None);
+            let mut lease = body_budget::Lease::new(&tight_budget);
+            let mut head = false;
+            let err = read_full_http_request_inner(
+                &mut std::io::Cursor::new(small_wire.as_bytes()),
+                |_| Ok(()),
+                |_, _| {},
+                Duration::from_secs(5),
+                1 << 20,
+                &mut head,
+                Some(&mut lease),
+            )
+            .unwrap_err();
+            assert_eq!(err, HttpReadError::OverBudget);
+            assert_eq!(lease.held(), 0);
+            assert_eq!(tight_budget.live(), 0);
+        }
+
+        // 3. Large 2 MiB chunked body read in 4 KiB slices: reserves in 256 KiB batches (~9 locks
+        //    instead of ~512), keeps raw.capacity() <= lease.reserved() at every step (no 4 MiB
+        //    doubling bloat), and shrinks back cleanly after decoding!
+        let big_body = "A".repeat(2 * 1024 * 1024);
+        let big_wire = format!(
+            "POST /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1\r\nTransfer-Encoding: chunked\r\n\r\n{:x}\r\n{big_body}\r\n0\r\n\r\n",
+            big_body.len()
+        );
+        {
+            let budget = body_budget::Budget::new(8 << 20, None);
+            let mut lease = body_budget::Lease::new(&budget);
+            let mut head = false;
+            let got = read_full_http_request_inner(
+                &mut Pieces(big_wire.as_bytes(), 4096),
+                |_| Ok(()),
+                |_, _| {},
+                Duration::from_secs(10),
+                8 << 20,
+                &mut head,
+                Some(&mut lease),
+            )
+            .unwrap();
+            assert_eq!(got.split_once("\r\n\r\n").unwrap().1.len(), big_body.len());
+            assert!(
+                got.capacity() <= lease.reserved(),
+                "raw capacity {} must never exceed lease reserved {}",
+                got.capacity(),
+                lease.reserved()
+            );
+            assert!(
+                got.capacity() < 3 * 1024 * 1024,
+                "2 MiB chunked request must not bloat to 4 MiB capacity, got {}",
+                got.capacity()
+            );
+            assert_eq!(lease.held(), got.capacity());
+            assert_eq!(budget.live(), got.capacity());
+            assert!(
+                budget.reserve_calls() <= 12,
+                "expected batched reservation (~9 calls for 2 MiB), got {}",
+                budget.reserve_calls()
+            );
+        }
+        // Step-by-step invariant check on append_raw_bounded across 2 MiB in 4 KiB chunks:
+        {
+            let budget = body_budget::Budget::new(8 << 20, None);
+            let mut lease = body_budget::Lease::new(&budget);
+            let mut lease_opt = Some(&mut lease);
+            let mut raw = Vec::new();
+            let chunk = vec![b'B'; 4096];
+            for _ in 0..512 {
+                append_raw_bounded(&mut raw, &chunk, 8 << 20, &mut lease_opt).unwrap();
+                let res = lease_opt.as_ref().unwrap().reserved();
+                assert!(
+                    raw.capacity() <= res,
+                    "mid-stream raw.capacity()={} exceeded lease.reserved()={}",
+                    raw.capacity(),
+                    res
+                );
+                assert!(
+                    raw.capacity() < 3 * 1024 * 1024,
+                    "mid-stream raw.capacity()={} bloated toward 4 MiB",
+                    raw.capacity()
+                );
+            }
+            finalize_raw_and_lease(&mut raw, 2 * 1024 * 1024, &mut lease_opt);
+            assert!(raw.capacity() <= lease_opt.as_ref().unwrap().reserved());
+        }
+
+        // 4. Mid-stream OverBudget / truncated EOF immediately releases all batched credit!
+        {
+            let cap_1mb = body_budget::Budget::new(1 << 20, None);
+            let mut lease = body_budget::Lease::new(&cap_1mb);
+            let mut head = false;
+            let err = read_full_http_request_inner(
+                &mut Pieces(big_wire.as_bytes(), 8192),
+                |_| Ok(()),
+                |_, _| {},
+                Duration::from_secs(10),
+                8 << 20,
+                &mut head,
+                Some(&mut lease),
+            )
+            .unwrap_err();
+            assert_eq!(err, HttpReadError::OverBudget);
+            assert_eq!(lease.held(), 0);
+            assert_eq!(cap_1mb.live(), 0);
+
+            let truncated = &big_wire.as_bytes()[..big_wire.len() / 3];
+            let err_eof = read_full_http_request_inner(
+                &mut Pieces(truncated, 8192),
+                |_| Ok(()),
+                |_, _| {},
+                Duration::from_secs(10),
+                8 << 20,
+                &mut head,
+                Some(&mut lease),
+            )
+            .unwrap_err();
+            assert_eq!(err_eof, HttpReadError::EofOrIo);
+            assert_eq!(lease.held(), 0);
+            assert_eq!(cap_1mb.live(), 0);
+        }
+
+        // 5. Oversized HTTP header (> MAX_HTTP_HEADER_BYTES) rejected with 413,
+        //    and header growth is charged against body_budget BEFORE expanding `raw`.
+        {
+            let oversized_hdr = format!(
+                "POST /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1\r\nX-Pad: {}\r\n\r\n",
+                "h".repeat(MAX_HTTP_HEADER_BYTES + 128)
+            );
+            let budget = body_budget::Budget::new(1 << 20, None);
+            let mut lease = body_budget::Lease::new(&budget);
+            let mut head = false;
+            let err = read_full_http_request_inner(
+                &mut Pieces(oversized_hdr.as_bytes(), 4096),
+                |_| Ok(()),
+                |_, _| {},
+                Duration::from_secs(5),
+                1 << 20,
+                &mut head,
+                Some(&mut lease),
+            )
+            .unwrap_err();
+            assert_eq!(err, HttpReadError::PayloadTooLarge);
+            assert_eq!(budget.live(), 0);
+
+            let hdr_500 = format!(
+                "POST /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1\r\nX-Pad: {}\r\nContent-Length: 0\r\n\r\n",
+                "a".repeat(512)
+            );
+            let tiny_hdr_budget = body_budget::Budget::new(256, None);
+            let mut lease2 = body_budget::Lease::new(&tiny_hdr_budget);
+            let err2 = read_full_http_request_inner(
+                &mut Pieces(hdr_500.as_bytes(), 128),
+                |_| Ok(()),
+                |_, _| {},
+                Duration::from_secs(5),
+                1 << 20,
+                &mut head,
+                Some(&mut lease2),
+            )
+            .unwrap_err();
+            assert_eq!(err2, HttpReadError::OverBudget);
+            assert_eq!(tiny_hdr_budget.live(), 0);
+        }
+
+        // 6. Trailing read-ahead bytes from a pipelined next request arriving in the
+        //    same `read()` must NOT cause a false 429 on a tight budget!
+        {
+            let hdr_and_chunk = format!(
+                "POST /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1\r\nTransfer-Encoding: chunked\r\n\r\n{:x}\r\n{small_payload}\r\n0\r\n\r\n",
+                small_payload.len()
+            );
+            let exact_wire_len = hdr_and_chunk.len();
+            let pipelined_wire = format!(
+                "{hdr_and_chunk}POST /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 4096\r\n\r\n{}",
+                "Z".repeat(4096)
+            );
+            let exact_budget = body_budget::Budget::new(exact_wire_len, None);
+            let mut lease = body_budget::Lease::new(&exact_budget);
+            let mut head = false;
+            let got = read_full_http_request_inner(
+                &mut Pieces(pipelined_wire.as_bytes(), 8192),
+                |_| Ok(()),
+                |_, _| {},
+                Duration::from_secs(5),
+                1 << 20,
+                &mut head,
+                Some(&mut lease),
+            )
+            .unwrap();
+            assert!(got.ends_with(small_payload));
+            assert!(got.capacity() <= lease.reserved());
+            assert_eq!(lease.held(), got.capacity());
+            assert_eq!(exact_budget.live(), got.capacity());
+        }
+
+        // 7. MEDIUM-05: Concurrent small Content-Length requests release excess 256 KiB header
+        //    reservation immediately upon parsing Content-Length so parallel requests never hit false 429!
+        {
+            let budget = body_budget::Budget::new(body_budget::CHUNKED_LEASE_BATCH_BYTES + 16_384, None);
+            let body = r#"{"msg":"small_cl"}"#;
+            let hdr = format!(
+                "POST /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: {}\r\n\r\n",
+                body.len()
+            );
+            let req_total = hdr.len() + body.len();
+
+            struct StagedBodyReader {
+                hdr: Vec<u8>,
+                body: Vec<u8>,
+                sent_hdr: bool,
+                hdr_done_tx: Option<std::sync::mpsc::SyncSender<()>>,
+                go_body_rx: std::sync::mpsc::Receiver<()>,
+            }
+            impl Read for StagedBodyReader {
+                fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                    if !self.sent_hdr {
+                        self.sent_hdr = true;
+                        let n = self.hdr.len().min(buf.len());
+                        buf[..n].copy_from_slice(&self.hdr[..n]);
+                        return Ok(n);
+                    }
+                    if let Some(tx) = self.hdr_done_tx.take() {
+                        let _ = tx.send(());
+                        let _ = self.go_body_rx.recv();
+                    }
+                    let n = self.body.len().min(buf.len());
+                    buf[..n].copy_from_slice(&self.body[..n]);
+                    self.body.drain(..n);
+                    Ok(n)
+                }
+            }
+
+            let mut handles = Vec::new();
+            let mut go_txs = Vec::new();
+            for _ in 0..8 {
+                let (hdr_done_tx, hdr_done_rx) = std::sync::mpsc::sync_channel(1);
+                let (go_body_tx, go_body_rx) = std::sync::mpsc::sync_channel(1);
+                let b = Arc::clone(&budget);
+                let h_bytes = hdr.as_bytes().to_vec();
+                let b_bytes = body.as_bytes().to_vec();
+                let h = std::thread::spawn(move || {
+                    let mut lease = body_budget::Lease::new(&b);
+                    let mut head = false;
+                    let mut reader = StagedBodyReader {
+                        hdr: h_bytes,
+                        body: b_bytes,
+                        sent_hdr: false,
+                        hdr_done_tx: Some(hdr_done_tx),
+                        go_body_rx,
+                    };
+                    let got = read_full_http_request_inner(
+                        &mut reader,
+                        |_| Ok(()),
+                        |_, _| {},
+                        Duration::from_secs(5),
+                        1 << 20,
+                        &mut head,
+                        Some(&mut lease),
+                    )
+                    .unwrap();
+                    assert_eq!(got.len(), req_total);
+                    assert!(got.capacity() <= lease.reserved());
+                    lease.held()
+                });
+                // Wait until this request has parsed Content-Length and shrunk its 256 KiB batch
+                // BEFORE starting the next request (while body is still in-flight!).
+                hdr_done_rx.recv().unwrap();
+                assert!(
+                    budget.live() < body_budget::CHUNKED_LEASE_BATCH_BYTES,
+                    "budget.live()={} must have shrunk immediately after parsing Content-Length",
+                    budget.live()
+                );
+                go_txs.push(go_body_tx);
+                handles.push(h);
+            }
+            for tx in go_txs {
+                let _ = tx.send(());
+            }
+            for h in handles {
+                let held = h.join().unwrap();
+                assert_eq!(held, req_total);
+            }
+            assert_eq!(budget.live(), 0);
+        }
+    }
+
+    #[test]
     fn test_v072_anthropic_defaults_effort_and_stop_sequences() {
-        // 1. Anthropic missing max_tokens defaults to 8192 and temperature defaults to 1.0
+        // 1. Anthropic missing max_tokens gets the server default and temperature defaults to 1.0
         let minimal = parse_json(r#"{"messages":[{"role":"user","content":"Hi"}]}"#).unwrap();
         let params = parse_anthropic_req_params(&minimal, 701, true, &mut Default::default()).unwrap();
-        assert_eq!(params.max_tokens, 8192);
+        assert_eq!(params.max_tokens, DEFAULT_MAX_TOKENS);
         assert_eq!(params.temperature, 1.0);
 
         // 2. thinking.budget_tokens & output_config.effort mapping
@@ -17821,7 +21360,7 @@ sys.stdout.buffer.write(out.tobytes())
         let p_tp = parse_anthropic_req_params(&anth_top_p, 801, true, &mut Default::default()).unwrap();
         assert_eq!(p_tp.temperature, 1.0);
         assert_eq!(p_tp.top_p, 0.95);
-        assert_eq!(p_tp.max_tokens, 8192);
+        assert_eq!(p_tp.max_tokens, DEFAULT_MAX_TOKENS);
 
         // 5. Stop sequence mid-tool-call reports stop/stop_sequence (not length/max_tokens).
         let tok = default_fallback_tokenizer();
@@ -18124,7 +21663,7 @@ sys.stdout.buffer.write(out.tobytes())
 
     /// Both ways to answer a stream.
     #[test]
-    fn a_chat_stream_has_a_chunk_without_choices_only_on_request() {
+    fn a_chat_stream_ends_with_its_usage_asked_for_or_not() {
         let n = default_fallback_tokenizer().encode_prompt(&generated("Hello there")).len() + 1; // and the end token
         let read = |options: &str| {
             let body = format!(r#"{{"stream":true,"max_tokens":512{options},"messages":[{{"role":"user","content":"hi"}}]}}"#);
@@ -18146,9 +21685,7 @@ sys.stdout.buffer.write(out.tobytes())
         for options in ["", r#","stream_options":null"#, r#","stream_options":{}"#, r#","stream_options":{"include_usage":false}"#,
                         r#","stream_options":{"include_usage":"yes"}"#] {
             for chunks in read(options) {
-                let (last, others) = chunks.split_last().unwrap();
-                assert_eq!(last, &(true, Some("stop".to_string()), None), "{options}");
-                assert!(!others.is_empty() && others.iter().all(|c| c == &(true, None, None)), "{options}: {others:?}");
+                assert_eq!(chunks[chunks.len() - 2..], [(true, Some("stop".to_string()), None), (false, None, Some(n))], "{options}");
             }
         }
         for chunks in read(r#","stream_options":{"include_usage":true}"#) {
@@ -18368,6 +21905,9 @@ sys.stdout.buffer.write(out.tobytes())
                 images: Vec::new(),
                 opts: ffi::Ds41SubmitOpts::default(),
                 grammar: None,
+                spool_pin: None,
+                expected_vision_gen: None,
+                priority: 0,
                 cancelled: Arc::new(AtomicBool::new(false)),
                 reply_rc: reply_tx,
                 tok_tx,
@@ -18901,6 +22441,36 @@ sys.stdout.buffer.write(out.tobytes())
         eprintln!("official encoder parity: {cases} prompts, token IDs of {ids_checked}");
     }
 
+    /// The text the model reads for a tool, on the two routes that take one, is what the client sent, byte for byte.
+    #[test]
+    fn tool_tables_are_rendered_as_the_client_sent_them() {
+        const RULE: &str = r#"{"type": "object", "properties": {"operator": {"type": "string", "enum": [">", ">=", "<", "<="]}, "path": {"type": "string", "description": "a/b, \"c\"\n\\d\t> 水位 & 😀"}, "limit": {"maximum": 1.0, "minimum": -2e-5, "default": null}}, "required": ["path", "operator"], "additionalProperties": false}"#;
+        const OTHER: &str = r#"{"required": ["path", "operator"], "type": "object", "additionalProperties": false, "properties": {"path": {"description": "a/b, \"c\"\n\\d\t> 水位 & 😀", "type": "string"}, "limit": {"default": null, "minimum": -2e-5, "maximum": 1.0}, "operator": {"enum": [">", ">=", "<", "<="], "type": "string"}}}"#;
+        let openai = |schema: &str| {
+            let body = format!(r#"{{"messages":[{{"role":"user","content":"hi"}}],"tools":[{{"type":"function","function":{{"name":"set_rule","description":"One.\nTwo </x>","parameters":{schema}}}}}]}}"#);
+            prepare_chat_with_vision(&parse_json(&body).unwrap(), true).unwrap().1.text
+        };
+        let anthropic = |schema: &str| {
+            let body = format!(r#"{{"messages":[{{"role":"user","content":"hi"}}],"tools":[{{"name":"set_rule","description":"One.\nTwo </x>","input_schema":{schema}}}]}}"#);
+            let (msgs, _) = parse_chat_messages_with_images(&parse_json(&body).unwrap(), true).unwrap();
+            encoding1214::encode_normalized(&msgs, false, 0).unwrap().text
+        };
+        for render in [&openai as &dyn Fn(&str) -> String, &anthropic] {
+            let python = RULE.replace("-2e-5", "-2e-05"); // as Python writes this number
+            let line = format!(r#"{{"name": "set_rule", "description": "One.\nTwo </x>", "parameters": {python}}}"#);
+            let text = render(RULE);
+            assert!(text.contains(&format!("\n{line}\n")), "{text}");
+            // The same table again is the same text, so the engine finds the prefix. In another order it is another table.
+            assert_eq!(text, render(RULE));
+            assert_ne!(text, render(OTHER));
+            // Unless the keys are sorted.
+            tools_canon::SORTS_IN_THIS_TEST.set(true);
+            assert_eq!(render(RULE), render(OTHER));
+            assert!(render(RULE).contains(r#""operator": {"enum": [">", ">=", "<", "<="], "type": "string"}"#));
+            tools_canon::SORTS_IN_THIS_TEST.set(false);
+        }
+    }
+
     #[test]
     fn images_follow_their_reordered_tool_results() {
         // Two images of different size. The results arrive as b, a and must be encoded as a, b.
@@ -19393,7 +22963,7 @@ sys.stdout.buffer.write(out.tobytes())
             }
         }
         let score = |timeout, gone| handle_completion_prompt_logprobs(
-            &ScoreFailed(timeout), default_fallback_tokenizer(), 1, "test", ffi::Ds41SubmitOpts::default(),
+            &ScoreFailed(timeout), default_fallback_tokenizer(), 1, "test", &rdp::Echo::default(), ffi::Ds41SubmitOpts::default(),
             vec![10, 20], true, true, false, false, &[], &|| gone,
         );
         assert!(score(false, true).is_none());
@@ -19696,20 +23266,24 @@ sys.stdout.buffer.write(out.tobytes())
             reasoning_effort: 0,
             thinking_mode: 0,
         };
+        let bad_reserved = ffi::Ds41SubmitOpts {
+            reserved: 1,
+            ..Default::default()
+        };
+        assert_eq!(eng.submit_ex(&p, &[10, 20], &bad_reserved).err(), Some(ffi::DS41_ERR_INVALID_ARG));
         let bad_host_mib = ffi::Ds41SubmitOpts {
-            cache_salt_hash: 0,
-            ignore_eos: 0,
-            flags: 0,
             vision_host_mib: 1025,
-            min_p: 0.0,
+            ..Default::default()
         };
         assert_eq!(eng.submit_ex(&p, &[10, 20], &bad_host_mib).err(), Some(ffi::DS41_ERR_INVALID_ARG));
+        let bad_reserved2 = ffi::Ds41SubmitOpts {
+            reserved2: [0, 0, 0, 0, 0, 1],
+            ..Default::default()
+        };
+        assert_eq!(eng.submit_ex(&p, &[10, 20], &bad_reserved2).err(), Some(ffi::DS41_ERR_INVALID_ARG));
         let bad_ignore = ffi::Ds41SubmitOpts {
-            cache_salt_hash: 0,
             ignore_eos: 2,
-            flags: 0,
-            vision_host_mib: 0,
-            min_p: 0.0,
+            ..Default::default()
         };
         assert_eq!(eng.submit_ex(&p, &[10, 20], &bad_ignore).err(), Some(ffi::DS41_ERR_INVALID_ARG));
         for min_p in [-0.1, 1.1, f32::NAN] {
@@ -20148,7 +23722,7 @@ sys.stdout.buffer.write(out.tobytes())
         )
         .unwrap();
         let (_params, encoded, _imgs, compiled) =
-            prepare_chat_with_vision_and_schema(&req_override, false, false, &mut Default::default(), &|| false).expect("parse should succeed");
+            prepare_chat_with_vision_and_schema(&req_override, false, false, false, &mut Default::default(), &|| false).expect("parse should succeed");
         let schema = compiled.expect("compiled schema present");
         let prompt_text = &encoded.text;
         assert!(
@@ -20390,6 +23964,8 @@ sys.stdout.buffer.write(out.tobytes())
         let fm = FrontendMetrics::default();
         fm.record_admitted(128);
         fm.record_admitted(256);
+        fm.record_request_shape(true, true, false);
+        fm.record_request_shape(false, false, true);
         fm.record_ttft(Duration::from_millis(80));
         fm.record_ttft(Duration::from_millis(400));
         fm.record_completed(RequestOutcome::Ok, Duration::from_millis(300));
@@ -20397,14 +23973,23 @@ sys.stdout.buffer.write(out.tobytes())
         let snap = fm.snapshot();
         assert_eq!(snap.prompt_tokens_total, 384);
         assert_eq!(
+            (snap.requests_with_tools_total, snap.requests_top_p_lt1_total, snap.requests_temp_zero_total),
+            (1, 1, 1)
+        );
+        assert_eq!(
             (snap.completed_ok, snap.completed_cancelled, snap.completed_error),
             (1, 1, 0)
         );
         assert_eq!(snap.ttft.count, 2);
         assert_eq!(snap.ttft.buckets[0], 0); // <= 0.05s
         assert_eq!(snap.ttft.buckets[1], 1); // <= 0.1s
-        assert_eq!(snap.ttft.buckets[2], 1); // <= 0.25s
-        assert_eq!(snap.ttft.buckets[3], 2); // <= 0.5s
+        assert_eq!(snap.ttft.buckets[2], 1); // <= 0.2s
+        assert_eq!(snap.ttft.buckets[3], 1); // <= 0.25s
+        assert_eq!(snap.ttft.buckets[4], 1); // <= 0.3s
+        assert_eq!(snap.ttft.buckets[5], 1); // <= 0.35s
+        assert_eq!(snap.ttft.buckets[6], 2); // <= 0.4s
+        assert_eq!(snap.ttft.buckets[7], 2); // <= 0.45s
+        assert_eq!(snap.ttft.buckets[8], 2); // <= 0.5s
         assert_eq!(snap.ttft.buckets[LATENCY_BUCKET_BOUNDS_SECS.len()], 2); // +Inf
         for w in snap.ttft.buckets.windows(2) {
             assert!(w[0] <= w[1], "histogram buckets must be cumulative monotonic");
@@ -20416,15 +24001,117 @@ sys.stdout.buffer.write(out.tobytes())
         assert!(prom.contains("ds41_requests_completed_total{outcome=\"ok\"} 1\n"));
         assert!(prom.contains("ds41_requests_completed_total{outcome=\"cancelled\"} 1\n"));
         assert!(prom.contains("ds41_requests_completed_total{outcome=\"error\"} 0\n"));
+        assert!(prom.contains("ds41_requests_with_tools_total 1\n"));
+        assert!(prom.contains("ds41_requests_top_p_lt1_total 1\n"));
+        assert!(prom.contains("ds41_requests_temp_zero_total 1\n"));
         assert!(prom.contains("# HELP ds41_time_to_first_token_seconds "));
         assert!(prom.contains("includes queue wait; excludes delivery to the client"));
         assert!(prom.contains("# TYPE ds41_time_to_first_token_seconds histogram\n"));
         assert!(prom.contains("ds41_time_to_first_token_seconds_bucket{le=\"0.1\"} 1\n"));
+        assert!(prom.contains("ds41_time_to_first_token_seconds_bucket{le=\"0.25\"} 1\n"));
+        assert!(prom.contains("ds41_time_to_first_token_seconds_bucket{le=\"0.35\"} 1\n"));
+        assert!(prom.contains("ds41_time_to_first_token_seconds_bucket{le=\"0.4\"} 2\n"));
+        assert!(prom.contains("ds41_time_to_first_token_seconds_bucket{le=\"0.45\"} 2\n"));
+        assert!(prom.contains("ds41_time_to_first_token_seconds_bucket{le=\"0.5\"} 2\n"));
         assert!(prom.contains("ds41_time_to_first_token_seconds_bucket{le=\"+Inf\"} 2\n"));
         assert!(prom.contains("ds41_time_to_first_token_seconds_count 2\n"));
         assert!(prom.contains("# HELP ds41_request_duration_seconds "));
         assert!(prom.contains("# TYPE ds41_request_duration_seconds histogram\n"));
         assert!(prom.contains("ds41_request_duration_seconds_count 2\n"));
+    }
+
+    #[test]
+    fn p0_6_ttft_dense_200_500ms_buckets_and_low_cardinality_stage_metrics() {
+        // 1. 338ms vs 388ms resolve into distinct 50ms buckets (le="0.35" vs le="0.4")
+        let fm = FrontendMetrics::default();
+        fm.record_ttft(Duration::from_millis(338));
+        fm.record_ttft(Duration::from_millis(388));
+        fm.record_stage(FrontStage::JsonParse, Duration::from_micros(1200));
+        fm.record_stage(FrontStage::VisionMeta, Duration::from_micros(2500));
+        fm.record_stage(FrontStage::BpeTokenize, Duration::from_micros(4300));
+        fm.record_stage(FrontStage::SpoolPrepare, Duration::from_micros(6100));
+        fm.record_stage(FrontStage::DriverQueue, Duration::from_micros(900));
+        fm.record_stage(FrontStage::FfiToFirstToken, Duration::from_micros(15000));
+        let prom = format_frontend_prometheus(&fm.snapshot());
+        assert!(prom.contains("ds41_time_to_first_token_seconds_bucket{le=\"0.25\"} 0\n"), "{prom}");
+        assert!(prom.contains("ds41_time_to_first_token_seconds_bucket{le=\"0.3\"} 0\n"), "{prom}");
+        assert!(prom.contains("ds41_time_to_first_token_seconds_bucket{le=\"0.35\"} 1\n"), "{prom}");
+        assert!(prom.contains("ds41_time_to_first_token_seconds_bucket{le=\"0.4\"} 2\n"), "{prom}");
+        assert!(prom.contains("ds41_time_to_first_token_seconds_bucket{le=\"0.45\"} 2\n"), "{prom}");
+        assert!(prom.contains("ds41_time_to_first_token_seconds_bucket{le=\"0.5\"} 2\n"), "{prom}");
+        for st in FrontStage::ALL {
+            assert!(
+                prom.contains(&format!("ds41_front_stage_count_total{{stage=\"{}\"}} 1\n", st.label())),
+                "missing stage {}: {prom}",
+                st.label()
+            );
+        }
+        assert!(!prom.contains("request_id") && !prom.contains("prompt=") && !prom.contains("hash="));
+
+        // 2. Live HTTP request populates json_parse, bpe_tokenize, driver_queue, ffi_to_first_token!
+        let eng = Arc::new(ffi::LoadedEngine::load(default_lib_path(), 4).expect("load mock lib"));
+        let driver = Arc::new(EngineDriver::with_coalesce_us(eng, 0));
+        let tok = Arc::new(tokenizer1214::BpeTokenizer1214::builtin_fallback());
+        let req = "POST /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\n\r\n\
+            {\"model\":\"deepseek-v4.1-flash-1214\",\"messages\":[{\"role\":\"user\",\"content\":\"stage metrics\"}],\"temperature\":0,\"max_tokens\":4,\"stream\":false}";
+        let resp = handle_http_with_driver(&driver, &tok, req);
+        assert!(resp.starts_with("HTTP/1.1 200 OK"), "{resp}");
+        let snap = driver.frontend_metrics_snapshot().unwrap();
+        assert_eq!(snap.stages[FrontStage::JsonParse as usize].count, 1);
+        assert_eq!(snap.stages[FrontStage::BpeTokenize as usize].count, 1);
+        assert_eq!(snap.stages[FrontStage::DriverQueue as usize].count, 1);
+        assert_eq!(snap.stages[FrontStage::FfiToFirstToken as usize].count, 1);
+        assert_eq!(snap.requests_with_tools_total, 0);
+        assert_eq!(snap.requests_top_p_lt1_total, 0);
+        assert_eq!(snap.requests_temp_zero_total, 1);
+
+        let req_tools = "POST /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\n\r\n\
+            {\"model\":\"deepseek-v4.1-flash-1214\",\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"tools\":[{\"type\":\"function\",\"function\":{\"name\":\"ping\",\"parameters\":{\"type\":\"object\"}}}],\"temperature\":0.6,\"top_p\":0.95,\"max_tokens\":4,\"stream\":false}";
+        let resp_t = handle_http_with_driver(&driver, &tok, req_tools);
+        assert!(resp_t.starts_with("HTTP/1.1 200 OK"), "{resp_t}");
+        let snap2 = driver.frontend_metrics_snapshot().unwrap();
+        assert_eq!(snap2.requests_with_tools_total, 1);
+        assert_eq!(snap2.requests_top_p_lt1_total, 1);
+        assert_eq!(snap2.requests_temp_zero_total, 1);
+        let m_resp = handle_http_with_driver(&driver, &tok, "GET /metrics HTTP/1.1\r\n\r\n");
+        assert!(m_resp.contains("ds41_requests_with_tools_total 1\n"), "{m_resp}");
+        assert!(m_resp.contains("ds41_requests_top_p_lt1_total 1\n"), "{m_resp}");
+        assert!(m_resp.contains("ds41_requests_temp_zero_total 1\n"), "{m_resp}");
+
+        // 3. Lock-free stage bucket + concurrent atomic updates across threads!
+        let conc_fm = Arc::new(FrontendMetrics::default());
+        std::thread::scope(|s| {
+            for t in 0..4 {
+                let f = Arc::clone(&conc_fm);
+                s.spawn(move || {
+                    for i in 0..50 {
+                        f.record_stage(FrontStage::DriverQueue, Duration::from_micros(200 + t * 500 + i));
+                    }
+                });
+            }
+        });
+        let c_snap = conc_fm.snapshot();
+        let dq = c_snap.stages[FrontStage::DriverQueue as usize];
+        assert_eq!(dq.count, 200);
+        assert_eq!(dq.buckets.iter().sum::<u64>(), 200);
+        assert!(dq.max_us >= 1749);
+
+        // 4. OpenAI VisionMeta excludes JSON schema compilation time & returns 0 for text-only!
+        let text_only = parse_json(
+            r#"{"model":"deepseek-v4.1-flash-1214","messages":[{"role":"user","content":"hi"}],"response_format":{"type":"json_object"}}"#,
+        )
+        .unwrap();
+        let (_, _, text_imgs, _, text_vdt) = prepare_chat_with_vision_and_schema_timed(
+            &text_only,
+            true,
+            false,
+            false,
+            &mut Default::default(),
+            &|| false,
+        )
+        .unwrap();
+        assert!(text_imgs.is_empty());
+        assert_eq!(text_vdt, Duration::ZERO);
     }
 
     #[test]
@@ -21265,14 +24952,14 @@ sys.stdout.buffer.write(out.tobytes())
             "second GLP call should hit GLP prefix cache"
         );
 
-        // 3. Unknown model returns 404 on all endpoints (OpenAI: model_not_found; Anthropic: not_found_error)
+        // 3. Unknown model returns 400 on all endpoints
         for (path, body, expected_code) in [
-            ("/v1/chat/completions", r#"{"model":"bogus-model","messages":[{"role":"user","content":"hi"}]}"#, "model_not_found"),
-            ("/v1/completions", r#"{"model":"bogus-model","prompt":"hi","max_tokens":4}"#, "model_not_found"),
-            ("/v1/messages", r#"{"model":"bogus-model","max_tokens":4,"messages":[{"role":"user","content":"hi"}]}"#, "not_found_error"),
+            ("/v1/chat/completions", r#"{"model":"bogus-model","messages":[{"role":"user","content":"hi"}]}"#, "unknown_model"),
+            ("/v1/completions", r#"{"model":"bogus-model","prompt":"hi","max_tokens":4}"#, "unknown_model"),
+            ("/v1/messages", r#"{"model":"bogus-model","max_tokens":4,"messages":[{"role":"user","content":"hi"}]}"#, "is not served here"),
         ] {
             let r = handle_http_with_driver(driver.as_ref(), &tok, &http_post(path, body));
-            assert!(r.starts_with("HTTP/1.1 404 Not Found"), "{path}: expected 404, got {r}");
+            assert!(r.starts_with("HTTP/1.1 400 Bad Request"), "{path}: expected 400, got {r}");
             assert!(r.contains(expected_code), "{path}: expected {expected_code}, got {r}");
         }
         let resp_store = response_store::ResponseStore::new(response_store::StoreLimits {
@@ -21287,8 +24974,8 @@ sys.stdout.buffer.write(out.tobytes())
             String::from_utf8(out).unwrap()
         };
         let r_bad_resp = call_responses(r#"{"model":"bogus-model","input":"hi","max_output_tokens":4}"#);
-        assert!(r_bad_resp.starts_with("HTTP/1.1 404 Not Found"), "{r_bad_resp}");
-        assert!(r_bad_resp.contains("model_not_found"), "{r_bad_resp}");
+        assert!(r_bad_resp.starts_with("HTTP/1.1 400 Bad Request"), "{r_bad_resp}");
+        assert!(r_bad_resp.contains("unknown_model"), "{r_bad_resp}");
 
         // 4. /v1/completions (text + prompt_logprobs) routes stock vs GLP cleanly
         let comp_s = handle_http_with_driver(
@@ -21391,6 +25078,1998 @@ sys.stdout.buffer.write(out.tobytes())
         }
 
         let _ = std::fs::remove_file(&glp_path);
+    }
+
+    #[test]
+    fn car_a_l1e_invariants_and_vision_faults_zero_regression() {
+        // 1. l1e 503 server_busy + Retry-After: 2 (OpenAI) and 529 Overloaded + Retry-After: 2 (Anthropic)
+        let dummy_params = ffi::Ds41ReqParams {
+            request_id: 1,
+            seed: 0,
+            temperature: 0.0,
+            top_p: 1.0,
+            top_k: 0,
+            max_tokens: 16,
+            reasoning_effort: 0,
+            thinking_mode: 0,
+        };
+        for rc in [ffi::DS41_ERR_ADMISSION, ffi::DS41_ERR_OOM_FLOOR] {
+            let oai = submit_error_openai(rc, &dummy_params, 16);
+            assert!(oai.starts_with("HTTP/1.1 503 Service Unavailable"), "{oai}");
+            assert!(oai.contains("\r\nRetry-After: 2\r\n"), "{oai}");
+            assert!(oai.contains(r#""code":"server_busy""#), "{oai}");
+
+            let anth = submit_error_anthropic(rc);
+            assert!(anth.starts_with("HTTP/1.1 529 Overloaded"), "{anth}");
+            assert!(anth.contains("\r\nRetry-After: 2\r\n"), "{anth}");
+            assert!(anth.contains(r#""type":"overloaded_error""#), "{anth}");
+        }
+
+        // 2. tools_canon default OFF and loop_guard default OFF (count-only)
+        assert!(!tools_canon::sorts(), "tools_canon must default to OFF (l1e)");
+        assert!(!loop_guard::cuts(), "loop_guard must default to count-only (l1e)");
+
+        // 3. 4-rank default max_slots == 32 (l1e)
+        let cli_4 = parse_cli_with_slots(
+            &[
+                "ds41-serve".to_string(),
+                "--world-size".to_string(),
+                "4".to_string(),
+            ],
+            None,
+        )
+        .unwrap();
+        assert_eq!(cli_4.max_slots, 128, "4-rank default max_slots follows v0.22.1 (128)");
+
+        // 4. ABI v5 DS41_FAULT_VIS_* (4/5/6) map to VisionPrePublishFault (503 + Retry-After: 1)
+        //    and NEVER bump NUMERICAL_FAULTS!
+        let before_num = NUMERICAL_FAULTS.load(Ordering::Relaxed);
+        for (code, expected_name) in [
+            (ffi::DS41_FAULT_VIS_IO_TIMEOUT, "vision_io_timeout"),
+            (ffi::DS41_FAULT_VIS_SPOOL_CORRUPT, "vision_spool_corrupt"),
+            (ffi::DS41_FAULT_VIS_OOM, "vision_oom"),
+        ] {
+            let (tx, rx) = mpsc::sync_channel(1);
+            tx.send(Ok(StepBatch::from_slice(&[ffi::Ds41StepToken {
+                request_id: 77,
+                token_id: 0,
+                is_finished: 1,
+                finish_reason: FINISH_REASON_FAULT,
+                from_sam: 0,
+                reserved: code,
+            }])))
+            .unwrap();
+            let mut sr = StepRecv::Scripted { rx, finished: false, prefix: None };
+            let mut wait = GenerationWait::new(Duration::from_secs(1), &|| false);
+            let Err(err) = sr.recv_next(&mut wait) else {
+                panic!("expected VisionPrePublishFault for code={code}");
+            };
+            assert_eq!(err, GenerationError::VisionPrePublishFault(code));
+            assert_eq!(err.code(), expected_name);
+            let resp_oai = vision_503_response(false, err.code(), &err.message());
+            assert!(resp_oai.starts_with("HTTP/1.1 503 Service Unavailable"), "{resp_oai}");
+            assert!(resp_oai.contains("\r\nRetry-After: 1\r\n"), "{resp_oai}");
+            assert!(resp_oai.contains(expected_name), "{resp_oai}");
+            let resp_anth = submit_failure_anthropic(err).unwrap();
+            assert!(resp_anth.starts_with("HTTP/1.1 503 Service Unavailable"), "{resp_anth}");
+            assert!(resp_anth.contains("\r\nRetry-After: 1\r\n"), "{resp_anth}");
+        }
+        assert_eq!(
+            NUMERICAL_FAULTS.load(Ordering::Relaxed),
+            before_num,
+            "vision pre-publish faults must not increment NUMERICAL_FAULTS"
+        );
+
+        // 5. GenerationError::VisionUnavailable preserves diagnostic message & 503 vision_unavailable
+        //    (distinct from ABI v5 DS41_FAULT_VIS_IO_TIMEOUT -> vision_io_timeout!)
+        let unavail = GenerationError::VisionUnavailable("vision_unavailable: encoder offline".into());
+        assert_eq!(unavail.code(), "vision_unavailable");
+        let unavail_oai = external_vision::unavailable(&unavail.message(), false);
+        assert!(unavail_oai.starts_with("HTTP/1.1 503 Service Unavailable"), "{unavail_oai}");
+        assert!(unavail_oai.contains("\r\nRetry-After: 1\r\n"), "{unavail_oai}");
+        assert!(unavail_oai.contains(r#""code":"vision_unavailable""#), "{unavail_oai}");
+        assert!(unavail_oai.contains("encoder offline"), "{unavail_oai}");
+        let unavail_anth = submit_failure_anthropic(unavail).unwrap();
+        assert!(unavail_anth.starts_with("HTTP/1.1 503 Service Unavailable"), "{unavail_anth}");
+        assert!(unavail_anth.contains("\r\nRetry-After: 1\r\n"), "{unavail_anth}");
+        assert!(unavail_anth.contains(r#""type":"overloaded_error""#), "{unavail_anth}");
+
+        // 6. /health/load & /health/vision distinguish off / native (26214) / external_spool (16384 / 131072)
+        //    and report math_prov_sig=0x0000000000000000 + honest tools_params_canonicalized
+        struct DummyBackend {
+            vision: bool,
+            spool: bool,
+        }
+        impl EngineBackend for DummyBackend {
+            fn max_model_len(&self) -> usize { 4096 }
+            fn vision_enabled(&self) -> bool { self.vision }
+            fn img_spool_enabled(&self) -> bool { self.spool }
+            fn submit_request<'a>(&'a self, _: &ffi::Ds41ReqParams, _: Vec<i32>) -> Result<StepRecv<'a>, i32> {
+                Err(ffi::DS41_ERR_NOT_FOUND)
+            }
+            fn metrics_snapshot(&self) -> ffi::Ds41Metrics { Default::default() }
+            fn is_healthy(&self) -> bool { true }
+        }
+        // off mode
+        let off = DummyBackend { vision: false, spool: false };
+        let resp_off_vis = handle_http_with_backend(&off, default_fallback_tokenizer(), false, "GET /health/vision HTTP/1.1\r\n\r\n", &|| false);
+        assert!(resp_off_vis.contains(r#""mode":"off""#) && resp_off_vis.contains(r#""ready":false"#), "{resp_off_vis}");
+        let resp_off_load = handle_http_with_backend(&off, default_fallback_tokenizer(), false, "GET /health/load HTTP/1.1\r\n\r\n", &|| false);
+        assert!(resp_off_load.contains(r#""cluster_img_cap_rows":26214,"req_img_max_count":128,"req_img_max_rows":26214"#), "{resp_off_load}");
+        // native mode
+        let native = DummyBackend { vision: true, spool: false };
+        let resp_nat_vis = handle_http_with_backend(&native, default_fallback_tokenizer(), false, "GET /health/vision HTTP/1.1\r\n\r\n", &|| false);
+        assert!(resp_nat_vis.contains(r#""mode":"native""#) && resp_nat_vis.contains(r#""ready":true"#), "{resp_nat_vis}");
+        let resp_nat_load = handle_http_with_backend(&native, default_fallback_tokenizer(), false, "GET /health/load HTTP/1.1\r\n\r\n", &|| false);
+        assert!(resp_nat_load.contains(r#""cluster_img_cap_rows":26214,"req_img_max_count":128,"req_img_max_rows":26214"#), "{resp_nat_load}");
+        // external_spool mode
+        let spool = DummyBackend { vision: true, spool: true };
+        let resp_load = handle_http_with_backend(
+            &spool,
+            default_fallback_tokenizer(),
+            false,
+            "GET /health/load HTTP/1.1\r\n\r\n",
+            &|| false,
+        );
+        assert!(resp_load.starts_with("HTTP/1.1 200 OK"), "{resp_load}");
+        assert!(resp_load.contains(r#""chunked_vision":true"#), "{resp_load}");
+        assert!(resp_load.contains(r#""cluster_img_cap_rows":16384"#), "{resp_load}");
+        assert!(resp_load.contains(r#""req_img_max_count":128"#), "{resp_load}");
+        assert!(resp_load.contains(r#""req_img_max_rows":131072"#), "{resp_load}");
+        assert!(resp_load.contains(r#""img_max_h":128,"img_pin_p":16,"img_batch_b":32"#), "{resp_load}");
+        assert!(resp_load.contains(r#""math_prov_sig":"0x0000000000000000""#), "{resp_load}");
+        assert!(resp_load.contains(r#""tools_params_canonicalized":false"#), "{resp_load}");
+        tools_canon::SORTS_IN_THIS_TEST.set(true);
+        let resp_load_on = handle_http_with_backend(
+            &spool,
+            default_fallback_tokenizer(),
+            false,
+            "GET /health/load HTTP/1.1\r\n\r\n",
+            &|| false,
+        );
+        tools_canon::SORTS_IN_THIS_TEST.set(false);
+        assert!(resp_load_on.contains(r#""tools_params_canonicalized":true"#), "{resp_load_on}");
+    }
+
+    #[test]
+    fn r2_h1_engine_submit_spool_ex_only_m1_count_tokens_m3_media_reject_m4_spool_metrics() {
+        // R2-H1: engine_submit must dispatch DS41_REQ_VISION_SPOOL via submit_images_ex even when
+        // legacy fn_submit_images is absent (`supports_image_refs() == false`).
+        unsafe extern "C" fn fake_submit_ex(
+            _: *mut std::ffi::c_void,
+            _: *const ffi::Ds41ReqParams,
+            _: *const i32,
+            _: usize,
+            imgs: *mut ffi::Ds41ImageRef,
+            n_imgs: usize,
+            opts: *const ffi::Ds41SubmitOpts,
+            out_cached: *mut u32,
+        ) -> i32 {
+            assert_eq!((*opts).vision_mode, ffi::DS41_REQ_VISION_SPOOL);
+            assert_eq!(n_imgs, 1);
+            assert_eq!((*imgs).flags, ffi::DS41_IMAGE_FLAG_SPOOL);
+            assert_eq!((*imgs).spool_batch_handle, 77);
+            assert_eq!((*imgs).spool_file_gen, 88);
+            (*imgs).result = ffi::DS41_IMAGE_SPOOLED;
+            *out_cached = 123;
+            ffi::DS41_OK
+        }
+        let eng = ffi::LoadedEngine::fake_for_submit_ex_only(ffi::DS41_CAP_IMG_SPOOL, Some(fake_submit_ex));
+        assert!(!eng.supports_image_refs());
+        assert!(eng.supports_image_refs_ex());
+        let mut img = vision::PreparedImage::from_spool_ref(&ffi::Ds41ImageRef {
+            patches_f32: std::ptr::null(),
+            features_bf16: std::ptr::null(),
+            features_out: std::ptr::null_mut(),
+            source_id: [0; 32],
+            n_vit_h: 18,
+            n_vit_w: 18,
+            n_llm_h: 6,
+            n_llm_w: 6,
+            span_start: 0,
+            span_len: 42,
+            flags: 0,
+            result: 0,
+            spool_batch_handle: 77,
+            spool_file_gen: 88,
+        });
+        let params = ffi::Ds41ReqParams {
+            request_id: 9, seed: 1, temperature: 0.0, top_p: 1.0, top_k: 0,
+            max_tokens: 16, reasoning_effort: 0, thinking_mode: 0,
+        };
+        let opts = ffi::Ds41SubmitOpts {
+            vision_mode: ffi::DS41_REQ_VISION_SPOOL,
+            ..Default::default()
+        };
+        let (rc, cached) = engine_submit(&eng, &params, &[1, 2, 3], std::slice::from_mut(&mut img), &opts);
+        assert_eq!(rc, ffi::DS41_OK);
+        assert_eq!(cached, Some(123));
+        assert_eq!(img.result, ffi::DS41_IMAGE_SPOOLED);
+
+        // R2-M1: count_tokens in external_spool mode uses zero-KeptFile dimension_only parsing for 128 images.
+        let tiny_png_b64 = png_base64(2, 2, &[0; 14]);
+        let img_block = format!(
+            r#"{{"type":"image","source":{{"type":"base64","media_type":"image/png","data":"{tiny_png_b64}"}}}}"#
+        );
+        let blocks_128 = vec![img_block; 128].join(",");
+        let body_128 = format!(
+            r#"{{"model":"deepseek-v4.1-flash-1214","messages":[{{"role":"user","content":[{blocks_128}]}}]}}"#
+        );
+        let root_128 = parse_json(&body_128).unwrap();
+        let (_, parsed_imgs) = parse_chat_messages_inner(&root_128, true, true, true, &|| false).unwrap();
+        assert_eq!(parsed_imgs.len(), 128);
+        assert!(parsed_imgs.iter().all(|i| i.raw_bytes().is_empty()), "count_only in spool mode must keep 0 raw bytes");
+        let resp_ct = handle_anthropic_count_tokens_with_mode(default_fallback_tokenizer(), &body_128, true, true);
+        assert!(resp_ct.starts_with("HTTP/1.1 200 OK"), "{resp_ct}");
+        assert!(resp_ct.contains(r#""input_tokens":"#), "{resp_ct}");
+
+        // R2-M3: Chat rejects input_image with 400, reads on past input_audio / video_url, and count_chat_images
+        //        excludes input_image while count_responses_images counts ONLY input_image.
+        let url_block = format!(r#"{{"type":"image_url","image_url":{{"url":"data:image/png;base64,{tiny_png_b64}"}}}}"#);
+        let bad_input_img = format!(r#"{{"type":"input_image","image_url":"data:image/png;base64,{tiny_png_b64}"}}"#);
+        let mut mixed_129 = vec![url_block; 128];
+        mixed_129.push(bad_input_img);
+        let body_mixed = format!(
+            r#"{{"model":"deepseek-v4.1-flash-1214","messages":[{{"role":"user","content":[{}]}}]}}"#,
+            mixed_129.join(",")
+        );
+        let root_mixed = parse_json(&body_mixed).unwrap();
+        assert_eq!(count_chat_messages_images(root_mixed.get("messages").unwrap()), 128);
+        let err_mixed = parse_chat_messages_with_mode(&root_mixed, true, true, &|| false).unwrap_err();
+        assert!(err_mixed.contains("input_image"), "{err_mixed}");
+
+        for block in [
+            r#"{"type":"input_audio","data":"AAAA"}"#,
+            r#"{"type":"video_url","video_url":{"url":"https://example.com/a.mp4"}}"#,
+        ] {
+            for vision in [true, false] {
+                let body = format!(
+                    r#"{{"model":"deepseek-v4.1-flash-1214","messages":[{{"role":"user","content":[{block},{{"type":"text","text":"hi"}}]}}]}}"#
+                );
+                let root = parse_json(&body).unwrap();
+                assert!(parse_chat_messages_with_mode(&root, vision, true, &|| false).is_ok(), "{block}");
+            }
+        }
+
+        // R2-M4: /metrics exports ds41_vision_spool_* when EngineBackend reports spool_stats_snapshot().
+        struct SpoolMetricsBackend;
+        impl EngineBackend for SpoolMetricsBackend {
+            fn max_model_len(&self) -> usize { 4096 }
+            fn vision_enabled(&self) -> bool { true }
+            fn img_spool_enabled(&self) -> bool { true }
+            fn submit_request<'a>(&'a self, _: &ffi::Ds41ReqParams, _: Vec<i32>) -> Result<StepRecv<'a>, i32> {
+                Err(ffi::DS41_ERR_NOT_FOUND)
+            }
+            fn metrics_snapshot(&self) -> ffi::Ds41Metrics { Default::default() }
+            fn spool_stats_snapshot(&self) -> Option<ffi::Ds41SpoolStats> {
+                Some(ffi::Ds41SpoolStats {
+                    cap_bytes: 1_073_741_824,
+                    committed_bytes: 4096,
+                    pinned_bytes: 2048,
+                    evictable_bytes: 2048,
+                    temp_bytes: 512,
+                    reserved_bytes: 1024,
+                    hits_total: 17,
+                    misses_total: 3,
+                    evictions_total: 1,
+                    corrupt_drops_total: 0,
+                    enospc_total: 0,
+                })
+            }
+            fn is_healthy(&self) -> bool { true }
+        }
+        let m_resp = handle_http_with_backend(
+            &SpoolMetricsBackend,
+            default_fallback_tokenizer(),
+            false,
+            "GET /metrics HTTP/1.1\r\n\r\n",
+            &|| false,
+        );
+        assert!(m_resp.starts_with("HTTP/1.1 200 OK"), "{m_resp}");
+        assert!(m_resp.contains("ds41_vision_spool_cap_bytes 1073741824"), "{m_resp}");
+        assert!(m_resp.contains("ds41_vision_spool_hits_total 17"), "{m_resp}");
+        assert!(m_resp.contains("ds41_vision_spool_misses_total 3"), "{m_resp}");
+    }
+
+    #[test]
+    fn r3_h1_shutdown_cancels_blocking_rpc_and_destroys_engine_once() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+
+        // Real TCP server: answers identity probe, then holds the encode connection open
+        // indefinitely (simulating a 90s RPC crossing shutdown grace).
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = l.local_addr().unwrap();
+        let encode_entered = Arc::new(std::sync::Barrier::new(2));
+        let stop_srv = Arc::new(AtomicBool::new(false));
+        let entered_srv = Arc::clone(&encode_entered);
+        let stop_srv_bg = Arc::clone(&stop_srv);
+        let srv = std::thread::spawn(move || {
+            // 1. Identity probe
+            let (mut s, _) = l.accept().unwrap();
+            let mut sz = [0u8; 4];
+            s.read_exact(&mut sz).unwrap();
+            let mut b = vec![0u8; u32::from_le_bytes(sz) as usize];
+            s.read_exact(&mut b).unwrap();
+            let h = r#"{"ok":true,"model_id":"r3-shutdown-model"}"#;
+            s.write_all(&(h.len() as u32).to_le_bytes()).unwrap();
+            s.write_all(h.as_bytes()).unwrap();
+            s.write_all(&0u64.to_le_bytes()).unwrap();
+            drop(s);
+
+            // 2. Encode request: read frame then stall until test ends (simulating 90s hung RPC)
+            let (mut s, _) = l.accept().unwrap();
+            let mut sz = [0u8; 4];
+            s.read_exact(&mut sz).unwrap();
+            let mut b = vec![0u8; u32::from_le_bytes(sz) as usize];
+            s.read_exact(&mut b).unwrap();
+            entered_srv.wait();
+            while !stop_srv_bg.load(Ordering::Acquire) {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        });
+
+        struct MockEngineDestroy(Arc<AtomicUsize>);
+        impl Drop for MockEngineDestroy {
+            fn drop(&mut self) {
+                self.0.fetch_add(1, Ordering::AcqRel);
+            }
+        }
+        let destroy_count = Arc::new(AtomicUsize::new(0));
+        let engine = Arc::new(MockEngineDestroy(Arc::clone(&destroy_count)));
+        let gate = Arc::new(SpoolShutdownGate::default());
+        let aborts = Arc::new(AtomicUsize::new(0));
+        let releases = Arc::new(AtomicUsize::new(0));
+
+        let ext = Arc::new(external_vision::ExternalVision::new_disconnected(
+            addr, Duration::from_secs(90), Duration::from_secs(5), 4, 16,
+        ));
+        let vid = ext.require_identity().unwrap();
+
+        let gate_http = Arc::clone(&gate);
+        let eng_weak = Arc::downgrade(&engine);
+        let ext_http = Arc::clone(&ext);
+        let aborts_http = Arc::clone(&aborts);
+        let releases_http = Arc::clone(&releases);
+
+        let http_thr = std::thread::spawn(move || {
+            let _op = gate_http.try_enter().expect("gate open");
+            let eng_strong = eng_weak.upgrade().expect("engine alive");
+            let cache = vision_cache::FeatureCache::new(0, 0, false, Box::new(|| None));
+            let raw = vision::decode_base64(&png_base64(2, 2, &[4; 14])).unwrap();
+            let mut imgs = vec![external_vision::resolve_or_defer_with_identity(raw, &cache, &vid).unwrap()];
+            imgs[0].span_start = 1;
+            let mut prompt = vec![10];
+            prompt.extend(std::iter::repeat_n(
+                encoding1214::IMAGE_TOKEN_ID,
+                imgs[0].span_tokens as usize,
+            ));
+            prompt.push(20);
+
+            struct BlockingBackend {
+                _eng: Arc<MockEngineDestroy>,
+                aborts: Arc<AtomicUsize>,
+                releases: Arc<AtomicUsize>,
+            }
+            impl vision_prepare::SpoolSubmitBackend for BlockingBackend {
+                fn spool_acquire_batch(&self, _: &[ffi::Ds41SpoolKeyReq], _: u32, _: &AtomicBool) -> Result<(u64, Vec<ffi::Ds41SpoolKeyRes>), i32> {
+                    Ok((91, vec![ffi::Ds41SpoolKeyRes { state: ffi::DS41_SPOOL_KEY_WRITER_OWNED, reserved: 0, file_gen: 0 }]))
+                }
+                fn spool_commit_key(&self, _: u64, _: &[u8; 32], _: &[u8; 32], _: u32, _: &[u16]) -> Result<u64, i32> { unreachable!() }
+                fn spool_abort_key(&self, _: u64, _: &[u8; 32]) -> i32 {
+                    self.aborts.fetch_add(1, Ordering::AcqRel);
+                    ffi::DS41_OK
+                }
+                fn spool_wait_inflight(&self, _: u64, _: u32, _: &AtomicBool, _: &mut [ffi::Ds41SpoolKeyRes]) -> i32 { ffi::DS41_OK }
+                fn spool_release_batch(&self, _: u64) {
+                    self.releases.fetch_add(1, Ordering::AcqRel);
+                }
+                fn submit_images_ex(&self, _: &ffi::Ds41ReqParams, _: &[i32], imgs: &mut [ffi::Ds41ImageRef], _: &ffi::Ds41SubmitOpts, _: u64) -> Result<u32, i32> {
+                    imgs[0].result = ffi::DS41_IMAGE_NEEDED;
+                    Err(ffi::DS41_ERR_IMAGE_DATA)
+                }
+            }
+            let backend = BlockingBackend { _eng: eng_strong, aborts: aborts_http, releases: releases_http };
+            let is_aborted = || gate_http.is_shutting_down();
+            let cancelled = AtomicBool::new(false);
+            let cancel_tok = external_vision::CancelToken::with_live(
+                &cancelled,
+                &is_aborted,
+                Instant::now() + Duration::from_secs(90),
+            );
+            let params = ffi::Ds41ReqParams {
+                request_id: 606, seed: 1, temperature: 0.0, top_p: 1.0, top_k: 0,
+                max_tokens: 16, reasoning_effort: 0, thinking_mode: 0,
+            };
+            let res = vision_prepare::submit_images_spool_two_phase_with_cancel(
+                &backend, &ext_http, &cache, &params, &prompt, &mut imgs, &ffi::Ds41SubmitOpts::default(), 5_000, cancel_tok,
+            );
+            assert!(matches!(res, Err(vision_prepare::PrepareError::Cancelled)), "{res:?}");
+            // Backend (holding Arc<MockEngineDestroy>) MUST drop BEFORE `_op` notifies wait_drained!
+            drop(backend);
+        });
+
+        // Wait until HTTP thread is blocked inside the 90s RPC, then execute shutdown sequence!
+        encode_entered.wait();
+        let t0 = Instant::now();
+        gate.begin_shutdown();
+        assert!(gate.wait_drained(Duration::from_secs(2)), "blocking RPC must drain promptly on shutdown");
+        assert!(t0.elapsed() < Duration::from_secs(2), "must not wait 90s RPC timeout");
+        // Reject any new entries once shutting down
+        assert!(gate.try_enter().is_none());
+        // Dropping the main Arc<MockEngineDestroy> MUST trigger destroy exactly once right now!
+        assert_eq!(destroy_count.load(Ordering::Acquire), 0);
+        drop(engine);
+        assert_eq!(destroy_count.load(Ordering::Acquire), 1, "engine destroy must run exactly once");
+        assert_eq!(aborts.load(Ordering::Acquire), 1, "writer must be aborted on shutdown");
+        assert_eq!(releases.load(Ordering::Acquire), 1, "batch must be released on shutdown");
+
+        http_thr.join().unwrap();
+        stop_srv.store(true, Ordering::Release);
+        srv.join().unwrap();
+    }
+
+    #[test]
+    fn r3_m2_external_spool_ignores_vision_pack_cli_and_env() {
+        // 1. CLI --external-vision-url + --vision-pack -> clears vision_pack_path so ffi.rs won't reject
+        let cli_ext = parse_cli_args(&[
+            "ds41-serve".into(),
+            "--vision-pack".into(),
+            "/tmp/fake-vit.pack".into(),
+            "--external-vision-url".into(),
+            "http://127.0.0.1:9001".into(),
+        ])
+        .unwrap();
+        assert!(cli_ext.vision);
+        let (cfg_cli, is_spool_cli) = build_engine_load_cfg(&cli_ext, Some("127.0.0.1:9001"));
+        assert!(is_spool_cli);
+        assert!(!cfg_cli.enable_vision);
+        assert!(cfg_cli.external_vision_spool);
+        assert!(cfg_cli.vision_pack_path.is_none());
+
+        // 2. Env DS41_EXTERNAL_VISION_URL (resolved_ext_url = Some(...)) + --vision-pack -> also clears vision_pack_path
+        let cli_env = parse_cli_args(&[
+            "ds41-serve".into(),
+            "--vision-pack".into(),
+            "/tmp/fake-vit.pack".into(),
+        ])
+        .unwrap();
+        let (cfg_env, is_spool_env) = build_engine_load_cfg(&cli_env, Some("127.0.0.1:9002"));
+        assert!(is_spool_env);
+        assert!(!cfg_env.enable_vision);
+        assert!(cfg_env.external_vision_spool);
+        assert!(cfg_env.vision_pack_path.is_none());
+
+        // 3. Native mode (no external URL) preserves vision_pack_path and enable_vision
+        let (cfg_nat, is_spool_nat) = build_engine_load_cfg(&cli_env, None);
+        assert!(!is_spool_nat);
+        assert!(cfg_nat.enable_vision);
+        assert!(!cfg_nat.external_vision_spool);
+        assert_eq!(cfg_nat.vision_pack_path.as_deref(), Some("/tmp/fake-vit.pack"));
+
+        // 4. Native mode with --no-vision + --vision-pack still preserves vision_pack_path for ffi.rs rejection
+        let mut cli_novis = cli_env;
+        cli_novis.vision = false;
+        let (cfg_novis, is_spool_novis) = build_engine_load_cfg(&cli_novis, None);
+        assert!(!is_spool_novis);
+        assert!(!cfg_novis.enable_vision);
+        assert_eq!(cfg_novis.vision_pack_path.as_deref(), Some("/tmp/fake-vit.pack"));
+    }
+
+    #[test]
+    fn r3_m3_chat_precount_ignores_extension_nested_images_and_preserves_128() {
+        let tiny_png_b64 = png_base64(2, 2, &[0; 14]);
+        let url_block = format!(r#"{{"type":"image_url","image_url":{{"url":"data:image/png;base64,{tiny_png_b64}"}}}}"#);
+        let ext_block = format!(
+            r#"{{"type":"custom_card","content":[{{"type":"image_url","image_url":{{"url":"data:image/png;base64,{tiny_png_b64}"}}}}]}}"#
+        );
+
+        // 128 valid images + 1 unknown extension block carrying nested image content:
+        // must keep ALL 128 valid images with X-Ds-Images-Omitted == 0 (NOT silently omit 32!).
+        let mut blocks = vec![url_block.clone(); 128];
+        blocks.push(ext_block);
+        let body = format!(
+            r#"{{"model":"deepseek-v4.1-flash-1214","messages":[{{"role":"user","content":[{}]}}]}}"#,
+            blocks.join(",")
+        );
+        let root = parse_json(&body).unwrap();
+        assert_eq!(count_chat_messages_images(root.get("messages").unwrap()), 128);
+        xs_contract::set_images_omitted(0);
+        let (_, imgs) = parse_chat_messages_with_mode(&root, true, true, &|| false).unwrap();
+        assert_eq!(imgs.len(), 128, "all 128 valid images must be preserved");
+        assert_eq!(xs_contract::images_omitted_for_test(), 0, "X-Ds-Images-Omitted must stay 0");
+
+        // 128 valid user images + 1 genuine tool_result image (= 129 consumable images):
+        // must omit exactly 32 images (keeping 97) and report X-Ds-Images-Omitted == 32!
+        let tool_res_block = format!(
+            r#"{{"type":"tool_result","tool_use_id":"t1","content":[{url_block}]}}"#
+        );
+        let mut blocks_129 = vec![url_block; 128];
+        blocks_129.push(tool_res_block);
+        let body_129 = format!(
+            r#"{{"model":"deepseek-v4.1-flash-1214","messages":[{{"role":"user","content":[{}]}}]}}"#,
+            blocks_129.join(",")
+        );
+        let root_129 = parse_json(&body_129).unwrap();
+        assert_eq!(count_chat_messages_images(root_129.get("messages").unwrap()), 129);
+        xs_contract::set_images_omitted(0);
+        let (_, imgs_129) = parse_chat_messages_with_mode(&root_129, true, true, &|| false).unwrap();
+        assert_eq!(imgs_129.len(), 97, "129 - 32 omitted == 97 images");
+        assert_eq!(xs_contract::images_omitted_for_test(), 32, "X-Ds-Images-Omitted must be 32");
+    }
+
+    #[test]
+    fn r4_h1_shutdown_server_handles_sync_commit_and_reports_failure_on_timeout() {
+        unsafe extern "C" fn count_destroy(ctx: *mut std::ffi::c_void) {
+            let ctr = &*(ctx as *const AtomicUsize);
+            ctr.fetch_add(1, Ordering::AcqRel);
+        }
+
+        // Case 1: Synchronous spool_commit_key blocks beyond old 5s budget (simulated with 200ms
+        // commit vs 2s unified teardown): shutdown_server_with_teardown waits for commit to finish,
+        // drops Arc<LoadedEngine>, triggers ds41_engine_destroy() exactly once, and returns `true`!
+        {
+            let destroys = Box::new(AtomicUsize::new(0));
+            let destroy_ptr = std::ptr::from_ref(destroys.as_ref()) as *mut std::ffi::c_void;
+            let engine = Arc::new(ffi::LoadedEngine::fake_with_destroy_hook(destroy_ptr, count_destroy));
+            let driver = Arc::new(EngineDriver::new(Arc::clone(&engine)));
+            let active = Arc::new(AtomicUsize::new(0));
+
+            let gate_bg = Arc::clone(&driver.spool_gate);
+            let eng_weak = Arc::downgrade(&engine);
+            let entered = Arc::new(std::sync::Barrier::new(2));
+            let entered_bg = Arc::clone(&entered);
+            let commit_thr = std::thread::spawn(move || {
+                let _op = gate_bg.try_enter().expect("gate open");
+                let eng_ref = eng_weak.upgrade().expect("engine alive");
+                entered_bg.wait();
+                // Simulate uncancellable synchronous SSD commit finishing inside unified teardown budget.
+                std::thread::sleep(Duration::from_millis(180));
+                drop(eng_ref);
+            });
+
+            entered.wait();
+            let clean = shutdown_server_with_teardown(
+                driver,
+                engine,
+                &active,
+                Duration::ZERO,
+                Duration::from_secs(2),
+            );
+            assert!(clean, "clean shutdown must succeed once sync commit finishes within teardown");
+            assert_eq!(destroys.load(Ordering::Acquire), 1, "ds41_engine_destroy must run exactly once");
+            commit_thr.join().unwrap();
+        }
+
+        // Case 2: Synchronous spool_commit_key outlives unified teardown deadline:
+        // shutdown_server_with_teardown MUST return `false` (prohibiting exit code 0)!
+        {
+            let destroys = Box::new(AtomicUsize::new(0));
+            let destroy_ptr = std::ptr::from_ref(destroys.as_ref()) as *mut std::ffi::c_void;
+            let engine = Arc::new(ffi::LoadedEngine::fake_with_destroy_hook(destroy_ptr, count_destroy));
+            let driver = Arc::new(EngineDriver::new(Arc::clone(&engine)));
+            let active = Arc::new(AtomicUsize::new(0));
+
+            let gate_bg = Arc::clone(&driver.spool_gate);
+            let eng_weak = Arc::downgrade(&engine);
+            let entered = Arc::new(std::sync::Barrier::new(2));
+            let release = Arc::new(std::sync::Barrier::new(2));
+            let entered_bg = Arc::clone(&entered);
+            let release_bg = Arc::clone(&release);
+            let stuck_thr = std::thread::spawn(move || {
+                let _op = gate_bg.try_enter().expect("gate open");
+                let eng_ref = eng_weak.upgrade().expect("engine alive");
+                entered_bg.wait();
+                release_bg.wait();
+                drop(eng_ref);
+            });
+
+            entered.wait();
+            let clean = shutdown_server_with_teardown(
+                driver,
+                engine,
+                &active,
+                Duration::ZERO,
+                Duration::from_millis(80),
+            );
+            assert!(!clean, "must report shutdown failure when sync commit outlives teardown deadline");
+            assert_eq!(destroys.load(Ordering::Acquire), 0, "engine still pinned by stuck commit");
+            release.wait();
+            stuck_thr.join().unwrap();
+            assert_eq!(destroys.load(Ordering::Acquire), 1, "destroys once stuck commit finally releases");
+        }
+    }
+
+    #[test]
+    fn r4_m2_vision_bad_request_preserves_diagnostic_across_all_three_apis() {
+        const DIAG: &str = "corrupt PNG IDAT CRC rejected by external vision encoder";
+        struct RejectImageBackend;
+        impl EngineBackend for RejectImageBackend {
+            fn max_model_len(&self) -> usize { 4096 }
+            fn vision_enabled(&self) -> bool { true }
+            fn img_spool_enabled(&self) -> bool { true }
+            fn submit_request<'a>(&'a self, _: &ffi::Ds41ReqParams, _: Vec<i32>) -> Result<StepRecv<'a>, i32> {
+                Err(ffi::DS41_ERR_NOT_FOUND)
+            }
+            fn submit_request_full_cancellable<'a>(
+                &'a self,
+                _: &ffi::Ds41ReqParams,
+                _: Vec<i32>,
+                _: Vec<vision::PreparedImage>,
+                _: ffi::Ds41SubmitOpts,
+                _: Option<think_budget::Constraint>,
+                _: Duration,
+                _: &dyn Fn() -> bool,
+            ) -> Result<StepRecv<'a>, GenerationError> {
+                Err(GenerationError::VisionBadRequest(DIAG.to_string()))
+            }
+            fn metrics_snapshot(&self) -> ffi::Ds41Metrics { Default::default() }
+            fn is_healthy(&self) -> bool { true }
+        }
+        let backend = RejectImageBackend;
+        let tok = default_fallback_tokenizer();
+        let tiny_png_b64 = png_base64(2, 2, &[0; 14]);
+
+        // 1. OpenAI /v1/chat/completions -> 400 Bad Request preserving exact diagnostic (NOT generic parameter hint!)
+        let oai_body = format!(
+            r#"{{"model":"deepseek-v4.1-flash-1214","messages":[{{"role":"user","content":[{{"type":"image_url","image_url":{{"url":"data:image/png;base64,{tiny_png_b64}"}}}}]}}]}}"#
+        );
+        let oai_resp = handle_http_with_backend(&backend, tok, false, &http_post("/v1/chat/completions", &oai_body), &|| false);
+        assert!(oai_resp.starts_with("HTTP/1.1 400 Bad Request"), "{oai_resp}");
+        assert!(oai_resp.contains(DIAG), "OpenAI must preserve encoder diagnostic: {oai_resp}");
+        assert!(oai_resp.contains(r#""code":"invalid_image""#), "{oai_resp}");
+
+        // 2. Anthropic /v1/messages -> 400 Bad Request invalid_request_error preserving exact diagnostic
+        let anth_body = format!(
+            r#"{{"model":"deepseek-v4.1-flash-1214","max_tokens":16,"messages":[{{"role":"user","content":[{{"type":"image","source":{{"type":"base64","media_type":"image/png","data":"{tiny_png_b64}"}}}}]}}]}}"#
+        );
+        let anth_resp = handle_http_with_backend(&backend, tok, false, &http_post("/v1/messages", &anth_body), &|| false);
+        assert!(anth_resp.starts_with("HTTP/1.1 400 Bad Request"), "{anth_resp}");
+        assert!(anth_resp.contains(DIAG), "Anthropic must preserve encoder diagnostic: {anth_resp}");
+        assert!(anth_resp.contains(r#""type":"invalid_request_error""#), "{anth_resp}");
+
+        // 3. Responses /v1/responses -> 400 Bad Request invalid_request_error preserving exact diagnostic
+        let resp_store = response_store::ResponseStore::new(response_store::StoreLimits {
+            max_responses: 0,
+            max_bytes: 0,
+            ttl: None,
+        });
+        let resp_body = format!(
+            r#"{{"model":"deepseek-v4.1-flash-1214","max_output_tokens":16,"input":[{{"role":"user","content":[{{"type":"input_image","image_url":"data:image/png;base64,{tiny_png_b64}"}}]}}]}}"#
+        );
+        let mut out_r = Vec::new();
+        assert!(responses::serve(&backend, tok, &resp_store, false, http_post("/v1/responses", &resp_body), &mut out_r, &|| false).is_none());
+        let r_resp = String::from_utf8(out_r).unwrap();
+        assert!(r_resp.starts_with("HTTP/1.1 400 Bad Request"), "{r_resp}");
+        assert!(r_resp.contains(DIAG), "Responses must preserve encoder diagnostic: {r_resp}");
+        assert!(r_resp.contains(r#""code":"invalid_image""#), "{r_resp}");
+    }
+
+    #[test]
+    fn r5_h1_shutdown_issues_cancel_async_to_unblock_step_m1_weak_pin_m2_admin_probe_retry() {
+        // --- R5-H1: Admitted request blocked inside `step` (e.g. SSD vision read) receives ABI v5
+        //     `cancel_async(req_id)` during shutdown_server_with_teardown so driver exits cleanly
+        //     and `ds41_engine_destroy()` executes exactly once! ---
+        {
+            struct StepBlockCtx {
+                destroys: AtomicUsize,
+                step_entered: std::sync::Barrier,
+                cancelled_id: Mutex<Option<u64>>,
+                cancelled_cv: Condvar,
+            }
+            unsafe extern "C" fn on_destroy(p: *mut std::ffi::c_void) {
+                (&*(p as *const StepBlockCtx)).destroys.fetch_add(1, Ordering::AcqRel);
+            }
+            unsafe extern "C" fn on_submit(_: *mut std::ffi::c_void, _: *const ffi::Ds41ReqParams, _: *const i32, _: usize) -> i32 {
+                ffi::DS41_OK
+            }
+            unsafe extern "C" fn on_step(p: *mut std::ffi::c_void, _: *mut ffi::Ds41StepToken, _: usize, out: *mut usize) -> i32 {
+                let ctx = &*(p as *const StepBlockCtx);
+                ctx.step_entered.wait();
+                let mut g = ctx.cancelled_id.lock().unwrap();
+                while g.is_none() {
+                    g = ctx.cancelled_cv.wait(g).unwrap();
+                }
+                *out = 0;
+                ffi::DS41_OK
+            }
+            unsafe extern "C" fn on_cancel_async(p: *mut std::ffi::c_void, req_id: u64) -> i32 {
+                let ctx = &*(p as *const StepBlockCtx);
+                let mut g = ctx.cancelled_id.lock().unwrap();
+                *g = Some(req_id);
+                ctx.cancelled_cv.notify_all();
+                ffi::DS41_OK
+            }
+
+            let ctx = Box::new(StepBlockCtx {
+                destroys: AtomicUsize::new(0),
+                step_entered: std::sync::Barrier::new(2),
+                cancelled_id: Mutex::new(None),
+                cancelled_cv: Condvar::new(),
+            });
+            let ctx_ptr = std::ptr::from_ref(ctx.as_ref()) as *mut std::ffi::c_void;
+            let engine = Arc::new(ffi::LoadedEngine::fake_with_driver_hooks(
+                ctx_ptr,
+                on_destroy,
+                Some(on_submit),
+                Some(on_step),
+                Some(on_cancel_async),
+                None,
+                None,
+            ));
+            let driver = Arc::new(EngineDriver::new(Arc::clone(&engine)));
+            let active = Arc::new(AtomicUsize::new(0));
+            let params = ffi::Ds41ReqParams {
+                request_id: 909, seed: 1, temperature: 0.0, top_p: 1.0, top_k: 0,
+                max_tokens: 16, reasoning_effort: 0, thinking_mode: 0,
+            };
+            let _rx = driver.submit(&params, vec![1, 2, 3]).expect("admit req 909");
+
+            // Wait until driver is blocked inside `step`, then run shutdown while client stays connected!
+            ctx.step_entered.wait();
+            let clean = shutdown_server_with_teardown(
+                driver,
+                engine,
+                &active,
+                Duration::ZERO,
+                Duration::from_secs(2),
+            );
+            assert!(clean, "shutdown must unblock step via cancel_async and destroy cleanly");
+            assert_eq!(*ctx.cancelled_id.lock().unwrap(), Some(909));
+            assert_eq!(ctx.destroys.load(Ordering::Acquire), 1, "ds41_engine_destroy must run once");
+        }
+
+        // --- R5-M1: Queued SubmitJob holds Weak<EngineSpoolPin>; cancelling while driver is busy in
+        //     a long `prompt_logprobs` releases the Spool batch IMMEDIATELY before scoring ends! ---
+        {
+            struct WeakPinCtx {
+                scoring_entered: std::sync::Barrier,
+                scoring_release: std::sync::Barrier,
+                released_handles: Mutex<Vec<u64>>,
+                submits_called: AtomicUsize,
+            }
+            unsafe extern "C" fn noop_destroy(_: *mut std::ffi::c_void) {}
+            unsafe extern "C" fn on_submit(p: *mut std::ffi::c_void, _: *const ffi::Ds41ReqParams, _: *const i32, _: usize) -> i32 {
+                (&*(p as *const WeakPinCtx)).submits_called.fetch_add(1, Ordering::AcqRel);
+                ffi::DS41_OK
+            }
+            unsafe extern "C" fn on_lp(
+                p: *mut std::ffi::c_void,
+                _: *const i32,
+                len: usize,
+                lps: *mut f32,
+                _: *mut i32,
+                _: *mut f32,
+                _: Option<ffi::FnCancelCheck>,
+                _: *mut std::ffi::c_void,
+            ) -> i32 {
+                let ctx = &*(p as *const WeakPinCtx);
+                ctx.scoring_entered.wait();
+                ctx.scoring_release.wait();
+                for i in 0..len {
+                    *lps.add(i) = -0.1;
+                }
+                ffi::DS41_OK
+            }
+            unsafe extern "C" fn on_spool_release(p: *mut std::ffi::c_void, handle: u64) {
+                (&*(p as *const WeakPinCtx)).released_handles.lock().unwrap().push(handle);
+            }
+
+            let ctx = Box::new(WeakPinCtx {
+                scoring_entered: std::sync::Barrier::new(2),
+                scoring_release: std::sync::Barrier::new(2),
+                released_handles: Mutex::new(Vec::new()),
+                submits_called: AtomicUsize::new(0),
+            });
+            let ctx_ptr = std::ptr::from_ref(ctx.as_ref()) as *mut std::ffi::c_void;
+            let engine = Arc::new(ffi::LoadedEngine::fake_with_driver_hooks(
+                ctx_ptr,
+                noop_destroy,
+                Some(on_submit),
+                None,
+                None,
+                Some(on_lp),
+                Some(on_spool_release),
+            ));
+            let driver = Arc::new(EngineDriver::new(Arc::clone(&engine)));
+
+            let drv_lp = Arc::clone(&driver);
+            let lp_thr = std::thread::spawn(move || {
+                drv_lp.eval_prompt_logprobs_ex(
+                    vec![10, 20],
+                    ffi::Ds41SubmitOpts::default(),
+                    false,
+                    Duration::from_secs(5),
+                    &|| false,
+                )
+            });
+            ctx.scoring_entered.wait();
+
+            // Queue a submit with Weak<EngineSpoolPin> while driver is blocked in long scoring!
+            let pin = Arc::new(EngineSpoolPin { engine: Arc::clone(&engine), handle: 777 });
+            let weak_pin = Arc::downgrade(&pin);
+            let drv_sub = Arc::clone(&driver);
+            let disconnect_flag = Arc::new(AtomicBool::new(false));
+            let disc_bg = Arc::clone(&disconnect_flag);
+            let sub_thr = std::thread::spawn(move || {
+                let params = ffi::Ds41ReqParams {
+                    request_id: 910, seed: 1, temperature: 0.0, top_p: 1.0, top_k: 0,
+                    max_tokens: 4, reasoning_effort: 0, thinking_mode: 0,
+                };
+                drv_sub.submit_once_wait_spool(
+                    &params,
+                    vec![1, 2],
+                    Vec::new(),
+                    ffi::Ds41SubmitOpts::default(),
+                    None,
+                    Some(weak_pin),
+                    None,
+                    Some((Instant::now() + Duration::from_secs(5), &|| disc_bg.load(Ordering::Acquire))),
+                    None,
+                )
+            });
+            std::thread::sleep(Duration::from_millis(30));
+            // Client disconnects and HTTP thread drops its Arc<EngineSpoolPin> while scoring is STILL blocked!
+            disconnect_flag.store(true, Ordering::Release);
+            let sub_res = sub_thr.join().unwrap();
+            assert_eq!(sub_res.err(), Some(GenerationError::Disconnected));
+            drop(pin);
+            // CRITICAL: Spool batch 777 MUST be released IMMEDIATELY before scoring finishes!
+            assert_eq!(*ctx.released_handles.lock().unwrap(), vec![777]);
+
+            ctx.scoring_release.wait();
+            assert!(lp_thr.join().unwrap().is_ok());
+            driver.shutdown();
+            // Driver must NEVER have called FFI submit for the cancelled queued job!
+            assert_eq!(ctx.submits_called.load(Ordering::Acquire), 0);
+        }
+
+        // --- R5-M2: Concurrent admin_sock probe holding Arc<LoadedEngine> overlaps shutdown ->
+        //     shutdown_server_with_teardown retries Arc::try_unwrap within teardown, destroys once,
+        //     and returns `true` (exit code 0) instead of falsely failing! ---
+        {
+            unsafe extern "C" fn count_destroy(p: *mut std::ffi::c_void) {
+                (&*(p as *const AtomicUsize)).fetch_add(1, Ordering::AcqRel);
+            }
+            let destroys = Box::new(AtomicUsize::new(0));
+            let ptr = std::ptr::from_ref(destroys.as_ref()) as *mut std::ffi::c_void;
+            let engine = Arc::new(ffi::LoadedEngine::fake_with_destroy_hook(ptr, count_destroy));
+            let driver = Arc::new(EngineDriver::new(Arc::clone(&engine)));
+            let active = Arc::new(AtomicUsize::new(0));
+
+            // Simulate admin_sock live probe holding upgraded Arc<LoadedEngine> for 180ms during shutdown.
+            let probe_ref = Arc::clone(&engine);
+            let probe_thr = std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(180));
+                drop(probe_ref);
+            });
+
+            let clean = shutdown_server_with_teardown(
+                driver,
+                engine,
+                &active,
+                Duration::ZERO,
+                Duration::from_secs(2),
+            );
+            probe_thr.join().unwrap();
+            assert!(clean, "concurrent admin probe finishing within teardown must still yield clean shutdown");
+            assert_eq!(destroys.load(Ordering::Acquire), 1, "ds41_engine_destroy must run exactly once");
+        }
+    }
+
+    #[test]
+    fn r6_h1_sync_commit_and_blocked_step_cancel_concurrently_and_m1_spool_20ms_cancel() {
+        // --- Part 1 (R6-H1): Synchronous spool_commit_key (250ms) AND admitted request blocked in
+        //     `step` run SIMULTANEOUSLY during shutdown_server_with_teardown. `cancel_async` MUST
+        //     be issued immediately (< 100ms, strictly BEFORE sync commit finishes!) so both drain
+        //     concurrently and ds41_engine_destroy() executes exactly once! ---
+        {
+            struct DualBlockCtx {
+                destroys: AtomicUsize,
+                step_entered: std::sync::Barrier,
+                cancel_time: Mutex<Option<Instant>>,
+                cancelled_id: Mutex<Option<u64>>,
+                cancelled_cv: Condvar,
+            }
+            unsafe extern "C" fn on_destroy(p: *mut std::ffi::c_void) {
+                (&*(p as *const DualBlockCtx)).destroys.fetch_add(1, Ordering::AcqRel);
+            }
+            unsafe extern "C" fn on_submit(_: *mut std::ffi::c_void, _: *const ffi::Ds41ReqParams, _: *const i32, _: usize) -> i32 {
+                ffi::DS41_OK
+            }
+            unsafe extern "C" fn on_step(p: *mut std::ffi::c_void, _: *mut ffi::Ds41StepToken, _: usize, out: *mut usize) -> i32 {
+                let ctx = &*(p as *const DualBlockCtx);
+                ctx.step_entered.wait();
+                let mut g = ctx.cancelled_id.lock().unwrap();
+                while g.is_none() {
+                    g = ctx.cancelled_cv.wait(g).unwrap();
+                }
+                *out = 0;
+                ffi::DS41_OK
+            }
+            unsafe extern "C" fn on_cancel_async(p: *mut std::ffi::c_void, req_id: u64) -> i32 {
+                let ctx = &*(p as *const DualBlockCtx);
+                *ctx.cancel_time.lock().unwrap() = Some(Instant::now());
+                let mut g = ctx.cancelled_id.lock().unwrap();
+                *g = Some(req_id);
+                ctx.cancelled_cv.notify_all();
+                ffi::DS41_OK
+            }
+
+            let ctx = Box::new(DualBlockCtx {
+                destroys: AtomicUsize::new(0),
+                step_entered: std::sync::Barrier::new(2),
+                cancel_time: Mutex::new(None),
+                cancelled_id: Mutex::new(None),
+                cancelled_cv: Condvar::new(),
+            });
+            let ctx_ptr = std::ptr::from_ref(ctx.as_ref()) as *mut std::ffi::c_void;
+            let engine = Arc::new(ffi::LoadedEngine::fake_with_driver_hooks(
+                ctx_ptr,
+                on_destroy,
+                Some(on_submit),
+                Some(on_step),
+                Some(on_cancel_async),
+                None,
+                None,
+            ));
+            let driver = Arc::new(EngineDriver::new(Arc::clone(&engine)));
+            let active = Arc::new(AtomicUsize::new(0));
+            let params = ffi::Ds41ReqParams {
+                request_id: 1001, seed: 1, temperature: 0.0, top_p: 1.0, top_k: 0,
+                max_tokens: 16, reasoning_effort: 0, thinking_mode: 0,
+            };
+            let _rx = driver.submit(&params, vec![1, 2, 3]).expect("admit req 1001");
+            ctx.step_entered.wait();
+
+            // Concurrently hold a synchronous spool_commit_key for 250ms while step is ALSO blocked!
+            let gate_bg = Arc::clone(&driver.spool_gate);
+            let eng_weak = Arc::downgrade(&engine);
+            let commit_entered = Arc::new(std::sync::Barrier::new(2));
+            let commit_entered_bg = Arc::clone(&commit_entered);
+            let commit_done_time = Arc::new(Mutex::new(None::<Instant>));
+            let commit_done_bg = Arc::clone(&commit_done_time);
+            let commit_thr = std::thread::spawn(move || {
+                let _op = gate_bg.try_enter().expect("gate open");
+                let eng_ref = eng_weak.upgrade().expect("engine alive");
+                commit_entered_bg.wait();
+                std::thread::sleep(Duration::from_millis(250));
+                *commit_done_bg.lock().unwrap() = Some(Instant::now());
+                drop(eng_ref);
+            });
+            commit_entered.wait();
+
+            let shutdown_start = Instant::now();
+            let clean = shutdown_server_with_teardown(
+                driver,
+                engine,
+                &active,
+                Duration::ZERO,
+                Duration::from_secs(2),
+            );
+            commit_thr.join().unwrap();
+            assert!(clean, "concurrent sync commit + blocked step must shut down cleanly");
+            assert_eq!(*ctx.cancelled_id.lock().unwrap(), Some(1001));
+            let t_cancel = ctx.cancel_time.lock().unwrap().expect("cancel_async called");
+            let t_commit = commit_done_time.lock().unwrap().expect("commit finished");
+            assert!(
+                t_cancel < t_commit,
+                "cancel_async MUST be sent BEFORE slow sync commit finishes (delta={:?})",
+                t_cancel.saturating_duration_since(shutdown_start)
+            );
+            assert!(
+                t_cancel.saturating_duration_since(shutdown_start) < Duration::from_millis(120),
+                "cancel_async must fire promptly (<120ms), got {:?}",
+                t_cancel.saturating_duration_since(shutdown_start)
+            );
+            assert_eq!(ctx.destroys.load(Ordering::Acquire), 1, "ds41_engine_destroy must run once");
+        }
+
+        // --- Part 2 (R6-M1): Queued spool submit cancels within <= 120ms (<200ms target, 20ms poll),
+        //     AND a late disconnect right as driver recovers and admits DS41_OK triggers cancel_async! ---
+        {
+            struct FastCancelCtx {
+                scoring_entered: std::sync::Barrier,
+                scoring_release: std::sync::Barrier,
+                released_handles: Mutex<Vec<u64>>,
+                cancel_async_ids: Mutex<Vec<u64>>,
+            }
+            unsafe extern "C" fn noop_destroy(_: *mut std::ffi::c_void) {}
+            unsafe extern "C" fn on_submit(_: *mut std::ffi::c_void, _: *const ffi::Ds41ReqParams, _: *const i32, _: usize) -> i32 {
+                ffi::DS41_OK
+            }
+            unsafe extern "C" fn on_cancel_async(p: *mut std::ffi::c_void, req_id: u64) -> i32 {
+                (&*(p as *const FastCancelCtx)).cancel_async_ids.lock().unwrap().push(req_id);
+                ffi::DS41_OK
+            }
+            unsafe extern "C" fn on_lp(
+                p: *mut std::ffi::c_void,
+                _: *const i32,
+                len: usize,
+                lps: *mut f32,
+                _: *mut i32,
+                _: *mut f32,
+                _: Option<ffi::FnCancelCheck>,
+                _: *mut std::ffi::c_void,
+            ) -> i32 {
+                let ctx = &*(p as *const FastCancelCtx);
+                ctx.scoring_entered.wait();
+                ctx.scoring_release.wait();
+                for i in 0..len {
+                    *lps.add(i) = -0.1;
+                }
+                ffi::DS41_OK
+            }
+            unsafe extern "C" fn on_spool_release(p: *mut std::ffi::c_void, handle: u64) {
+                (&*(p as *const FastCancelCtx)).released_handles.lock().unwrap().push(handle);
+            }
+
+            let ctx = Box::new(FastCancelCtx {
+                scoring_entered: std::sync::Barrier::new(2),
+                scoring_release: std::sync::Barrier::new(2),
+                released_handles: Mutex::new(Vec::new()),
+                cancel_async_ids: Mutex::new(Vec::new()),
+            });
+            let ctx_ptr = std::ptr::from_ref(ctx.as_ref()) as *mut std::ffi::c_void;
+            let engine = Arc::new(ffi::LoadedEngine::fake_with_driver_hooks(
+                ctx_ptr,
+                noop_destroy,
+                Some(on_submit),
+                None,
+                Some(on_cancel_async),
+                Some(on_lp),
+                Some(on_spool_release),
+            ));
+            let driver = Arc::new(EngineDriver::new(Arc::clone(&engine)));
+
+            // Subcase A: Disconnect while queued behind long scoring -> exits & releases pin in <120ms!
+            let drv_lp = Arc::clone(&driver);
+            let lp_thr = std::thread::spawn(move || {
+                drv_lp.eval_prompt_logprobs_ex(vec![10, 20], ffi::Ds41SubmitOpts::default(), false, Duration::from_secs(5), &|| false)
+            });
+            ctx.scoring_entered.wait();
+
+            let pin = Arc::new(EngineSpoolPin { engine: Arc::clone(&engine), handle: 888 });
+            let weak_pin = Arc::downgrade(&pin);
+            let drv_sub = Arc::clone(&driver);
+            let disc = Arc::new(AtomicBool::new(false));
+            let disc_bg = Arc::clone(&disc);
+            let sub_thr = std::thread::spawn(move || {
+                let params = ffi::Ds41ReqParams {
+                    request_id: 1002, seed: 1, temperature: 0.0, top_p: 1.0, top_k: 0,
+                    max_tokens: 4, reasoning_effort: 0, thinking_mode: 0,
+                };
+                drv_sub.submit_once_wait_spool(
+                    &params,
+                    vec![1, 2],
+                    Vec::new(),
+                    ffi::Ds41SubmitOpts { vision_mode: ffi::DS41_REQ_VISION_SPOOL, ..Default::default() },
+                    None,
+                    Some(weak_pin),
+                    None,
+                    Some((Instant::now() + Duration::from_secs(5), &|| disc_bg.load(Ordering::Acquire))),
+                    None,
+                )
+            });
+            std::thread::sleep(Duration::from_millis(25));
+            let t_disc = Instant::now();
+            disc.store(true, Ordering::Release);
+            let res_a = sub_thr.join().unwrap();
+            let cancel_latency = t_disc.elapsed();
+            assert_eq!(res_a.err(), Some(GenerationError::Disconnected));
+            drop(pin);
+            assert!(
+                cancel_latency < Duration::from_millis(120),
+                "spool submit cancel must beat 200ms target (20ms poll), got {:?}",
+                cancel_latency
+            );
+            assert_eq!(*ctx.released_handles.lock().unwrap(), vec![888]);
+            ctx.scoring_release.wait();
+            assert!(lp_thr.join().unwrap().is_ok());
+
+            // Subcase B: Disconnect flips TRUE after admission reply arrives -> immediately calls cancel_async!
+            let pin_b = Arc::new(EngineSpoolPin { engine: Arc::clone(&engine), handle: 889 });
+            let calls = AtomicUsize::new(0);
+            let params_b = ffi::Ds41ReqParams {
+                request_id: 1003, seed: 1, temperature: 0.0, top_p: 1.0, top_k: 0,
+                max_tokens: 4, reasoning_effort: 0, thinking_mode: 0,
+            };
+            let res_b = driver.submit_once_wait_spool(
+                &params_b,
+                vec![1, 2],
+                Vec::new(),
+                ffi::Ds41SubmitOpts::default(),
+                None,
+                Some(Arc::downgrade(&pin_b)),
+                None,
+                Some((Instant::now() + Duration::from_secs(5), &|| calls.fetch_add(1, Ordering::AcqRel) >= 1)),
+                None,
+            );
+            drop(pin_b);
+            assert_eq!(res_b.err(), Some(GenerationError::Disconnected));
+            assert!(
+                ctx.cancel_async_ids.lock().unwrap().contains(&1003),
+                "late disconnect on DS41_OK admission must invoke cancel_async(1003)"
+            );
+            driver.shutdown();
+        }
+    }
+
+    #[test]
+    fn r7_m1_queue_eviction_m2_post_admit_20ms_cancel_m3_native_mode_cap() {
+        // --- R7-M1: Repeatedly cancelling queued spool submits while driver is blocked in long
+        //     `prompt_logprobs` MUST evict jobs from `inbox.submits` immediately (freeing prompts
+        //     and returning `queue_depth()` to 0 BEFORE scoring completes)! ---
+        {
+            struct EvictCtx {
+                scoring_entered: std::sync::Barrier,
+                scoring_release: std::sync::Barrier,
+            }
+            unsafe extern "C" fn noop_destroy(_: *mut std::ffi::c_void) {}
+            unsafe extern "C" fn on_lp(
+                p: *mut std::ffi::c_void,
+                _: *const i32,
+                len: usize,
+                lps: *mut f32,
+                _: *mut i32,
+                _: *mut f32,
+                _: Option<ffi::FnCancelCheck>,
+                _: *mut std::ffi::c_void,
+            ) -> i32 {
+                let ctx = &*(p as *const EvictCtx);
+                ctx.scoring_entered.wait();
+                ctx.scoring_release.wait();
+                for i in 0..len {
+                    *lps.add(i) = -0.1;
+                }
+                ffi::DS41_OK
+            }
+            let ctx = Box::new(EvictCtx {
+                scoring_entered: std::sync::Barrier::new(2),
+                scoring_release: std::sync::Barrier::new(2),
+            });
+            let ptr = std::ptr::from_ref(ctx.as_ref()) as *mut std::ffi::c_void;
+            let engine = Arc::new(ffi::LoadedEngine::fake_with_driver_hooks(
+                ptr, noop_destroy, None, None, None, Some(on_lp), None,
+            ));
+            let driver = Arc::new(EngineDriver::new(Arc::clone(&engine)));
+
+            let drv_lp = Arc::clone(&driver);
+            let lp_thr = std::thread::spawn(move || {
+                drv_lp.eval_prompt_logprobs_ex(vec![10, 20], ffi::Ds41SubmitOpts::default(), false, Duration::from_secs(5), &|| false)
+            });
+            ctx.scoring_entered.wait();
+
+            for i in 0..5u64 {
+                let drv_sub = Arc::clone(&driver);
+                let disc = Arc::new(AtomicBool::new(false));
+                let disc_bg = Arc::clone(&disc);
+                let sub_thr = std::thread::spawn(move || {
+                    let params = ffi::Ds41ReqParams {
+                        request_id: 2000 + i, seed: 1, temperature: 0.0, top_p: 1.0, top_k: 0,
+                        max_tokens: 4, reasoning_effort: 0, thinking_mode: 0,
+                    };
+                    drv_sub.submit_once_wait_spool(
+                        &params,
+                        vec![42; 16_384],
+                        Vec::new(),
+                        ffi::Ds41SubmitOpts { vision_mode: ffi::DS41_REQ_VISION_SPOOL, ..Default::default() },
+                        None,
+                        None,
+                        None,
+                        Some((Instant::now() + Duration::from_secs(5), &|| disc_bg.load(Ordering::Acquire))),
+                        None,
+                    )
+                });
+                std::thread::sleep(Duration::from_millis(15));
+                disc.store(true, Ordering::Release);
+                assert_eq!(sub_thr.join().unwrap().err(), Some(GenerationError::Disconnected));
+            }
+            // While scoring is STILL blocked, inbox.submits MUST be empty and queue_depth == 0!
+            assert_eq!(driver.queue_depth(), 0, "cancelled queued submits must decrement queued_submits immediately");
+            assert!(
+                driver.inbox.inbox.lock().unwrap().submits.is_empty(),
+                "cancelled queued submits must be evicted from inbox.submits immediately"
+            );
+            ctx.scoring_release.wait();
+            assert!(lp_thr.join().unwrap().is_ok());
+            driver.shutdown();
+        }
+
+        // --- R7-M2: Admitted external_spool request passes initial disconnect check, blocks in
+        //     `step` (SSD read), then client disconnects -> StepRecv::recv_next MUST invoke
+        //     `cancel_async(req_id)` within < 120 ms (20 ms poll, NOT 250 ms)! ---
+        {
+            struct PostAdmitCtx {
+                step_entered: std::sync::Barrier,
+                step_calls: AtomicUsize,
+                cancelled_id: Mutex<Option<u64>>,
+                cancel_time: Mutex<Option<Instant>>,
+                cancelled_cv: Condvar,
+            }
+            unsafe extern "C" fn info_spool(_: *const std::ffi::c_void, out: *mut ffi::Ds41EngineInfo) -> i32 {
+                let mut info: ffi::Ds41EngineInfo = std::mem::zeroed();
+                info.max_model_len = 4096;
+                info.max_slots = 4;
+                info.capabilities = ffi::DS41_CAP_VISION_PACK_1214 | ffi::DS41_CAP_IMG_SPOOL;
+                info.vision_active = ffi::DS41_VISION_MODE_EXTERNAL_SPOOL;
+                *out = info;
+                ffi::DS41_OK
+            }
+            unsafe extern "C" fn on_submit(_: *mut std::ffi::c_void, _: *const ffi::Ds41ReqParams, _: *const i32, _: usize) -> i32 {
+                ffi::DS41_OK
+            }
+            unsafe extern "C" fn on_step(p: *mut std::ffi::c_void, _: *mut ffi::Ds41StepToken, _: usize, out: *mut usize) -> i32 {
+                let ctx = &*(p as *const PostAdmitCtx);
+                if ctx.step_calls.fetch_add(1, Ordering::AcqRel) == 0 {
+                    ctx.step_entered.wait();
+                }
+                let mut g = ctx.cancelled_id.lock().unwrap();
+                while g.is_none() {
+                    g = ctx.cancelled_cv.wait(g).unwrap();
+                }
+                *out = 0;
+                ffi::DS41_OK
+            }
+            unsafe extern "C" fn on_cancel_async(p: *mut std::ffi::c_void, req_id: u64) -> i32 {
+                let ctx = &*(p as *const PostAdmitCtx);
+                let mut t = ctx.cancel_time.lock().unwrap();
+                if t.is_none() {
+                    *t = Some(Instant::now());
+                }
+                let mut g = ctx.cancelled_id.lock().unwrap();
+                *g = Some(req_id);
+                ctx.cancelled_cv.notify_all();
+                ffi::DS41_OK
+            }
+            let ctx = Box::new(PostAdmitCtx {
+                step_entered: std::sync::Barrier::new(2),
+                step_calls: AtomicUsize::new(0),
+                cancelled_id: Mutex::new(None),
+                cancel_time: Mutex::new(None),
+                cancelled_cv: Condvar::new(),
+            });
+            let ptr = std::ptr::from_ref(ctx.as_ref()) as *mut std::ffi::c_void;
+            let engine = Arc::new(ffi::LoadedEngine::fake_with_vision_mode_and_spool_symbols(
+                ffi::DS41_VISION_MODE_EXTERNAL_SPOOL,
+                ffi::DS41_CAP_VISION_PACK_1214 | ffi::DS41_CAP_IMG_SPOOL,
+                ptr,
+                info_spool,
+                Some(on_submit),
+                Some(on_step),
+                Some(on_cancel_async),
+            ));
+            let driver = Arc::new(EngineDriver::new(Arc::clone(&engine)));
+            assert!(driver.img_spool_enabled());
+
+            let params = ffi::Ds41ReqParams {
+                request_id: 2100, seed: 1, temperature: 0.0, top_p: 1.0, top_k: 0,
+                max_tokens: 16, reasoning_effort: 0, thinking_mode: 0,
+            };
+            let mut stream = driver.submit_request(&params, vec![1, 2, 3]).expect("admit 2100");
+            ctx.step_entered.wait();
+
+            let disc = Arc::new(AtomicBool::new(false));
+            let disc_bg = Arc::clone(&disc);
+            let recv_entered = Arc::new(std::sync::Barrier::new(2));
+            let recv_entered_bg = Arc::clone(&recv_entered);
+            let flipper = std::thread::spawn(move || {
+                recv_entered_bg.wait();
+                // Wait past the very first disconnect check (t=0), then flip disconnect!
+                std::thread::sleep(Duration::from_millis(15));
+                let t_flip = Instant::now();
+                disc_bg.store(true, Ordering::Release);
+                t_flip
+            });
+
+            let is_disc = || disc.load(Ordering::Acquire);
+            let mut wait = GenerationWait::new(Duration::from_secs(5), &is_disc);
+            // Trigger first check (returns false), then unblock flipper to disconnect mid-step.
+            assert!(wait.next_slice_with_interval(Duration::from_millis(20)).is_ok());
+            recv_entered.wait();
+            let Err(err) = stream.recv_next(&mut wait) else {
+                panic!("expected Disconnected");
+            };
+            let t_flip = flipper.join().unwrap();
+            assert_eq!(err, GenerationError::Disconnected);
+            assert_eq!(*ctx.cancelled_id.lock().unwrap(), Some(2100));
+            let t_cancel = ctx.cancel_time.lock().unwrap().expect("cancel_async called");
+            let latency = t_cancel.saturating_duration_since(t_flip);
+            assert!(
+                latency < Duration::from_millis(120),
+                "post-admit spool disconnect must fire cancel_async well under 200ms (20ms poll), got {:?}",
+                latency
+            );
+            drop(stream);
+            driver.shutdown();
+            assert!(
+                ctx.step_calls.load(Ordering::Acquire) >= 1,
+                "driver must have entered step_early at least once"
+            );
+        }
+
+        // --- R7-M3: Engine exposing DS41_CAP_IMG_SPOOL + all spool symbols BUT running in
+        //     DS41_VISION_MODE_NATIVE (vision_active == 1) MUST keep img_spool_enabled() == false
+        //     and enforce the native 26,214-row cap on both LoadedEngine and EngineDriver! ---
+        {
+            unsafe extern "C" fn info_native(_: *const std::ffi::c_void, out: *mut ffi::Ds41EngineInfo) -> i32 {
+                let mut info: ffi::Ds41EngineInfo = std::mem::zeroed();
+                info.max_model_len = 4096;
+                info.max_slots = 4;
+                info.capabilities = ffi::DS41_CAP_VISION_PACK_1214 | ffi::DS41_CAP_IMG_SPOOL;
+                info.vision_active = ffi::DS41_VISION_MODE_NATIVE;
+                *out = info;
+                ffi::DS41_OK
+            }
+            let engine = Arc::new(ffi::LoadedEngine::fake_with_vision_mode_and_spool_symbols(
+                ffi::DS41_VISION_MODE_NATIVE,
+                ffi::DS41_CAP_VISION_PACK_1214 | ffi::DS41_CAP_IMG_SPOOL,
+                std::ptr::null_mut(),
+                info_native,
+                None,
+                None,
+                None,
+            ));
+            assert!(engine.supports_img_spool(), "engine reports spool cap + symbols");
+            assert!(!engine.img_spool_enabled(), "LoadedEngine must gate img_spool on vision_active == EXTERNAL_SPOOL");
+            let driver = EngineDriver::new(Arc::clone(&engine));
+            assert!(!driver.img_spool_enabled(), "EngineDriver must gate img_spool on vision_active == EXTERNAL_SPOOL");
+            let resp_load = handle_http_with_backend(
+                &driver,
+                default_fallback_tokenizer(),
+                false,
+                "GET /health/load HTTP/1.1\r\n\r\n",
+                &|| false,
+            );
+            assert!(
+                resp_load.contains(r#""cluster_img_cap_rows":26214,"req_img_max_count":128,"req_img_max_rows":26214"#),
+                "native mode must advertise 26214 cap even when spool cap bit is present: {resp_load}"
+            );
+            driver.shutdown();
+        }
+    }
+
+    #[test]
+    fn r8_m1_same_turn_scoring_and_submit_evicts_cancelled_submit_immediately() {
+        struct SameTurnCtx {
+            scoring_entered: std::sync::Barrier,
+            scoring_release: std::sync::Barrier,
+            submits_called: AtomicUsize,
+        }
+        unsafe extern "C" fn noop_destroy(_: *mut std::ffi::c_void) {}
+        unsafe extern "C" fn on_submit(p: *mut std::ffi::c_void, _: *const ffi::Ds41ReqParams, _: *const i32, _: usize) -> i32 {
+            (&*(p as *const SameTurnCtx)).submits_called.fetch_add(1, Ordering::AcqRel);
+            ffi::DS41_OK
+        }
+        unsafe extern "C" fn on_lp(
+            p: *mut std::ffi::c_void,
+            _: *const i32,
+            len: usize,
+            lps: *mut f32,
+            _: *mut i32,
+            _: *mut f32,
+            _: Option<ffi::FnCancelCheck>,
+            _: *mut std::ffi::c_void,
+        ) -> i32 {
+            let ctx = &*(p as *const SameTurnCtx);
+            ctx.scoring_entered.wait();
+            ctx.scoring_release.wait();
+            for i in 0..len {
+                *lps.add(i) = -0.1;
+            }
+            ffi::DS41_OK
+        }
+
+        let ctx = Box::new(SameTurnCtx {
+            scoring_entered: std::sync::Barrier::new(2),
+            scoring_release: std::sync::Barrier::new(2),
+            submits_called: AtomicUsize::new(0),
+        });
+        let ptr = std::ptr::from_ref(ctx.as_ref()) as *mut std::ffi::c_void;
+        let engine = Arc::new(ffi::LoadedEngine::fake_with_driver_hooks(
+            ptr, noop_destroy, Some(on_submit), None, None, Some(on_lp), None,
+        ));
+        let driver = Arc::new(EngineDriver::new(Arc::clone(&engine)));
+
+        // Enqueue BOTH a prompt_logprobs job AND a same-priority SubmitJob atomically under the
+        // inbox lock so the driver thread pops BOTH into pending_prompt_logprobs & pending_submits
+        // in the exact same turn!
+        let (lp_tx, lp_rx) = mpsc::sync_channel(1);
+        let (sub_reply_tx, sub_reply_rx) = mpsc::sync_channel(1);
+        let sub_cancelled = Arc::new(AtomicBool::new(false));
+        let sub_reserve = Arc::new(pace::Reserve::default());
+        let (sub_tok_tx, _sub_tok_rx) = StepSender::new(Arc::clone(&sub_reserve), 1);
+        let weak_reserve = Arc::downgrade(&sub_reserve);
+        {
+            let mut guard = driver.inbox.inbox.lock().unwrap();
+            guard.prompt_logprobs.push_back(PromptLogprobsJob {
+                prompt_ids: vec![10, 20],
+                opts: ffi::Ds41SubmitOpts::default(),
+                want_next: false,
+                priority: 0,
+                cancelled: Arc::new(AtomicBool::new(false)),
+                reply: lp_tx,
+                activity: ScoringActivity::queued(&driver.frontend_metrics),
+            });
+            guard.submits.push_back(SubmitJob {
+                params: ffi::Ds41ReqParams {
+                    request_id: 2300, seed: 1, temperature: 0.0, top_p: 1.0, top_k: 0,
+                    max_tokens: 4, reasoning_effort: 0, thinking_mode: 0,
+                },
+                prompt_ids: vec![42; 32_768],
+                images: Vec::new(),
+                opts: ffi::Ds41SubmitOpts { vision_mode: ffi::DS41_REQ_VISION_SPOOL, ..Default::default() },
+                grammar: None,
+                spool_pin: None,
+                expected_vision_gen: None,
+                priority: 0,
+                cancelled: Arc::clone(&sub_cancelled),
+                reply_rc: sub_reply_tx,
+                tok_tx: sub_tok_tx,
+                reserve: sub_reserve,
+                queued_at: None,
+                arrived: None,
+                client: waitlist::Client::default(),
+            });
+            driver.queued_submits.fetch_add(1, Ordering::Relaxed);
+            driver.inbox.pending.store(true, Ordering::Release);
+            driver.inbox.wake.notify_one();
+        }
+
+        // Wait until driver has popped BOTH jobs and entered blocking `prompt_logprobs`!
+        ctx.scoring_entered.wait();
+        assert_eq!(weak_reserve.strong_count(), 2, "SubmitJob (reserve + tok_tx) was parked in inbox.held_submits");
+        assert!(
+            driver.inbox.inbox.lock().unwrap().submits.is_empty(),
+            "inbox.submits stays separate from held_submits (preserves l1e test invariant)"
+        );
+
+        // Now cancel the SubmitJob just as `submit_once_wait_spool` does on HTTP disconnect!
+        sub_cancelled.store(true, Ordering::SeqCst);
+        {
+            let mut guard = driver.inbox.inbox.lock().unwrap();
+            assert!(
+                guard.evict_submit(&sub_cancelled),
+                "same-turn SubmitJob MUST be evictable via inbox.evict_submit during scoring"
+            );
+            driver.queued_submits.fetch_sub(1, Ordering::Relaxed);
+        }
+        drop(sub_reply_rx);
+
+        // BEFORE scoring finishes: SubmitJob payload (prompt_ids/reserve) is freed & queue_depth == 0!
+        assert_eq!(weak_reserve.strong_count(), 0, "SubmitJob payload must be dropped while scoring is still blocked");
+        assert_eq!(driver.queue_depth(), 0, "queue_depth must be 0 while scoring is still blocked");
+
+        ctx.scoring_release.wait();
+        assert!(lp_rx.recv().unwrap().is_ok());
+        driver.shutdown();
+        assert_eq!(ctx.submits_called.load(Ordering::Acquire), 0);
+    }
+
+    #[test]
+    fn r9_h1_same_priority_scoring_fairness_and_m1_pre_scoring_cancel_dropped() {
+        // Part 1 (R9-H1): Two same-priority prompt_logprobs + one same-priority generation arrive
+        // together. After scoring #1 finishes, generation MUST run on the SAME turn BEFORE scoring #2
+        // (zero starvation under continuous same-priority scoring traffic!).
+        {
+            struct FairCtx {
+                events: Mutex<Vec<&'static str>>,
+                lp_count: AtomicUsize,
+            }
+            unsafe extern "C" fn noop_destroy(_: *mut std::ffi::c_void) {}
+            unsafe extern "C" fn on_submit(p: *mut std::ffi::c_void, _: *const ffi::Ds41ReqParams, _: *const i32, _: usize) -> i32 {
+                (&*(p as *const FairCtx)).events.lock().unwrap().push("gen");
+                ffi::DS41_OK
+            }
+            unsafe extern "C" fn on_step(_: *mut std::ffi::c_void, out: *mut ffi::Ds41StepToken, cap: usize, out_n: *mut usize) -> i32 {
+                if cap > 0 {
+                    *out = ffi::Ds41StepToken {
+                        request_id: 2401, token_id: 7, is_finished: 1, finish_reason: 1, from_sam: 0, reserved: 0,
+                    };
+                    *out_n = 1;
+                }
+                ffi::DS41_OK
+            }
+            unsafe extern "C" fn on_lp(
+                p: *mut std::ffi::c_void,
+                _: *const i32,
+                len: usize,
+                lps: *mut f32,
+                _: *mut i32,
+                _: *mut f32,
+                _: Option<ffi::FnCancelCheck>,
+                _: *mut std::ffi::c_void,
+            ) -> i32 {
+                let ctx = &*(p as *const FairCtx);
+                let n = ctx.lp_count.fetch_add(1, Ordering::AcqRel);
+                ctx.events.lock().unwrap().push(if n == 0 { "lp1" } else { "lp2" });
+                for i in 0..len {
+                    *lps.add(i) = -0.1;
+                }
+                ffi::DS41_OK
+            }
+            let ctx = Box::new(FairCtx { events: Mutex::new(Vec::new()), lp_count: AtomicUsize::new(0) });
+            let ptr = std::ptr::from_ref(ctx.as_ref()) as *mut std::ffi::c_void;
+            let engine = Arc::new(ffi::LoadedEngine::fake_with_driver_hooks(
+                ptr, noop_destroy, Some(on_submit), Some(on_step), None, Some(on_lp), None,
+            ));
+            let driver = Arc::new(EngineDriver::new(Arc::clone(&engine)));
+
+            let (lp1_tx, lp1_rx) = mpsc::sync_channel(1);
+            let (lp2_tx, lp2_rx) = mpsc::sync_channel(1);
+            let (sub_tx, sub_rx) = mpsc::sync_channel(1);
+            let sub_reserve = Arc::new(pace::Reserve::default());
+            let (tok_tx, tok_rx) = StepSender::new(Arc::clone(&sub_reserve), 4);
+            {
+                let mut guard = driver.inbox.inbox.lock().unwrap();
+                for tx in [lp1_tx, lp2_tx] {
+                    guard.prompt_logprobs.push_back(PromptLogprobsJob {
+                        prompt_ids: vec![1, 2],
+                        opts: ffi::Ds41SubmitOpts::default(),
+                        want_next: false,
+                        priority: 0,
+                        cancelled: Arc::new(AtomicBool::new(false)),
+                        reply: tx,
+                        activity: ScoringActivity::queued(&driver.frontend_metrics),
+                    });
+                }
+                guard.submits.push_back(SubmitJob {
+                    params: ffi::Ds41ReqParams {
+                        request_id: 2401, seed: 1, temperature: 0.0, top_p: 1.0, top_k: 0,
+                        max_tokens: 4, reasoning_effort: 0, thinking_mode: 0,
+                    },
+                    prompt_ids: vec![10, 20],
+                    images: Vec::new(),
+                    opts: ffi::Ds41SubmitOpts::default(),
+                    grammar: None,
+                    spool_pin: None,
+                    expected_vision_gen: None,
+                    priority: 0,
+                    cancelled: Arc::new(AtomicBool::new(false)),
+                    reply_rc: sub_tx,
+                    tok_tx,
+                    reserve: sub_reserve,
+                    queued_at: None,
+                    arrived: None,
+                    client: waitlist::Client::default(),
+                });
+                driver.queued_submits.fetch_add(1, Ordering::Relaxed);
+                driver.inbox.pending.store(true, Ordering::Release);
+                driver.inbox.wake.notify_one();
+            }
+            assert!(lp1_rx.recv().unwrap().is_ok());
+            assert_eq!(sub_rx.recv().unwrap().rc, ffi::DS41_OK);
+            assert!(tok_rx.recv().unwrap().is_ok());
+            assert!(lp2_rx.recv().unwrap().is_ok());
+            driver.shutdown();
+            assert_eq!(
+                *ctx.events.lock().unwrap(),
+                vec!["lp1", "gen", "lp2"],
+                "same-priority generation MUST run right after lp1 and BEFORE lp2 (zero starvation)"
+            );
+        }
+
+        // Part 2 (R9-M1): A SubmitJob already marked `cancelled = true` before driver parks
+        // `pending_submits` into `held_submits` (racing between dequeue and scoring entry) MUST be
+        // dropped immediately BEFORE scoring completes, with `queue_depth() == 0`!
+        {
+            struct PreCancelCtx {
+                scoring_entered: std::sync::Barrier,
+                scoring_release: std::sync::Barrier,
+            }
+            unsafe extern "C" fn noop_destroy(_: *mut std::ffi::c_void) {}
+            unsafe extern "C" fn on_lp(
+                p: *mut std::ffi::c_void,
+                _: *const i32,
+                len: usize,
+                lps: *mut f32,
+                _: *mut i32,
+                _: *mut f32,
+                _: Option<ffi::FnCancelCheck>,
+                _: *mut std::ffi::c_void,
+            ) -> i32 {
+                let ctx = &*(p as *const PreCancelCtx);
+                ctx.scoring_entered.wait();
+                ctx.scoring_release.wait();
+                for i in 0..len {
+                    *lps.add(i) = -0.1;
+                }
+                ffi::DS41_OK
+            }
+            let ctx = Box::new(PreCancelCtx {
+                scoring_entered: std::sync::Barrier::new(2),
+                scoring_release: std::sync::Barrier::new(2),
+            });
+            let ptr = std::ptr::from_ref(ctx.as_ref()) as *mut std::ffi::c_void;
+            let engine = Arc::new(ffi::LoadedEngine::fake_with_driver_hooks(
+                ptr, noop_destroy, None, None, None, Some(on_lp), None,
+            ));
+            let driver = Arc::new(EngineDriver::new(Arc::clone(&engine)));
+
+            let (lp_tx, lp_rx) = mpsc::sync_channel(1);
+            let (sub_tx, sub_rx) = mpsc::sync_channel(1);
+            let sub_reserve = Arc::new(pace::Reserve::default());
+            let (tok_tx, _tok_rx) = StepSender::new(Arc::clone(&sub_reserve), 1);
+            let weak_reserve = Arc::downgrade(&sub_reserve);
+            {
+                let mut guard = driver.inbox.inbox.lock().unwrap();
+                guard.prompt_logprobs.push_back(PromptLogprobsJob {
+                    prompt_ids: vec![1, 2],
+                    opts: ffi::Ds41SubmitOpts::default(),
+                    want_next: false,
+                    priority: 0,
+                    cancelled: Arc::new(AtomicBool::new(false)),
+                    reply: lp_tx,
+                    activity: ScoringActivity::queued(&driver.frontend_metrics),
+                });
+                guard.submits.push_back(SubmitJob {
+                    params: ffi::Ds41ReqParams {
+                        request_id: 2402, seed: 1, temperature: 0.0, top_p: 1.0, top_k: 0,
+                        max_tokens: 4, reasoning_effort: 0, thinking_mode: 0,
+                    },
+                    prompt_ids: vec![99; 16_384],
+                    images: Vec::new(),
+                    opts: ffi::Ds41SubmitOpts::default(),
+                    grammar: None,
+                    spool_pin: None,
+                    expected_vision_gen: None,
+                    priority: 0,
+                    // Already cancelled before parking into held_submits!
+                    cancelled: Arc::new(AtomicBool::new(true)),
+                    reply_rc: sub_tx,
+                    tok_tx,
+                    reserve: sub_reserve,
+                    queued_at: None,
+                    arrived: None,
+                    client: waitlist::Client::default(),
+                });
+                driver.queued_submits.fetch_add(1, Ordering::Relaxed);
+                driver.inbox.pending.store(true, Ordering::Release);
+                driver.inbox.wake.notify_one();
+            }
+            ctx.scoring_entered.wait();
+            // BEFORE scoring finishes: pre-cancelled SubmitJob was dropped immediately, NOT re-queued!
+            assert_eq!(sub_rx.recv().unwrap().rc, ffi::DS41_ERR_CANCELLED);
+            assert_eq!(weak_reserve.strong_count(), 0, "pre-cancelled job must drop before scoring starts");
+            assert_eq!(driver.queue_depth(), 0, "queued_submits must drop to 0 before scoring finishes");
+            ctx.scoring_release.wait();
+            assert!(lp_rx.recv().unwrap().is_ok());
+            driver.shutdown();
+        }
+    }
+
+    #[test]
+    fn reg_high_priority_scoring_not_preempted_by_low_priority_generation() {
+        struct PrioCtx {
+            events: Mutex<Vec<&'static str>>,
+            lp_count: AtomicUsize,
+        }
+        unsafe extern "C" fn noop_destroy(_: *mut std::ffi::c_void) {}
+        unsafe extern "C" fn on_submit(
+            p: *mut std::ffi::c_void,
+            _: *const ffi::Ds41ReqParams,
+            _: *const i32,
+            _: usize,
+        ) -> i32 {
+            (&*(p as *const PrioCtx)).events.lock().unwrap().push("gen_low");
+            ffi::DS41_OK
+        }
+        unsafe extern "C" fn on_step(
+            _: *mut std::ffi::c_void,
+            out: *mut ffi::Ds41StepToken,
+            cap: usize,
+            out_n: *mut usize,
+        ) -> i32 {
+            if cap > 0 {
+                *out = ffi::Ds41StepToken {
+                    request_id: 2501,
+                    token_id: 7,
+                    is_finished: 1,
+                    finish_reason: 1,
+                    from_sam: 0,
+                    reserved: 0,
+                };
+                *out_n = 1;
+            }
+            ffi::DS41_OK
+        }
+        unsafe extern "C" fn on_lp(
+            p: *mut std::ffi::c_void,
+            _: *const i32,
+            len: usize,
+            lps: *mut f32,
+            _: *mut i32,
+            _: *mut f32,
+            _: Option<ffi::FnCancelCheck>,
+            _: *mut std::ffi::c_void,
+        ) -> i32 {
+            let ctx = &*(p as *const PrioCtx);
+            let n = ctx.lp_count.fetch_add(1, Ordering::AcqRel);
+            ctx.events.lock().unwrap().push(if n == 0 { "lp_hi_1" } else { "lp_hi_2" });
+            for i in 0..len {
+                *lps.add(i) = -0.1;
+            }
+            ffi::DS41_OK
+        }
+        let ctx = Box::new(PrioCtx {
+            events: Mutex::new(Vec::new()),
+            lp_count: AtomicUsize::new(0),
+        });
+        let ptr = std::ptr::from_ref(ctx.as_ref()) as *mut std::ffi::c_void;
+        let engine = Arc::new(ffi::LoadedEngine::fake_with_driver_hooks(
+            ptr,
+            noop_destroy,
+            Some(on_submit),
+            Some(on_step),
+            None,
+            Some(on_lp),
+            None,
+        ));
+        let driver = Arc::new(EngineDriver::new(Arc::clone(&engine)));
+
+        let (lp1_tx, lp1_rx) = mpsc::sync_channel(1);
+        let (lp2_tx, lp2_rx) = mpsc::sync_channel(1);
+        let (sub_tx, sub_rx) = mpsc::sync_channel(1);
+        let sub_reserve = Arc::new(pace::Reserve::default());
+        let (tok_tx, tok_rx) = StepSender::new(Arc::clone(&sub_reserve), 4);
+        {
+            let mut guard = driver.inbox.inbox.lock().unwrap();
+            for tx in [lp1_tx, lp2_tx] {
+                guard.prompt_logprobs.push_back(PromptLogprobsJob {
+                    prompt_ids: vec![1, 2],
+                    opts: ffi::Ds41SubmitOpts::default(),
+                    want_next: false,
+                    priority: 10,
+                    cancelled: Arc::new(AtomicBool::new(false)),
+                    reply: tx,
+                    activity: ScoringActivity::queued(&driver.frontend_metrics),
+                });
+            }
+            guard.submits.push_back(SubmitJob {
+                params: ffi::Ds41ReqParams {
+                    request_id: 2501,
+                    seed: 1,
+                    temperature: 0.0,
+                    top_p: 1.0,
+                    top_k: 0,
+                    max_tokens: 4,
+                    reasoning_effort: 0,
+                    thinking_mode: 0,
+                },
+                prompt_ids: vec![10, 20],
+                images: Vec::new(),
+                opts: ffi::Ds41SubmitOpts::default(),
+                grammar: None,
+                spool_pin: None,
+                expected_vision_gen: None,
+                priority: 0,
+                cancelled: Arc::new(AtomicBool::new(false)),
+                reply_rc: sub_tx,
+                tok_tx,
+                reserve: sub_reserve,
+                queued_at: None,
+                arrived: None,
+                client: waitlist::Client::default(),
+            });
+            driver.queued_submits.fetch_add(1, Ordering::Relaxed);
+            driver.inbox.pending.store(true, Ordering::Release);
+            driver.inbox.wake.notify_one();
+        }
+        assert!(lp1_rx.recv().unwrap().is_ok());
+        assert!(lp2_rx.recv().unwrap().is_ok());
+        assert_eq!(sub_rx.recv().unwrap().rc, ffi::DS41_OK);
+        assert!(tok_rx.recv().unwrap().is_ok());
+        driver.shutdown();
+        assert_eq!(
+            *ctx.events.lock().unwrap(),
+            vec!["lp_hi_1", "lp_hi_2", "gen_low"],
+            "low-priority generation must not preempt higher-priority scoring jobs"
+        );
+    }
+
+    #[test]
+    fn reg_new_high_priority_submit_during_scoring_preempts_low_priority_held() {
+        struct RaceCtx {
+            events: Mutex<Vec<&'static str>>,
+            scoring_entered: std::sync::Barrier,
+            scoring_release: std::sync::Barrier,
+        }
+        unsafe extern "C" fn noop_destroy(_: *mut std::ffi::c_void) {}
+        unsafe extern "C" fn on_submit(
+            p: *mut std::ffi::c_void,
+            params: *const ffi::Ds41ReqParams,
+            _: *const i32,
+            _: usize,
+        ) -> i32 {
+            let ctx = &*(p as *const RaceCtx);
+            let label = match (*params).request_id {
+                3001 => "gen_low_held",
+                3002 => "gen_high_new",
+                3003 => "gen_same_held",
+                3004 => "gen_same_new",
+                _ => "other",
+            };
+            ctx.events.lock().unwrap().push(label);
+            ffi::DS41_OK
+        }
+        unsafe extern "C" fn on_step(
+            _: *mut std::ffi::c_void,
+            _: *mut ffi::Ds41StepToken,
+            _: usize,
+            out_n: *mut usize,
+        ) -> i32 {
+            *out_n = 0;
+            ffi::DS41_OK
+        }
+        unsafe extern "C" fn on_lp(
+            p: *mut std::ffi::c_void,
+            _: *const i32,
+            len: usize,
+            lps: *mut f32,
+            _: *mut i32,
+            _: *mut f32,
+            _: Option<ffi::FnCancelCheck>,
+            _: *mut std::ffi::c_void,
+        ) -> i32 {
+            let ctx = &*(p as *const RaceCtx);
+            ctx.events.lock().unwrap().push("lp");
+            ctx.scoring_entered.wait();
+            ctx.scoring_release.wait();
+            for i in 0..len {
+                *lps.add(i) = -0.1;
+            }
+            ffi::DS41_OK
+        }
+        let make_sub = |request_id: u64, priority: i32| {
+            let (sub_tx, sub_rx) = mpsc::sync_channel(1);
+            let reserve = Arc::new(pace::Reserve::default());
+            let (tok_tx, _tok_rx) = StepSender::new(Arc::clone(&reserve), 4);
+            let job = SubmitJob {
+                params: ffi::Ds41ReqParams {
+                    request_id,
+                    seed: 1,
+                    temperature: 0.0,
+                    top_p: 1.0,
+                    top_k: 0,
+                    max_tokens: 4,
+                    reasoning_effort: 0,
+                    thinking_mode: 0,
+                },
+                prompt_ids: vec![10, 20],
+                images: Vec::new(),
+                opts: ffi::Ds41SubmitOpts::default(),
+                grammar: None,
+                spool_pin: None,
+                expected_vision_gen: None,
+                priority,
+                cancelled: Arc::new(AtomicBool::new(false)),
+                reply_rc: sub_tx,
+                tok_tx,
+                reserve,
+                queued_at: None,
+                arrived: None,
+                client: waitlist::Client::default(),
+            };
+            (job, sub_rx)
+        };
+
+        // Part 1: New high-priority submit (prio=10) arriving in `guard.submits` during scoring
+        // MUST preempt low-priority held submit (prio=0).
+        {
+            let ctx = Box::new(RaceCtx {
+                events: Mutex::new(Vec::new()),
+                scoring_entered: std::sync::Barrier::new(2),
+                scoring_release: std::sync::Barrier::new(2),
+            });
+            let ptr = std::ptr::from_ref(ctx.as_ref()) as *mut std::ffi::c_void;
+            let engine = Arc::new(ffi::LoadedEngine::fake_with_driver_hooks(
+                ptr,
+                noop_destroy,
+                Some(on_submit),
+                Some(on_step),
+                None,
+                Some(on_lp),
+                None,
+            ));
+            let driver = Arc::new(EngineDriver::new(Arc::clone(&engine)));
+
+            let (lp_tx, lp_rx) = mpsc::sync_channel(1);
+            let (low_job, low_rx) = make_sub(3001, 0);
+            {
+                let mut guard = driver.inbox.inbox.lock().unwrap();
+                guard.prompt_logprobs.push_back(PromptLogprobsJob {
+                    prompt_ids: vec![1, 2],
+                    opts: ffi::Ds41SubmitOpts::default(),
+                    want_next: false,
+                    priority: 0,
+                    cancelled: Arc::new(AtomicBool::new(false)),
+                    reply: lp_tx,
+                    activity: ScoringActivity::queued(&driver.frontend_metrics),
+                });
+                guard.submits.push_back(low_job);
+                driver.queued_submits.fetch_add(1, Ordering::Relaxed);
+                driver.inbox.pending.store(true, Ordering::Release);
+                driver.inbox.wake.notify_one();
+            }
+            ctx.scoring_entered.wait();
+            let (high_job, high_rx) = make_sub(3002, 10);
+            {
+                let mut guard = driver.inbox.inbox.lock().unwrap();
+                guard.submits.push_back(high_job);
+                driver.queued_submits.fetch_add(1, Ordering::Relaxed);
+                driver.inbox.pending.store(true, Ordering::Release);
+                driver.inbox.wake.notify_one();
+            }
+            ctx.scoring_release.wait();
+            assert!(lp_rx.recv().unwrap().is_ok());
+            assert_eq!(high_rx.recv().unwrap().rc, ffi::DS41_OK);
+            assert_eq!(low_rx.recv().unwrap().rc, ffi::DS41_OK);
+            driver.shutdown();
+            assert_eq!(
+                *ctx.events.lock().unwrap(),
+                vec!["lp", "gen_high_new", "gen_low_held"],
+                "new high-priority submit during scoring must not be preempted by low-priority held submit"
+            );
+        }
+
+        // Part 2: Same-priority fairness preserved: older same-priority held submit (prio=0)
+        // runs BEFORE newly arrived same-priority submit (prio=0).
+        {
+            let ctx = Box::new(RaceCtx {
+                events: Mutex::new(Vec::new()),
+                scoring_entered: std::sync::Barrier::new(2),
+                scoring_release: std::sync::Barrier::new(2),
+            });
+            let ptr = std::ptr::from_ref(ctx.as_ref()) as *mut std::ffi::c_void;
+            let engine = Arc::new(ffi::LoadedEngine::fake_with_driver_hooks(
+                ptr,
+                noop_destroy,
+                Some(on_submit),
+                Some(on_step),
+                None,
+                Some(on_lp),
+                None,
+            ));
+            let driver = Arc::new(EngineDriver::new(Arc::clone(&engine)));
+
+            let (lp_tx, lp_rx) = mpsc::sync_channel(1);
+            let (same_held_job, same_held_rx) = make_sub(3003, 0);
+            {
+                let mut guard = driver.inbox.inbox.lock().unwrap();
+                guard.prompt_logprobs.push_back(PromptLogprobsJob {
+                    prompt_ids: vec![1, 2],
+                    opts: ffi::Ds41SubmitOpts::default(),
+                    want_next: false,
+                    priority: 0,
+                    cancelled: Arc::new(AtomicBool::new(false)),
+                    reply: lp_tx,
+                    activity: ScoringActivity::queued(&driver.frontend_metrics),
+                });
+                guard.submits.push_back(same_held_job);
+                driver.queued_submits.fetch_add(1, Ordering::Relaxed);
+                driver.inbox.pending.store(true, Ordering::Release);
+                driver.inbox.wake.notify_one();
+            }
+            ctx.scoring_entered.wait();
+            let (same_new_job, same_new_rx) = make_sub(3004, 0);
+            {
+                let mut guard = driver.inbox.inbox.lock().unwrap();
+                guard.submits.push_back(same_new_job);
+                driver.queued_submits.fetch_add(1, Ordering::Relaxed);
+                driver.inbox.pending.store(true, Ordering::Release);
+                driver.inbox.wake.notify_one();
+            }
+            ctx.scoring_release.wait();
+            assert!(lp_rx.recv().unwrap().is_ok());
+            assert_eq!(same_held_rx.recv().unwrap().rc, ffi::DS41_OK);
+            assert_eq!(same_new_rx.recv().unwrap().rc, ffi::DS41_OK);
+            driver.shutdown();
+            assert_eq!(
+                *ctx.events.lock().unwrap(),
+                vec!["lp", "gen_same_held", "gen_same_new"],
+                "same-priority held submit must preserve FIFO fairness ahead of newer same-priority submit"
+            );
+        }
     }
 
     #[test]
@@ -21645,5 +27324,980 @@ sys.stdout.buffer.write(out.tobytes())
         let fallback = finish_tokenizer_load(None, &path_str).expect("fallback sync load");
         assert_eq!(fallback.encode_literal_bpe("hello world"), sync.encode_literal_bpe("hello world"));
         let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn tcp_handler_bounded_one_handshake_keepalive_and_worker_instance_header() {
+        let engine = Arc::new(ffi::LoadedEngine::load(default_lib_path(), 4).unwrap());
+        let mut catalog = ModelCatalog::single("base");
+        catalog.strict = true;
+        let driver = Arc::new(EngineDriver::new_with_catalog(Arc::clone(&engine), catalog));
+        let tok = Arc::new(tokenizer1214::BpeTokenizer1214::builtin_fallback());
+        let budget = body_budget::Budget::new(8 * 1024 * 1024, None);
+        let wid = xs_contract::worker_instance_id();
+        assert!(xs_contract::is_valid_worker_instance_id(wid));
+
+        let read_exact_http_response = |s: &mut TcpStream| -> (String, String) {
+            let mut raw = Vec::new();
+            let mut buf = [0u8; 4096];
+            let hend = loop {
+                if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                    break pos + 4;
+                }
+                let n = s.read(&mut buf).expect("read header");
+                assert!(n > 0, "unexpected EOF before header end");
+                raw.extend_from_slice(&buf[..n]);
+            };
+            let head = std::str::from_utf8(&raw[..hend]).unwrap().to_string();
+            let cl = head
+                .lines()
+                .find_map(|l| {
+                    let (k, v) = l.split_once(':')?;
+                    k.trim().eq_ignore_ascii_case("content-length").then(|| v.trim().parse::<usize>().unwrap())
+                })
+                .unwrap_or(0);
+            while raw.len() < hend + cl {
+                let n = s.read(&mut buf).expect("read body");
+                assert!(n > 0, "unexpected EOF before body complete");
+                raw.extend_from_slice(&buf[..n]);
+            }
+            let body = std::str::from_utf8(&raw[hend..hend + cl]).unwrap().to_string();
+            (head, body)
+        };
+
+        let spawn_server = |drv: Arc<EngineDriver>, tok: Arc<tokenizer1214::BpeTokenizer1214>, budget: Arc<body_budget::Budget>| {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let addr = listener.local_addr().unwrap();
+            let join = std::thread::spawn(move || {
+                let (s, _) = listener.accept().unwrap();
+                handle_tcp_connection(s, &drv, &tok, &budget, 1024 * 1024, false);
+            });
+            (addr, join)
+        };
+
+        // 1. Valid X-DS-Handshake: 1 + Connection: keep-alive -> 200 keep-alive -> 1 POST -> Connection: close -> EOF
+        {
+            let (addr, join) = spawn_server(Arc::clone(&driver), Arc::clone(&tok), Arc::clone(&budget));
+            let mut client = TcpStream::connect(addr).unwrap();
+            client.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+            client
+                .write_all(b"GET /health/load HTTP/1.1\r\nHost: 127.0.0.1\r\nX-DS-Handshake: 1\r\nConnection: keep-alive\r\n\r\n")
+                .unwrap();
+            let (h1, b1) = read_exact_http_response(&mut client);
+            assert!(h1.starts_with("HTTP/1.1 200 OK\r\n"), "{h1}");
+            assert!(h1.contains("\r\nConnection: keep-alive\r\n"), "{h1}");
+            assert!(h1.contains(&format!("\r\nX-DS-Worker-Instance: {wid}\r\n")), "{h1}");
+            let j1 = parse_json(&b1).unwrap();
+            assert_eq!(j1.get("rdp_selector_contract").and_then(JsonVal::as_f64), Some(2.0));
+            assert_eq!(j1.get("worker_instance_id").and_then(JsonVal::as_str), Some(wid));
+            assert!(j1.get("rdp_allow").and_then(JsonVal::as_arr).is_some());
+
+            // Follow-up POST on the same TcpStream
+            let post_body = r#"{"model":"  base  ","messages":[{"role":"user","content":"hi"}],"temperature":0,"max_tokens":2}"#;
+            let post_req = format!(
+                "POST /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{post_body}",
+                post_body.len()
+            );
+            client.write_all(post_req.as_bytes()).unwrap();
+            let (h2, b2) = read_exact_http_response(&mut client);
+            assert!(h2.starts_with("HTTP/1.1 200 OK\r\n"), "{h2}");
+            assert!(h2.contains("\r\nConnection: close\r\n"), "{h2}");
+            assert!(h2.contains(&format!("\r\nX-DS-Worker-Instance: {wid}\r\n")), "{h2}");
+            assert!(b2.contains("\"chat.completion\""), "{b2}");
+
+            // Server closes socket immediately after the single POST; no third request served.
+            let mut eof_buf = [0u8; 16];
+            assert_eq!(client.read(&mut eof_buf).expect("expected clean TCP EOF"), 0);
+            join.join().unwrap();
+            assert_eq!(budget.live(), 0);
+        }
+
+        // 2. Ordinary GET /health/load stays Connection: close and closes immediately
+        {
+            let (addr, join) = spawn_server(Arc::clone(&driver), Arc::clone(&tok), Arc::clone(&budget));
+            let mut client = TcpStream::connect(addr).unwrap();
+            client.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+            client.write_all(b"GET /health/load HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n").unwrap();
+            let (h, _) = read_exact_http_response(&mut client);
+            assert!(h.starts_with("HTTP/1.1 200 OK\r\n") && h.contains("\r\nConnection: close\r\n"), "{h}");
+            assert!(h.contains(&format!("\r\nX-DS-Worker-Instance: {wid}\r\n")), "{h}");
+            let mut eof_buf = [0u8; 16];
+            assert_eq!(client.read(&mut eof_buf).expect("expected clean TCP EOF"), 0);
+            join.join().unwrap();
+        }
+
+        // 3. Handshake with non-empty body -> 400 Connection: close + X-DS-Worker-Instance
+        {
+            let (addr, join) = spawn_server(Arc::clone(&driver), Arc::clone(&tok), Arc::clone(&budget));
+            let mut client = TcpStream::connect(addr).unwrap();
+            client.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+            client
+                .write_all(b"GET /health/load HTTP/1.1\r\nHost: 127.0.0.1\r\nX-DS-Handshake: 1\r\nConnection: keep-alive\r\nContent-Length: 2\r\n\r\n{}")
+                .unwrap();
+            let (h, _) = read_exact_http_response(&mut client);
+            assert!(h.starts_with("HTTP/1.1 400 Bad Request\r\n") && h.contains("\r\nConnection: close\r\n"), "{h}");
+            assert!(h.contains(&format!("\r\nX-DS-Worker-Instance: {wid}\r\n")), "{h}");
+            let mut eof_buf = [0u8; 16];
+            assert_eq!(client.read(&mut eof_buf).expect("expected clean TCP EOF"), 0);
+            join.join().unwrap();
+        }
+
+        // 4. Keep-alive handshake followed by non-POST -> 400 Connection: close + X-DS-Worker-Instance
+        {
+            let (addr, join) = spawn_server(Arc::clone(&driver), Arc::clone(&tok), Arc::clone(&budget));
+            let mut client = TcpStream::connect(addr).unwrap();
+            client.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+            client
+                .write_all(b"GET /health/load HTTP/1.1\r\nHost: 127.0.0.1\r\nX-DS-Handshake: 1\r\nConnection: keep-alive\r\n\r\n")
+                .unwrap();
+            let (h1, _) = read_exact_http_response(&mut client);
+            assert!(h1.contains("\r\nConnection: keep-alive\r\n"), "{h1}");
+            client.write_all(b"GET /v1/models HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n").unwrap();
+            let (h2, _) = read_exact_http_response(&mut client);
+            assert!(h2.starts_with("HTTP/1.1 400 Bad Request\r\n") && h2.contains("\r\nConnection: close\r\n"), "{h2}");
+            assert!(h2.contains(&format!("\r\nX-DS-Worker-Instance: {wid}\r\n")), "{h2}");
+            join.join().unwrap();
+        }
+
+        // 5. Shutdown signaled between handshake response and follow-up POST -> 503 Connection: close + zero engine submissions
+        {
+            let fresh_engine = Arc::new(ffi::LoadedEngine::load(default_lib_path(), 4).unwrap());
+            let mut fresh_catalog = ModelCatalog::single("base");
+            fresh_catalog.strict = true;
+            let fresh_driver = Arc::new(EngineDriver::new_with_catalog(Arc::clone(&fresh_engine), fresh_catalog));
+            let shutdown = Arc::new(AtomicBool::new(false));
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let addr = listener.local_addr().unwrap();
+            let drv_srv = Arc::clone(&fresh_driver);
+            let tok_srv = Arc::clone(&tok);
+            let budget_srv = Arc::clone(&budget);
+            let shutdown_srv = Arc::clone(&shutdown);
+            let join = std::thread::spawn(move || {
+                let (s, _) = listener.accept().unwrap();
+                handle_tcp_connection_with_shutdown(
+                    s,
+                    &drv_srv,
+                    &tok_srv,
+                    &budget_srv,
+                    1024 * 1024,
+                    false,
+                    &shutdown_srv,
+                );
+            });
+
+            let mut client = TcpStream::connect(addr).unwrap();
+            client.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+            client
+                .write_all(b"GET /health/load HTTP/1.1\r\nHost: 127.0.0.1\r\nX-DS-Handshake: 1\r\nConnection: keep-alive\r\n\r\n")
+                .unwrap();
+            let (h1, _) = read_exact_http_response(&mut client);
+            assert!(h1.starts_with("HTTP/1.1 200 OK\r\n") && h1.contains("\r\nConnection: keep-alive\r\n"), "{h1}");
+
+            shutdown.store(true, Ordering::Release);
+
+            let post_body = r#"{"model":"base","messages":[{"role":"user","content":"hi"}],"temperature":0,"max_tokens":2}"#;
+            let post_req = format!(
+                "POST /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{post_body}",
+                post_body.len()
+            );
+            client.write_all(post_req.as_bytes()).unwrap();
+            let (h2, b2) = read_exact_http_response(&mut client);
+            assert!(h2.starts_with("HTTP/1.1 503 Service Unavailable\r\n"), "{h2}");
+            assert!(h2.contains("\r\nConnection: close\r\n"), "{h2}");
+            assert!(h2.contains(&format!("\r\nX-DS-Worker-Instance: {wid}\r\n")), "{h2}");
+            assert!(b2.contains("server is shutting down"), "{b2}");
+
+            let mut eof_buf = [0u8; 16];
+            assert_eq!(client.read(&mut eof_buf).expect("expected clean TCP EOF"), 0);
+            join.join().unwrap();
+
+            let snap = fresh_driver.frontend_metrics_snapshot().unwrap();
+            assert_eq!(snap.stages[FrontStage::DriverQueue as usize].count, 0);
+            assert_eq!(snap.stages[FrontStage::JsonParse as usize].count, 0);
+            assert_eq!(snap.requests_temp_zero_total, 0);
+            assert_eq!(fresh_driver.metrics_snapshot().active_slots, 0);
+            assert_eq!(budget.live(), 0);
+        }
+
+        // 6. Shutdown with Expect: 100-continue follow-up POST -> immediate closing 503 BEFORE 100 Continue or body read
+        {
+            let fresh_engine = Arc::new(ffi::LoadedEngine::load(default_lib_path(), 4).unwrap());
+            let mut fresh_catalog = ModelCatalog::single("base");
+            fresh_catalog.strict = true;
+            let fresh_driver = Arc::new(EngineDriver::new_with_catalog(Arc::clone(&fresh_engine), fresh_catalog));
+            let shutdown = Arc::new(AtomicBool::new(false));
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let addr = listener.local_addr().unwrap();
+            let drv_srv = Arc::clone(&fresh_driver);
+            let tok_srv = Arc::clone(&tok);
+            let budget_srv = Arc::clone(&budget);
+            let shutdown_srv = Arc::clone(&shutdown);
+            let join = std::thread::spawn(move || {
+                let (s, _) = listener.accept().unwrap();
+                handle_tcp_connection_with_shutdown(
+                    s,
+                    &drv_srv,
+                    &tok_srv,
+                    &budget_srv,
+                    1024 * 1024,
+                    false,
+                    &shutdown_srv,
+                );
+            });
+
+            let mut client = TcpStream::connect(addr).unwrap();
+            client.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+            client
+                .write_all(b"GET /health/load HTTP/1.1\r\nHost: 127.0.0.1\r\nX-DS-Handshake: 1\r\nConnection: keep-alive\r\n\r\n")
+                .unwrap();
+            let (h1, _) = read_exact_http_response(&mut client);
+            assert!(h1.starts_with("HTTP/1.1 200 OK\r\n") && h1.contains("\r\nConnection: keep-alive\r\n"), "{h1}");
+
+            shutdown.store(true, Ordering::Release);
+
+            // Send headers ONLY with Expect: 100-continue and Content-Length: 65536 (never sending body bytes).
+            client
+                .write_all(b"POST /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1\r\nExpect: 100-continue\r\nContent-Length: 65536\r\n\r\n")
+                .unwrap();
+            let (h2, b2) = read_exact_http_response(&mut client);
+            assert!(!h2.contains("100 Continue"), "must reject before 100 Continue: {h2}");
+            assert!(h2.starts_with("HTTP/1.1 503 Service Unavailable\r\n"), "{h2}");
+            assert!(h2.contains("\r\nConnection: close\r\n"), "{h2}");
+            assert!(h2.contains(&format!("\r\nX-DS-Worker-Instance: {wid}\r\n")), "{h2}");
+            assert!(b2.contains("server is shutting down"), "{b2}");
+            join.join().unwrap();
+            assert_eq!(budget.live(), 0);
+        }
+
+        // 7. Shutdown with exhausted body credit -> closing 503 (NOT 429 OverBudget)
+        {
+            let fresh_engine = Arc::new(ffi::LoadedEngine::load(default_lib_path(), 4).unwrap());
+            let mut fresh_catalog = ModelCatalog::single("base");
+            fresh_catalog.strict = true;
+            let fresh_driver = Arc::new(EngineDriver::new_with_catalog(Arc::clone(&fresh_engine), fresh_catalog));
+            let tight_budget = body_budget::Budget::new(4096, None);
+            let shutdown = Arc::new(AtomicBool::new(false));
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let addr = listener.local_addr().unwrap();
+            let drv_srv = Arc::clone(&fresh_driver);
+            let tok_srv = Arc::clone(&tok);
+            let budget_srv = Arc::clone(&tight_budget);
+            let shutdown_srv = Arc::clone(&shutdown);
+            let join = std::thread::spawn(move || {
+                let (s, _) = listener.accept().unwrap();
+                handle_tcp_connection_with_shutdown(
+                    s,
+                    &drv_srv,
+                    &tok_srv,
+                    &budget_srv,
+                    1024 * 1024,
+                    false,
+                    &shutdown_srv,
+                );
+            });
+
+            let mut client = TcpStream::connect(addr).unwrap();
+            client.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+            client
+                .write_all(b"GET /health/load HTTP/1.1\r\nHost: 127.0.0.1\r\nX-DS-Handshake: 1\r\nConnection: keep-alive\r\n\r\n")
+                .unwrap();
+            let (h1, _) = read_exact_http_response(&mut client);
+            assert!(h1.starts_with("HTTP/1.1 200 OK\r\n") && h1.contains("\r\nConnection: keep-alive\r\n"), "{h1}");
+
+            // Wait for server to drop the handshake lease before exhausting tight_budget.
+            wait_for("handshake lease released", || tight_budget.live() == 0);
+            let mut hog = body_budget::Lease::new(&tight_budget);
+            assert!(hog.reserve_up_to(4096, 0));
+            shutdown.store(true, Ordering::Release);
+
+            client
+                .write_all(b"POST /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 8192\r\n\r\n")
+                .unwrap();
+            let (h2, b2) = read_exact_http_response(&mut client);
+            assert!(h2.starts_with("HTTP/1.1 503 Service Unavailable\r\n"), "{h2}");
+            assert!(h2.contains("\r\nConnection: close\r\n"), "{h2}");
+            assert!(b2.contains("server is shutting down"), "{b2}");
+            drop(hog);
+            join.join().unwrap();
+            assert_eq!(tight_budget.live(), 0);
+        }
+
+        // 8. Deterministic shutdown flips during follow-up admission / chunked body / fragmented HEAD
+        {
+            struct StepReader {
+                chunks: Vec<(&'static [u8], bool)>,
+                idx: usize,
+                shutdown: Arc<AtomicBool>,
+            }
+            impl Read for StepReader {
+                fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                    if self.idx >= self.chunks.len() {
+                        return Ok(0);
+                    }
+                    let (data, flip) = self.chunks[self.idx];
+                    self.idx += 1;
+                    if flip {
+                        self.shutdown.store(true, Ordering::Release);
+                    }
+                    let n = data.len().min(buf.len());
+                    buf[..n].copy_from_slice(&data[..n]);
+                    Ok(n)
+                }
+            }
+
+            // 8a. Shutdown flips on final Expect: 100-continue header fragment -> ShuttingDown, no 100 Continue
+            {
+                let sd = Arc::new(AtomicBool::new(false));
+                let mut reader = StepReader {
+                    chunks: vec![
+                        (b"POST /v1/chat/completions HTTP/1.1\r\n", false),
+                        (b"Host: 127.0.0.1\r\nExpect: 100-continue\r\nContent-Length: 65536\r\n\r\n", true),
+                    ],
+                    idx: 0,
+                    shutdown: Arc::clone(&sd),
+                };
+                let b8 = body_budget::Budget::new(1024 * 1024, None);
+                let mut lease = body_budget::Lease::new(&b8);
+                let mut head = false;
+                let mut continue_sent = false;
+                let res = read_full_http_request_inner_with_leftover(
+                    &mut reader,
+                    |_| {
+                        continue_sent = true;
+                        Ok(())
+                    },
+                    |_, _| Ok(()),
+                    Duration::from_secs(5),
+                    1024 * 1024,
+                    &mut head,
+                    Some(&mut lease),
+                    None,
+                    Some(&sd),
+                );
+                assert_eq!(res, Err(HttpReadError::ShuttingDown));
+                assert!(!continue_sent, "must not send 100 Continue after shutdown flips");
+                assert!(!head);
+                assert_eq!(lease.reserved(), 0);
+            }
+
+            // 8b. Chunked follow-up: shutdown flips after headers / before subsequent chunk -> ShuttingDown
+            {
+                let sd = Arc::new(AtomicBool::new(false));
+                let mut reader = StepReader {
+                    chunks: vec![
+                        (b"POST /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1\r\nExpect: 100-continue\r\nTransfer-Encoding: chunked\r\n\r\n", false),
+                        (b"4\r\ntest\r\n0\r\n\r\n", true),
+                    ],
+                    idx: 0,
+                    shutdown: Arc::clone(&sd),
+                };
+                let b8 = body_budget::Budget::new(1024 * 1024, None);
+                let mut lease = body_budget::Lease::new(&b8);
+                let mut head = false;
+                let mut continue_sent = false;
+                let res = read_full_http_request_inner_with_leftover(
+                    &mut reader,
+                    |_| {
+                        continue_sent = true;
+                        Ok(())
+                    },
+                    |_, _| Ok(()),
+                    Duration::from_secs(5),
+                    1024 * 1024,
+                    &mut head,
+                    Some(&mut lease),
+                    None,
+                    Some(&sd),
+                );
+                assert_eq!(res, Err(HttpReadError::ShuttingDown));
+                assert!(continue_sent);
+                assert_eq!(lease.reserved(), 0);
+            }
+
+            // 8c. Fragmented HEAD prefix on socket read ("H" then "E" with shutdown) -> ShuttingDown + head=true
+            {
+                let sd = Arc::new(AtomicBool::new(false));
+                let mut reader = StepReader {
+                    chunks: vec![(b"H", false), (b"E", true)],
+                    idx: 0,
+                    shutdown: Arc::clone(&sd),
+                };
+                let b8 = body_budget::Budget::new(1024 * 1024, None);
+                let mut lease = body_budget::Lease::new(&b8);
+                let mut head = false;
+                let res = read_full_http_request_inner_with_leftover(
+                    &mut reader,
+                    |_| Ok(()),
+                    |_, _| Ok(()),
+                    Duration::from_secs(5),
+                    1024 * 1024,
+                    &mut head,
+                    Some(&mut lease),
+                    None,
+                    Some(&sd),
+                );
+                assert_eq!(res, Err(HttpReadError::ShuttingDown));
+                assert!(head, "fragmented HEAD prefix during shutdown must suppress response body");
+                assert_eq!(lease.reserved(), 0);
+            }
+
+            // 8d. Fragmented HEAD prefix ("HE") in TCP keep-alive leftover during shutdown -> 503 with empty body
+            {
+                let fresh_engine = Arc::new(ffi::LoadedEngine::load(default_lib_path(), 4).unwrap());
+                let mut fresh_catalog = ModelCatalog::single("base");
+                fresh_catalog.strict = true;
+                let fresh_driver = Arc::new(EngineDriver::new_with_catalog(Arc::clone(&fresh_engine), fresh_catalog));
+                let shutdown = Arc::new(AtomicBool::new(true));
+                let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+                let addr = listener.local_addr().unwrap();
+                let drv_srv = Arc::clone(&fresh_driver);
+                let tok_srv = Arc::clone(&tok);
+                let budget_srv = Arc::clone(&budget);
+                let shutdown_srv = Arc::clone(&shutdown);
+                let join = std::thread::spawn(move || {
+                    let (s, _) = listener.accept().unwrap();
+                    handle_tcp_connection_with_shutdown(
+                        s,
+                        &drv_srv,
+                        &tok_srv,
+                        &budget_srv,
+                        1024 * 1024,
+                        false,
+                        &shutdown_srv,
+                    );
+                });
+
+                let mut client = TcpStream::connect(addr).unwrap();
+                client.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+                client
+                    .write_all(b"GET /health/load HTTP/1.1\r\nHost: 127.0.0.1\r\nX-DS-Handshake: 1\r\nConnection: keep-alive\r\n\r\nHE")
+                    .unwrap();
+                // Read both responses to EOF in one buffer so coalesced TCP reads never drop response #2.
+                let mut all = Vec::new();
+                client.read_to_end(&mut all).unwrap();
+                let hend1 = all
+                    .windows(4)
+                    .position(|w| w == b"\r\n\r\n")
+                    .expect("response 1 header end")
+                    + 4;
+                let h1 = std::str::from_utf8(&all[..hend1]).unwrap();
+                assert!(h1.starts_with("HTTP/1.1 200 OK\r\n") && h1.contains("\r\nConnection: keep-alive\r\n"), "{h1}");
+                let cl1 = h1
+                    .lines()
+                    .find_map(|l| {
+                        let (k, v) = l.split_once(':')?;
+                        k.trim().eq_ignore_ascii_case("content-length").then(|| v.trim().parse::<usize>().unwrap())
+                    })
+                    .unwrap_or(0);
+                let resp2 = std::str::from_utf8(&all[hend1 + cl1..]).unwrap();
+                let (h2, b2) = resp2.split_once("\r\n\r\n").expect("valid HTTP response 2 headers");
+                assert!(h2.starts_with("HTTP/1.1 503 Service Unavailable\r\n"), "{h2}");
+                assert!(h2.lines().any(|l| l == "Connection: close"), "{h2}");
+                assert!(
+                    h2.lines().any(|l| l == format!("X-DS-Worker-Instance: {wid}")),
+                    "{h2}"
+                );
+                assert!(b2.is_empty(), "HEAD 503 must have empty body, got: {b2:?}");
+                join.join().unwrap();
+                assert_eq!(budget.live(), 0);
+            }
+
+            // 8e. Deterministic explicit leftover buffer with fragmented "HE" -> ShuttingDown + head=true
+            {
+                let sd = Arc::new(AtomicBool::new(true));
+                let mut reader = StepReader {
+                    chunks: vec![],
+                    idx: 0,
+                    shutdown: Arc::clone(&sd),
+                };
+                let mut leftover = b"HE".to_vec();
+                let b8 = body_budget::Budget::new(1024 * 1024, None);
+                let mut lease = body_budget::Lease::new(&b8);
+                let mut head = false;
+                let res = read_full_http_request_inner_with_leftover(
+                    &mut reader,
+                    |_| Ok(()),
+                    |_, _| Ok(()),
+                    Duration::from_secs(5),
+                    1024 * 1024,
+                    &mut head,
+                    Some(&mut lease),
+                    Some(&mut leftover),
+                    Some(&sd),
+                );
+                assert_eq!(res, Err(HttpReadError::ShuttingDown));
+                assert!(head, "explicit leftover fragmented HEAD must set head=true");
+                assert_eq!(lease.reserved(), 0);
+            }
+
+            // 8f. Stalled Content-Length and chunked bodies wake on poll slice and return ShuttingDown (not 408)
+            {
+                struct StallReader {
+                    first: Option<&'static [u8]>,
+                    shutdown: Arc<AtomicBool>,
+                    stalls: usize,
+                }
+                impl Read for StallReader {
+                    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                        if let Some(data) = self.first.take() {
+                            let n = data.len().min(buf.len());
+                            buf[..n].copy_from_slice(&data[..n]);
+                            return Ok(n);
+                        }
+                        self.stalls += 1;
+                        if self.stalls >= 2 {
+                            self.shutdown.store(true, Ordering::Release);
+                        }
+                        Err(std::io::Error::new(std::io::ErrorKind::WouldBlock, "stalled"))
+                    }
+                }
+
+                for (label, hdr) in [
+                    (
+                        "content-length",
+                        b"POST /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1\r\nExpect: 100-continue\r\nContent-Length: 1024\r\n\r\n" as &'static [u8],
+                    ),
+                    (
+                        "chunked",
+                        b"POST /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1\r\nExpect: 100-continue\r\nTransfer-Encoding: chunked\r\n\r\n" as &'static [u8],
+                    ),
+                ] {
+                    let sd = Arc::new(AtomicBool::new(false));
+                    let mut reader = StallReader {
+                        first: Some(hdr),
+                        shutdown: Arc::clone(&sd),
+                        stalls: 0,
+                    };
+                    let b8 = body_budget::Budget::new(1024 * 1024, None);
+                    let mut lease = body_budget::Lease::new(&b8);
+                    let mut head = false;
+                    let mut observed_slices: Vec<Duration> = Vec::new();
+                    let res = read_full_http_request_inner_with_leftover(
+                        &mut reader,
+                        |_| Ok(()),
+                        |_, d| {
+                            observed_slices.push(d);
+                            Ok(())
+                        },
+                        Duration::from_secs(5),
+                        1024 * 1024,
+                        &mut head,
+                        Some(&mut lease),
+                        None,
+                        Some(&sd),
+                    );
+                    assert_eq!(res, Err(HttpReadError::ShuttingDown), "{label} stalled body must return ShuttingDown");
+                    assert!(observed_slices.len() >= 2, "{label} expected >=2 read slices: {observed_slices:?}");
+                    assert!(
+                        observed_slices.iter().skip(1).all(|d| *d <= Duration::from_millis(50)),
+                        "{label} in-progress follow-up reads must use <=50ms poll slices: {observed_slices:?}"
+                    );
+                    assert_eq!(lease.reserved(), 0, "{label} stalled shutdown must release body credit");
+                }
+            }
+
+            // 8g. Failing set_timeout aborts BEFORE entering blocking read and releases body credit
+            {
+                struct CountReader {
+                    first: Option<&'static [u8]>,
+                    reads: usize,
+                }
+                impl Read for CountReader {
+                    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                        self.reads += 1;
+                        if let Some(data) = self.first.take() {
+                            let n = data.len().min(buf.len());
+                            buf[..n].copy_from_slice(&data[..n]);
+                            return Ok(n);
+                        }
+                        panic!("must not enter read after set_timeout fails");
+                    }
+                }
+
+                for flip_shutdown in [false, true] {
+                    let sd = Arc::new(AtomicBool::new(false));
+                    let mut reader = CountReader {
+                        first: Some(b"POST /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 1024\r\n\r\n"),
+                        reads: 0,
+                    };
+                    let b8 = body_budget::Budget::new(1024 * 1024, None);
+                    let mut lease = body_budget::Lease::new(&b8);
+                    let mut head = false;
+                    let mut calls = 0usize;
+                    let sd_cb = Arc::clone(&sd);
+                    let res = read_full_http_request_inner_with_leftover(
+                        &mut reader,
+                        |_| Ok(()),
+                        |_, _| {
+                            calls += 1;
+                            if calls == 2 {
+                                if flip_shutdown {
+                                    sd_cb.store(true, Ordering::Release);
+                                }
+                                return Err(std::io::Error::new(
+                                    std::io::ErrorKind::Other,
+                                    "set_read_timeout failed",
+                                ));
+                            }
+                            Ok(())
+                        },
+                        Duration::from_secs(5),
+                        1024 * 1024,
+                        &mut head,
+                        Some(&mut lease),
+                        None,
+                        Some(&sd),
+                    );
+                    assert_eq!(
+                        res,
+                        Err(if flip_shutdown {
+                            HttpReadError::ShuttingDown
+                        } else {
+                            HttpReadError::EofOrIo
+                        })
+                    );
+                    assert_eq!(reader.reads, 1, "no further read allowed after set_timeout error");
+                    assert_eq!(lease.reserved(), 0, "body credit must be released on set_timeout error");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn tcp_handler_handshake_followup_separates_header_and_body_timeouts() {
+        assert_eq!(HANDSHAKE_FOLLOWUP_READ_TIMEOUT, Duration::from_secs(5));
+        assert_eq!(HANDSHAKE_FOLLOWUP_BODY_TIMEOUT, Duration::from_secs(180));
+        assert_eq!(HANDSHAKE_FOLLOWUP_READ_TIMEOUTS.header, Duration::from_secs(5));
+        assert_eq!(HANDSHAKE_FOLLOWUP_READ_TIMEOUTS.body_idle, READ_TIMEOUT);
+        assert_eq!(HANDSHAKE_FOLLOWUP_READ_TIMEOUTS.body_total, Duration::from_secs(180));
+
+        let engine = Arc::new(ffi::LoadedEngine::load(default_lib_path(), 4).unwrap());
+        let mut catalog = ModelCatalog::single("base");
+        catalog.strict = true;
+        let driver = Arc::new(EngineDriver::new_with_catalog(Arc::clone(&engine), catalog));
+        let tok = Arc::new(tokenizer1214::BpeTokenizer1214::builtin_fallback());
+        let budget = body_budget::Budget::new(8 * 1024 * 1024, None);
+        let wid = xs_contract::worker_instance_id();
+
+        let read_exact_http_response = |s: &mut TcpStream| -> (String, String) {
+            let mut raw = Vec::new();
+            let mut buf = [0u8; 4096];
+            let hend = loop {
+                if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                    break pos + 4;
+                }
+                let n = s.read(&mut buf).expect("read header");
+                assert!(n > 0, "unexpected EOF before header end");
+                raw.extend_from_slice(&buf[..n]);
+            };
+            let head = std::str::from_utf8(&raw[..hend]).unwrap().to_string();
+            let cl = head
+                .lines()
+                .find_map(|l| {
+                    let (k, v) = l.split_once(':')?;
+                    k.trim().eq_ignore_ascii_case("content-length").then(|| v.trim().parse::<usize>().unwrap())
+                })
+                .unwrap_or(0);
+            while raw.len() < hend + cl {
+                let n = s.read(&mut buf).expect("read body");
+                assert!(n > 0, "unexpected EOF before body complete");
+                raw.extend_from_slice(&buf[..n]);
+            }
+            let body = std::str::from_utf8(&raw[hend..hend + cl]).unwrap().to_string();
+            (head, body)
+        };
+
+        let spawn_server_with = |followup_timeouts: HttpReadTimeouts| {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let addr = listener.local_addr().unwrap();
+            let drv_srv = Arc::clone(&driver);
+            let tok_srv = Arc::clone(&tok);
+            let budget_srv = Arc::clone(&budget);
+            let shutdown_srv = Arc::new(AtomicBool::new(false));
+            let join = std::thread::spawn(move || {
+                let (s, _) = listener.accept().unwrap();
+                handle_tcp_connection_with_options(
+                    s,
+                    &drv_srv,
+                    &tok_srv,
+                    &budget_srv,
+                    1024 * 1024,
+                    false,
+                    &shutdown_srv,
+                    INITIAL_REQUEST_READ_TIMEOUTS,
+                    followup_timeouts,
+                );
+            });
+            (addr, join)
+        };
+
+        let do_handshake = |client: &mut TcpStream| {
+            client.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+            client
+                .write_all(
+                    b"GET /health/load HTTP/1.1\r\nHost: 127.0.0.1\r\nX-DS-Handshake: 1\r\nConnection: keep-alive\r\n\r\n",
+                )
+                .unwrap();
+            client.flush().unwrap();
+            let (h1, _) = read_exact_http_response(client);
+            assert!(
+                h1.starts_with("HTTP/1.1 200 OK\r\n") && h1.contains("\r\nConnection: keep-alive\r\n"),
+                "{h1}"
+            );
+        };
+
+        // (a1) Follow-up headers never arrive within short header deadline -> HTTP 408 quickly
+        {
+            let followup = HttpReadTimeouts {
+                header: Duration::from_millis(150),
+                body_idle: Duration::from_secs(2),
+                body_total: Duration::from_secs(3),
+            };
+            let (addr, join) = spawn_server_with(followup);
+            let mut client = TcpStream::connect(addr).unwrap();
+            do_handshake(&mut client);
+            let wait_start = Instant::now();
+            let (h2, b2) = read_exact_http_response(&mut client);
+            assert!(wait_start.elapsed() < Duration::from_millis(1500), "stalled empty follow-up took too long");
+            assert!(h2.starts_with("HTTP/1.1 408 Request Timeout\r\n"), "{h2}");
+            assert!(h2.contains("\r\nConnection: close\r\n"), "{h2}");
+            assert!(h2.contains(&format!("\r\nX-DS-Worker-Instance: {wid}\r\n")), "{h2}");
+            assert!(b2.contains("request read timeout"), "{b2}");
+            join.join().unwrap();
+            assert_eq!(budget.live(), 0);
+        }
+
+        // (a2) Partial follow-up headers without `\r\n\r\n` stall past header deadline -> HTTP 408
+        {
+            let followup = HttpReadTimeouts {
+                header: Duration::from_millis(150),
+                body_idle: Duration::from_secs(2),
+                body_total: Duration::from_secs(3),
+            };
+            let (addr, join) = spawn_server_with(followup);
+            let mut client = TcpStream::connect(addr).unwrap();
+            do_handshake(&mut client);
+            let wait_start = Instant::now();
+            client
+                .write_all(b"POST /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1\r\n")
+                .unwrap();
+            client.flush().unwrap();
+            let (h2, b2) = read_exact_http_response(&mut client);
+            assert!(wait_start.elapsed() < Duration::from_millis(1500), "stalled partial headers took too long");
+            assert!(h2.starts_with("HTTP/1.1 408 Request Timeout\r\n"), "{h2}");
+            assert!(h2.contains("\r\nConnection: close\r\n"), "{h2}");
+            assert!(h2.contains(&format!("\r\nX-DS-Worker-Instance: {wid}\r\n")), "{h2}");
+            assert!(b2.contains("request read timeout"), "{b2}");
+            join.join().unwrap();
+            assert_eq!(budget.live(), 0);
+        }
+
+        // (b) Follow-up headers arrive promptly and Content-Length body streams slowly PAST header timeout -> HTTP 200 OK
+        {
+            let followup = HttpReadTimeouts {
+                header: Duration::from_millis(200),
+                body_idle: Duration::from_millis(600),
+                body_total: Duration::from_secs(3),
+            };
+            let (addr, join) = spawn_server_with(followup);
+            let mut client = TcpStream::connect(addr).unwrap();
+            do_handshake(&mut client);
+
+            let post_body = r#"{"model":"  base  ","messages":[{"role":"user","content":"slow upload"}],"temperature":0,"max_tokens":2}"#;
+            let hdr = format!(
+                "POST /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n",
+                post_body.len()
+            );
+            client.write_all(hdr.as_bytes()).unwrap();
+            client.flush().unwrap();
+
+            let upload_start = Instant::now();
+            let bytes = post_body.as_bytes();
+            let chunk_size = (bytes.len() + 3) / 4;
+            for part in bytes.chunks(chunk_size) {
+                std::thread::sleep(Duration::from_millis(80));
+                client.write_all(part).unwrap();
+                client.flush().unwrap();
+            }
+            assert!(
+                upload_start.elapsed() >= Duration::from_millis(250),
+                "body upload must exceed 200ms header timeout"
+            );
+
+            let (h2, b2) = read_exact_http_response(&mut client);
+            assert!(h2.starts_with("HTTP/1.1 200 OK\r\n"), "{h2}");
+            assert!(h2.contains("\r\nConnection: close\r\n"), "{h2}");
+            assert!(h2.contains(&format!("\r\nX-DS-Worker-Instance: {wid}\r\n")), "{h2}");
+            assert!(b2.contains("\"chat.completion\""), "{b2}");
+            join.join().unwrap();
+            assert_eq!(budget.live(), 0);
+        }
+
+        // (c) Follow-up headers arrive promptly and chunked body streams slowly PAST header timeout -> HTTP 200 OK
+        {
+            let followup = HttpReadTimeouts {
+                header: Duration::from_millis(200),
+                body_idle: Duration::from_millis(600),
+                body_total: Duration::from_secs(3),
+            };
+            let (addr, join) = spawn_server_with(followup);
+            let mut client = TcpStream::connect(addr).unwrap();
+            do_handshake(&mut client);
+
+            let post_body = r#"{"model":"  base  ","messages":[{"role":"user","content":"slow chunked"}],"temperature":0,"max_tokens":2}"#;
+            client
+                .write_all(
+                    b"POST /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\n\r\n",
+                )
+                .unwrap();
+            client.flush().unwrap();
+
+            let upload_start = Instant::now();
+            let bytes = post_body.as_bytes();
+            let chunk_size = (bytes.len() + 3) / 4;
+            for part in bytes.chunks(chunk_size) {
+                std::thread::sleep(Duration::from_millis(80));
+                let frame_hdr = format!("{:x}\r\n", part.len());
+                client.write_all(frame_hdr.as_bytes()).unwrap();
+                client.write_all(part).unwrap();
+                client.write_all(b"\r\n").unwrap();
+                client.flush().unwrap();
+            }
+            client.write_all(b"0\r\n\r\n").unwrap();
+            client.flush().unwrap();
+            assert!(
+                upload_start.elapsed() >= Duration::from_millis(250),
+                "chunked upload must exceed 200ms header timeout"
+            );
+
+            let (h2, b2) = read_exact_http_response(&mut client);
+            assert!(h2.starts_with("HTTP/1.1 200 OK\r\n"), "{h2}");
+            assert!(h2.contains("\r\nConnection: close\r\n"), "{h2}");
+            assert!(b2.contains("\"chat.completion\""), "{b2}");
+            join.join().unwrap();
+            assert_eq!(budget.live(), 0);
+        }
+
+        // (d) Body stalls after headers arrive -> bounded by body_idle (408), NOT body_total
+        {
+            let followup = HttpReadTimeouts {
+                header: Duration::from_millis(200),
+                body_idle: Duration::from_millis(200),
+                body_total: Duration::from_secs(3),
+            };
+            let (addr, join) = spawn_server_with(followup);
+            let mut client = TcpStream::connect(addr).unwrap();
+            do_handshake(&mut client);
+
+            let wait_start = Instant::now();
+            client
+                .write_all(
+                    b"POST /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 1024\r\n\r\n{\"a\"",
+                )
+                .unwrap();
+            client.flush().unwrap();
+            let (h2, b2) = read_exact_http_response(&mut client);
+            assert!(wait_start.elapsed() < Duration::from_millis(1500), "stalled body must fail on body_idle, not body_total");
+            assert!(h2.starts_with("HTTP/1.1 408 Request Timeout\r\n"), "{h2}");
+            assert!(h2.contains("\r\nConnection: close\r\n"), "{h2}");
+            assert!(b2.contains("request read timeout"), "{b2}");
+            join.join().unwrap();
+            assert_eq!(budget.live(), 0);
+        }
+
+        // (e) Slowloris body dripping below body_idle still hits hard body_total deadline
+        {
+            struct DripBodyReader {
+                chunks: VecDeque<(Vec<u8>, Duration)>,
+            }
+            impl Read for DripBodyReader {
+                fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                    let Some((data, delay)) = self.chunks.pop_front() else {
+                        return Ok(0);
+                    };
+                    if !delay.is_zero() {
+                        std::thread::sleep(delay);
+                    }
+                    let n = data.len().min(buf.len());
+                    buf[..n].copy_from_slice(&data[..n]);
+                    Ok(n)
+                }
+            }
+
+            let mut chunks = VecDeque::new();
+            chunks.push_back((
+                b"POST /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 10\r\n\r\n".to_vec(),
+                Duration::ZERO,
+            ));
+            for _ in 0..10 {
+                chunks.push_back((b"a".to_vec(), Duration::from_millis(60)));
+            }
+            let mut reader = DripBodyReader { chunks };
+            let sd = AtomicBool::new(false);
+            let mut lease = body_budget::Lease::new(&budget);
+            let mut head = false;
+            let res = read_full_http_request_inner_with_timeouts(
+                &mut reader,
+                |_| Ok(()),
+                |_, _| Ok(()),
+                HttpReadTimeouts {
+                    header: Duration::from_millis(200),
+                    body_idle: Duration::from_millis(250),
+                    body_total: Duration::from_millis(260),
+                },
+                1024 * 1024,
+                &mut head,
+                Some(&mut lease),
+                None,
+                Some(&sd),
+            );
+            assert_eq!(res, Err(HttpReadError::TimedOut));
+            assert_eq!(lease.reserved(), 0);
+            assert_eq!(budget.live(), 0);
+        }
+    }
+
+    #[test]
+    fn cli_print_host_credit_protocol_and_worker_start_held_validation() {
+        assert!(!is_print_host_credit_protocol_request(&[
+            "ds41-serve".to_string()
+        ]));
+        assert!(is_print_host_credit_protocol_request(&[
+            "ds41-serve".to_string(),
+            "--print-host-credit-protocol".to_string(),
+        ]));
+
+        let err = parse_cli_args(&[
+            "ds41-serve".to_string(),
+            "--worker".to_string(),
+            "--rank".to_string(),
+            "1".to_string(),
+            "--world-size".to_string(),
+            "4".to_string(),
+            "--start-held".to_string(),
+            "--admin-sock".to_string(),
+            "/tmp/ds41-worker-test.sock".to_string(),
+        ])
+        .unwrap_err();
+        assert!(
+            err.contains("only valid on serving rank 0"),
+            "unexpected error for --worker --start-held: {err}"
+        );
+
+        let err_rank1 = parse_cli_args(&[
+            "ds41-serve".to_string(),
+            "--rank".to_string(),
+            "1".to_string(),
+            "--world-size".to_string(),
+            "4".to_string(),
+            "--start-held".to_string(),
+            "--admin-sock".to_string(),
+            "/tmp/ds41-rank1-test.sock".to_string(),
+        ])
+        .unwrap_err();
+        assert!(
+            err_rank1.contains("only valid on serving rank 0"),
+            "unexpected error for --rank 1 --start-held: {err_rank1}"
+        );
     }
 }

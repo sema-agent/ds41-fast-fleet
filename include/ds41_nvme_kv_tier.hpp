@@ -9,7 +9,9 @@
 // ============================================================================
 
 #include "ds41_nvme_kv_store.hpp"
+#include "ds41_prefix_image.hpp"
 #include "ds41_prefix_resume.hpp"
+#include "ds41_vision_submit_helper.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -32,12 +34,19 @@ namespace ds41::nvme_kv {
 using Clock = std::chrono::steady_clock;
 
 // ---------------------------------------------------------------------------- settings
+// DS41_NVME_KV_IMAGES ("1", default off): conversations with images are stored and restored too. Off: a slot with images is
+// not stored, as always. Not part of the file identity: records with images stay in the file and are not looked at.
+inline bool images_from_env() noexcept {
+    const char* e = std::getenv("DS41_NVME_KV_IMAGES");
+    return e && std::strcmp(e, "1") == 0;
+}
+
 struct TierConfig {
     bool enabled = false;
     std::string dir;
     uint64_t file_bytes = 32ULL << 30;
     uint64_t min_free_bytes = 64ULL << 30;
-    int64_t delay_ms = 60000;
+    int64_t delay_ms = 2000;
     int32_t min_tokens = 8192;
     int32_t min_save = 4096;
     double write_mbps = 1000.0;     // engine idle
@@ -46,6 +55,8 @@ struct TierConfig {
     int64_t flush_ms = 4000;        // clean shutdown
     int64_t ttl_s = 168 * 3600;     // since last use; 0 = no limit
     bool verify_device = false;
+    bool count_l20 = false;         // DS41_NVME_KV_COUNT_L20: rank 0 only
+    bool images = false;            // DS41_NVME_KV_IMAGES
     int read_threads = 4;
 
     static TierConfig from_env() {
@@ -67,7 +78,7 @@ struct TierConfig {
         const double gib = 1024.0 * 1024.0 * 1024.0;
         c.file_bytes = static_cast<uint64_t>(num("DS41_NVME_KV_GIB", 32, 1, 4096) * gib);
         c.min_free_bytes = static_cast<uint64_t>(num("DS41_NVME_KV_MIN_FREE_GIB", 64, 0, 65536) * gib);
-        c.delay_ms = static_cast<int64_t>(num("DS41_NVME_KV_DELAY_MS", 60000, 0, 86400000));
+        c.delay_ms = static_cast<int64_t>(num("DS41_NVME_KV_DELAY_MS", 2000, 0, 86400000));
         c.min_tokens = static_cast<int32_t>(num("DS41_NVME_KV_MIN_TOKENS", 8192, 256, 1 << 20));
         c.min_save = static_cast<int32_t>(num("DS41_NVME_KV_MIN_SAVE", 4096, 0, 1 << 20));
         c.write_mbps = num("DS41_NVME_KV_WRITE_MBPS", 1000, 1, 100000);
@@ -76,9 +87,25 @@ struct TierConfig {
         c.flush_ms = static_cast<int64_t>(num("DS41_NVME_KV_FLUSH_MS", 4000, 0, 60000));
         c.ttl_s = static_cast<int64_t>(num("DS41_NVME_KV_TTL_HOURS", 168, 0, 876000) * 3600);
         c.verify_device = num("DS41_NVME_KV_VERIFY", 0, 0, 1) != 0;
+        c.count_l20 = num("DS41_NVME_KV_COUNT_L20", 0, 0, 1) == 1;
+        c.images = images_from_env();
         return c;
     }
 };
+
+// ---------------------------------------------------------------------------- identity
+// Does the environment entry `s` ("NAME=value") belong to the identity of the stored records? Every DS41_* setting does, as
+// it can change the stored bytes or their meaning, but for those that cannot: the tier's own, what names a launch or a
+// deployment, how pages are chosen, and which of several equal ways a prompt is resumed.
+inline bool env_in_identity(const std::string& s, bool kv_vmm_enabled, uint32_t world_size) {
+    const auto starts = [&s](const char* p) { return s.rfind(p, 0) == 0; };
+    if (!starts("DS41_") || starts("DS41_NVME_KV") || starts("DS41_LAUNCH_GEN_ID=") || starts("DS41_DEPLOY_TX_ID=") ||
+        starts("DS41_DEPLOY_GENERATION=") || starts("DS41_PAGE_KINDS") || starts("DS41_L20_PLAN_COST=") ||
+        starts("DS41_PREFIX_EVICT_SPARE=") || starts("DS41_FWD_DEADLINE_MS=") ||
+        starts("DS41_PEER_SILENCE_EXIT_MS=") || starts("DS41_IMG_SPOOL")) return false;
+    if (!kv_vmm_enabled && starts("DS41_KV_VMM")) return false;
+    return world_size <= 2u || !starts("DS41_DENSE_ONE_COPY="); // no effect there
+}
 
 // ---------------------------------------------------------------------------- token hashes
 // Candidate selection and consistency checks only; a hit still needs token equality.
@@ -117,16 +144,80 @@ inline int32_t stored_len(const prefix_resume::Provenance& p, int32_t ckpt0_len,
     return std::max(0, std::min(slot_len, std::max({p.relaxed_end, p.strict_end, ckpt0_len})));
 }
 
+// Explicit persisted lineage bit: true ONLY when ckpt 0 was genuinely built on decode-written rows
+// (never inferred heuristically from ckpt_len > relaxed_end, which also occurs for cold non-full final chunks).
+inline bool record_ckpt_decode_derived(const RecordMeta& m) noexcept {
+    return m.ckpt_len > 0 && (m.reserved & kRecordFlagDecodeDerived) != 0u;
+}
+inline bool record_ced_replay_128(const RecordMeta& m) noexcept {
+    return (m.reserved & kRecordFlagCedReplay128) != 0u;
+}
+
+// Collect adoptable RAM donor checkpoints within `eff_lcp` (without pre-filtering ckpt_id == 1,
+// so proven cold ckpt 1 and opt-in decode ckpt 1 are both scored identically by `rows_left`).
+template <typename Entries, typename AdoptableFn>
+inline size_t collect_ram_donor_checkpoints(
+    const Entries& entries,
+    int32_t eff_lcp,
+    int32_t max_ckpts_per_slot,
+    std::pair<int32_t, int32_t>* out,
+    size_t out_cap,
+    AdoptableFn&& is_adoptable
+) noexcept {
+    size_t n = 0;
+    for (const auto& e : entries) {
+        if (e.seq_len > eff_lcp || n >= out_cap) continue;
+        if (e.ckpt_id < 0 || e.ckpt_id >= max_ckpts_per_slot) continue;
+        if (!is_adoptable(e.ckpt_id, e.seq_len)) continue;
+        out[n++] = {e.ckpt_id, e.seq_len};
+    }
+    return n;
+}
+
+// Two parked turns of one conversation, the shorter one's tokens a prefix of the other's: is `o` stored instead of `p`?
+// `plain`: DS41_PREFIX_REUSE_DECODE_CKPT and DS41_NVME_KV_IMAGES are off. Then every rule about what is written is the one of
+// c5024d82 (this one, Index::covers_plain and Index::covered_by_plain).
+struct SpillTurn {
+    int32_t kv_tokens = 0;
+    uint64_t serial = 0;
+    int32_t ckpt_len = 0;         // the checkpoint that would be stored
+    bool decode_derived = false;  // it stands on rows of an answer
+};
+inline constexpr bool stored_instead(const SpillTurn& p, const SpillTurn& o, bool plain) noexcept {
+    if (plain) return o.kv_tokens > p.kv_tokens || o.serial > p.serial;
+    if (p.ckpt_len > 0 &&
+        (o.ckpt_len < p.ckpt_len || (!p.decode_derived && o.decode_derived && o.ckpt_len == p.ckpt_len))) return false;
+    return o.kv_tokens > p.kv_tokens || (o.kv_tokens == p.kv_tokens && o.serial > p.serial);
+}
+
 // Prompt rows still to prefill with one donor, by the engine's own gate and planners.
 // `ckpts`: {ckpt_id, seq_len} of checkpoints whose tokens all match the prompt.
 inline int32_t rows_left(int32_t level, int32_t prompt_len, int32_t lcp, int32_t donor_len,
                          const std::pair<int32_t, int32_t>* ckpts, size_t n_ckpts, int32_t chunk,
                          const prefix_resume::Provenance& prov, const prefix_resume::DispatchThresholds& th,
-                         bool micro_cont_enabled = false) noexcept {
+                         bool micro_cont_enabled = false,
+                         const prefix_image::Marks* prompt_marks = nullptr,
+                         bool allow_mixed_reuse = false,
+                         bool allow_decode_ckpt = false,
+                         bool donor_decode_derived = false,
+                         bool allow_decode_ckpt_images = false,
+                         bool allow_decode_ckpt_images_ckpt1 = true,
+                         bool exact_tail_cont_enabled = true) noexcept {
     int32_t best = prompt_len;
+    (void)allow_mixed_reuse;
+    (void)allow_decode_ckpt;
+    (void)donor_decode_derived;
+    (void)allow_decode_ckpt_images;
+    (void)allow_decode_ckpt_images_ckpt1;
+    (void)exact_tail_cont_enabled;
     for (size_t i = 0; i < n_ckpts; ++i) {
-        const auto g = prefix_resume::checkpoint_gate(
-            ckpts[i].first, ckpts[i].second, prompt_len, chunk, prov, th, micro_cont_enabled);
+        const auto g = prompt_marks
+            ? prefix_image::checkpoint_gate(
+                  ckpts[i].first, ckpts[i].second, prompt_len, chunk, prov, th, *prompt_marks,
+                  micro_cont_enabled)
+            : prefix_resume::checkpoint_gate(
+                  ckpts[i].first, ckpts[i].second, prompt_len, chunk, prov, th,
+                  micro_cont_enabled);
         if (g.allowed()) best = std::min(best, prompt_len - ckpts[i].second);
     }
     prefix_resume::Inputs in{};
@@ -141,13 +232,78 @@ inline int32_t rows_left(int32_t level, int32_t prompt_len, int32_t lcp, int32_t
     return best;
 }
 
+// Is a record that leaves `stored_rows` rows worth a restore when the best parked slot leaves `mem_rows`?
+inline constexpr bool worth_restore(int32_t stored_rows, int32_t min_save, int32_t mem_rows) noexcept {
+    return static_cast<int64_t>(stored_rows) + min_save <= mem_rows;
+}
+
 inline prefix_resume::Provenance provenance_of(const RecordMeta& m) noexcept {
     prefix_resume::Provenance p;
     p.strict_end = m.strict_end;
     p.strict_chunk = m.strict_chunk;
     p.strict_frozen = m.strict_frozen != 0;
     p.relaxed_end = m.relaxed_end;
+    p.seg_count = std::min<uint16_t>(m.prov_seg_count, static_cast<uint16_t>(prefix_resume::kMaxProvSegs));
+    p.seg_overflow = m.prov_seg_overflow;
+    if ((m.reserved & kRecordFlagCedReplayConflict) != 0u) {
+        p.ced_replay_128 = prefix_resume::kProvReplayConflict;
+    } else {
+        p.ced_replay_128 = record_ced_replay_128(m) ? prefix_resume::kProvReplayOn : prefix_resume::kProvReplayOff;
+    }
+    for (uint16_t i = 0u; i < p.seg_count; ++i) {
+        p.segs[i] = m.prov_segs[i];
+    }
     return p;
+}
+
+inline void store_provenance_into_meta(const prefix_resume::Provenance& p, RecordMeta* m) noexcept {
+    if (!m) return;
+    m->strict_end = p.strict_end;
+    m->strict_chunk = p.strict_chunk;
+    m->strict_frozen = p.strict_frozen ? 1 : 0;
+    m->relaxed_end = p.relaxed_end;
+    const uint16_t n = std::min<uint16_t>(p.seg_count, static_cast<uint16_t>(prefix_resume::kMaxProvSegs));
+    m->prov_seg_count = n;
+    m->prov_seg_overflow = p.seg_overflow;
+    m->reserved &= ~(kRecordFlagCedReplay128 | kRecordFlagCedReplayConflict);
+    if (p.ced_replay_128 == prefix_resume::kProvReplayOn) {
+        m->reserved |= kRecordFlagCedReplay128;
+    } else if (p.ced_replay_128 == prefix_resume::kProvReplayConflict) {
+        m->reserved |= kRecordFlagCedReplayConflict;
+        m->prov_seg_overflow = 1u;
+        m->strict_frozen = 1;
+    }
+    for (uint16_t i = 0u; i < n; ++i) {
+        m->prov_segs[i] = p.segs[i];
+    }
+    const Digest d = compute_prov_segs_sha256(m->prov_segs, n, m->prov_seg_overflow);
+    std::memcpy(m->prov_segs_sha256, d.data(), d.size());
+}
+
+inline bool verify_meta_prov_commitment(
+    const RecordMeta& m,
+    const uint8_t expected_sha256[32],
+    uint16_t expected_count,
+    uint8_t expected_overflow,
+    bool verify_local_table
+) noexcept {
+    if (!expected_sha256) return false;
+    if (m.prov_seg_count != expected_count || m.prov_seg_overflow != expected_overflow) return false;
+    if (std::memcmp(m.prov_segs_sha256, expected_sha256, 32u) != 0) return false;
+    if (verify_local_table) {
+        const Digest d = compute_prov_segs_sha256(m.prov_segs, m.prov_seg_count, m.prov_seg_overflow);
+        if (std::memcmp(d.data(), expected_sha256, 32u) != 0) return false;
+    }
+    return true;
+}
+
+inline bool vision_meta_digest_equal(const RecordMeta& m, const uint8_t* vis_sha, uint32_t vis_bytes) noexcept {
+    if (m.vision_meta_bytes != vis_bytes) return false;
+    if (vis_bytes == 0u) {
+        for (uint8_t b : m.vision_meta_sha256) if (b != 0u) return false;
+        return true;
+    }
+    return vis_sha != nullptr && std::memcmp(m.vision_meta_sha256, vis_sha, 32u) == 0;
 }
 
 // ---------------------------------------------------------------------------- payload
@@ -880,11 +1036,73 @@ private:
 };
 
 // ---------------------------------------------------------------------------- rank-0 index
-// Token hash chains of the stored records, for choosing a candidate without reading the disk.
+// Request vision identity context shared with RAM admission so Index::best() never selects a disk
+// record with a mismatched encoder identity or across an unverified/stale spool pin.
+struct VisionIdentityCtx {
+    bool is_spool_req = false;
+    bool req_has_vis_id = false;
+    std::array<uint8_t, 32> req_vis_id{};
+    const std::vector<uint8_t>* req_img_vis_id_known = nullptr; // 2u = unverified/stale pin
+};
+
+inline bool is_nonzero_vis_id(const std::array<uint8_t, 32>& id) noexcept {
+    return prefix_image::is_nonzero_vis_id(id);
+}
+
+inline int32_t cap_with_vision_identity(
+    const prefix_image::Marks& donor_marks,
+    const std::array<uint8_t, 32>& donor_vis_id,
+    const prefix_image::Marks& prompt_marks,
+    int32_t common,
+    int32_t chunk,
+    bool vision_class_matters,
+    const VisionIdentityCtx* vis_ctx) noexcept {
+    const int32_t cold_chunk = prefix_resume::long_lane_chunk(chunk);
+    auto c = prefix_image::reuse_cap(donor_marks, prompt_marks, common, cold_chunk, vision_class_matters);
+    if (vis_ctx == nullptr || c.cap <= 0 || prompt_marks.empty()) return c.cap;
+    const bool donor_vis_id_ok = !donor_marks.empty() && is_nonzero_vis_id(donor_vis_id);
+    const bool req_vis_id_ok = vis_ctx->req_has_vis_id && is_nonzero_vis_id(vis_ctx->req_vis_id);
+    int32_t id_limit = c.cap;
+    if (vis_ctx->is_spool_req) {
+        for (size_t i = 0u; i < prompt_marks.size(); ++i) {
+            if (prompt_marks[i].start >= id_limit) break;
+            const bool unverified_pin =
+                (vis_ctx->req_img_vis_id_known != nullptr && i < vis_ctx->req_img_vis_id_known->size() &&
+                 (*vis_ctx->req_img_vis_id_known)[i] == 2u);
+            const bool identity_mismatch =
+                !donor_vis_id_ok || !req_vis_id_ok || (donor_vis_id != vis_ctx->req_vis_id);
+            if (unverified_pin || identity_mismatch) {
+                id_limit = prompt_marks[i].start;
+                break;
+            }
+        }
+    } else if (donor_vis_id_ok) {
+        if (prompt_marks[0].start < id_limit) id_limit = prompt_marks[0].start;
+    }
+    if (id_limit < c.cap) {
+        c = prefix_image::reuse_cap(donor_marks, prompt_marks, id_limit, cold_chunk, vision_class_matters);
+    }
+    return c.cap;
+}
+
+// Token hash chains + NVMe v3 image marks of the stored records, for choosing a candidate without reading the disk.
 class Index {
 public:
-    struct Entry { RecordMeta m; std::vector<uint64_t> chain; };
-    void put(const RecordMeta& m, std::vector<uint64_t> chain) { e_[m.uid] = {m, std::move(chain)}; }
+    struct Entry {
+        RecordMeta m;
+        std::vector<uint64_t> chain;
+        prefix_image::Marks marks;
+        std::array<uint8_t, 32> vision_identity_sha256{};
+    };
+    void put(const RecordMeta& m, std::vector<uint64_t> chain,
+             prefix_image::Marks marks = {},
+             std::array<uint8_t, 32> vision_identity_sha256 = {}) {
+        e_[m.uid] = {m, std::move(chain), std::move(marks), vision_identity_sha256};
+    }
+    const Entry* find(uint64_t uid) const noexcept {
+        auto it = e_.find(uid);
+        return it == e_.end() ? nullptr : &it->second;
+    }
     void erase(uint64_t uid) { e_.erase(uid); }
     void clear() { e_.clear(); }
     size_t size() const noexcept { return e_.size(); }
@@ -898,38 +1116,68 @@ public:
     // Record leaving the fewest rows to prefill; ties go to the shorter record.
     Best best(const int32_t* prompt, int32_t prompt_len, const std::vector<uint64_t>& prompt_chain, uint64_t ns,
               int32_t level, int32_t chunk, const prefix_resume::DispatchThresholds& th,
-              bool micro_cont_enabled = false) const {
+              bool micro_cont_enabled = false,
+              const prefix_image::Marks* prompt_marks = nullptr,
+              bool vision_class_matters = true,
+              bool allow_mixed_reuse = false,
+              bool allow_decode_ckpt = false,
+              bool allow_decode_ckpt_images = false,
+              const VisionIdentityCtx* vis_ctx = nullptr,
+              bool exact_tail_cont_enabled = true) const {
+        static const prefix_image::Marks kEmptyMarks{};
+        const prefix_image::Marks& pmarks = prompt_marks ? *prompt_marks : kEmptyMarks;
         Best b;
         b.rows = prompt_len;
         for (const auto& kv : e_) {
             const RecordMeta& m = kv.second.m;
             if (m.namespace_id != ns) continue;
-            const int32_t lcp = chain_lcp(kv.second.chain, prompt_chain);
-            if (lcp <= 0) continue;
+            const int32_t raw_lcp = chain_lcp(kv.second.chain, prompt_chain);
+            if (raw_lcp <= 0) continue;
+            const bool any_img = !kv.second.marks.empty() || !pmarks.empty() || m.vision_meta_bytes > 0u;
+            const int32_t full_common = std::min(m.len, prompt_len);
+            const int32_t img_cap = any_img
+                ? cap_with_vision_identity(kv.second.marks, kv.second.vision_identity_sha256,
+                                           pmarks, full_common, chunk, vision_class_matters, vis_ctx)
+                : full_common;
+            const int32_t lcp = std::min(raw_lcp, img_cap);
+            if (img_cap <= 0) continue;
             std::pair<int32_t, int32_t> ck{0, m.ckpt_len};
-            const bool ck_ok = m.ckpt_len > 0 && m.ckpt_len <= prompt_len && lcp >= m.ckpt_len / kChainStep * kChainStep &&
+            const bool ck_ok = m.ckpt_len > 0 && m.ckpt_len <= img_cap &&
+                               raw_lcp >= m.ckpt_len / kChainStep * kChainStep &&
                                prefix_hash(prompt_chain, prompt, m.ckpt_len) == m.ckpt_hash;
+            const bool allow_dec_img =
+                allow_decode_ckpt_images && ck_ok && !pmarks.empty() && !kv.second.marks.empty() &&
+                m.vision_meta_bytes != 0u && !prefix_image::overlaps(pmarks, m.ckpt_len, prompt_len);
             const int32_t rows = rows_left(
-                level, prompt_len, lcp, m.len, &ck, ck_ok ? 1u : 0u, chunk, provenance_of(m), th, micro_cont_enabled);
+                level, prompt_len, lcp, m.len, &ck, ck_ok ? 1u : 0u, chunk, provenance_of(m), th,
+                micro_cont_enabled, any_img ? &pmarks : nullptr, allow_mixed_reuse,
+                allow_decode_ckpt, record_ckpt_decode_derived(m), allow_dec_img, true,
+                exact_tail_cont_enabled);
             if (rows < b.rows || (b.uid != 0 && rows == b.rows && m.len < b.len)) b = {m.uid, rows, m.len};
         }
         return b;
     }
     // Records of the same conversation line as `chain` (one is a prefix of the other): the ones a hit
     // on an in-memory donor of `len` tokens keeps alive.
-    std::vector<uint64_t> same_line(const std::vector<uint64_t>& chain, int32_t len, uint64_t ns) const {
+    std::vector<uint64_t> same_line(const std::vector<uint64_t>& chain, int32_t len, uint64_t ns,
+                                    const prefix_image::Marks* marks = nullptr) const {
+        static const prefix_image::Marks kEmptyMarks{};
+        const prefix_image::Marks& dm = marks ? *marks : kEmptyMarks;
         std::vector<uint64_t> out;
         for (const auto& kv : e_) {
             const RecordMeta& m = kv.second.m;
-            if (m.namespace_id == ns && chain_lcp(kv.second.chain, chain) >= std::min(m.len, len) / kChainStep * kChainStep) {
+            const int32_t common_min = std::min(m.len, len);
+            if (m.namespace_id == ns &&
+                chain_lcp(kv.second.chain, chain) >= common_min / kChainStep * kChainStep &&
+                prefix_image::image_match_cap(kv.second.marks, dm, common_min) >= common_min) {
                 out.push_back(m.uid);
             }
         }
         return out;
     }
-    // A stored record already offers everything donor (chain, len, relaxed_end) offers for resumes
-    // of the same tokens.
-    bool covers(const std::vector<uint64_t>& chain, int32_t len, int32_t relaxed_end, int32_t ckpt_len, uint64_t ns) const {
+    // The rules of c5024d82, see stored_instead(). A stored record already offers everything donor (chain, len, relaxed_end)
+    // offers for resumes of the same tokens.
+    bool covers_plain(const std::vector<uint64_t>& chain, int32_t len, int32_t relaxed_end, int32_t ckpt_len, uint64_t ns) const {
         for (const auto& kv : e_) {
             const RecordMeta& m = kv.second.m;
             if (m.namespace_id == ns && m.len >= len && m.relaxed_end >= relaxed_end &&
@@ -939,13 +1187,74 @@ public:
         return false;
     }
     // Stored records that a new donor makes redundant.
-    std::vector<uint64_t> covered_by(const std::vector<uint64_t>& chain, int32_t len, int32_t relaxed_end, uint64_t ns,
-                                     size_t max) const {
+    std::vector<uint64_t> covered_by_plain(const std::vector<uint64_t>& chain, int32_t len, int32_t relaxed_end, uint64_t ns,
+                                           size_t max) const {
         std::vector<uint64_t> out;
         for (const auto& kv : e_) {
             const RecordMeta& m = kv.second.m;
             if (out.size() < max && m.namespace_id == ns && m.len <= len && m.relaxed_end <= relaxed_end &&
                 chain_lcp(kv.second.chain, chain) >= m.len / kChainStep * kChainStep) out.push_back(m.uid);
+        }
+        return out;
+    }
+    // A stored record already offers everything donor (chain, len, relaxed_end, marks, vis_sha) offers
+    // for resumes of the same tokens and exact same images.
+    bool covers(const std::vector<uint64_t>& chain, int32_t len, int32_t relaxed_end, int32_t ckpt_len, uint64_t ns,
+                const prefix_image::Marks* marks = nullptr,
+                const uint8_t* vis_sha = nullptr, uint32_t vis_bytes = 0u,
+                const std::array<uint8_t, 32>* vis_identity = nullptr,
+                uint64_t token_digest = 0u, bool ckpt_decode_derived = false) const {
+        static const prefix_image::Marks kEmptyMarks{};
+        const prefix_image::Marks& dm = marks ? *marks : kEmptyMarks;
+        for (const auto& kv : e_) {
+            const RecordMeta& m = kv.second.m;
+            if (m.namespace_id != ns || m.len < len || m.relaxed_end < relaxed_end ||
+                (ckpt_len > 0 && m.ckpt_len < ckpt_len) ||
+                (m.len == len && token_digest != 0u && m.token_digest != token_digest) ||
+                (ckpt_len > 0 && !ckpt_decode_derived && record_ckpt_decode_derived(m) && m.ckpt_len == ckpt_len) ||
+                chain_lcp(kv.second.chain, chain) < len / kChainStep * kChainStep) {
+                continue;
+            }
+            if (prefix_image::image_match_cap(kv.second.marks, dm, len) < len) continue;
+            if ((!kv.second.marks.empty() || !dm.empty()) && vis_identity &&
+                kv.second.vision_identity_sha256 != *vis_identity) {
+                continue;
+            }
+            if (m.len == len && !vision_meta_digest_equal(m, vis_sha, vis_bytes)) continue;
+            return true;
+        }
+        return false;
+    }
+    // Stored records that a new donor makes redundant (never supersedes a record with different images,
+    // nor supersedes a stronger checkpoint with a resume-only or weaker donor when new_ckpt_len >= 0!).
+    std::vector<uint64_t> covered_by(const std::vector<uint64_t>& chain, int32_t len, int32_t relaxed_end, uint64_t ns,
+                                     size_t max,
+                                     const prefix_image::Marks* marks = nullptr,
+                                     const uint8_t* vis_sha = nullptr, uint32_t vis_bytes = 0u,
+                                     const std::array<uint8_t, 32>* vis_identity = nullptr,
+                                     uint64_t token_digest = 0u,
+                                     int32_t new_ckpt_len = -1, bool new_ckpt_decode_derived = false) const {
+        static const prefix_image::Marks kEmptyMarks{};
+        const prefix_image::Marks& dm = marks ? *marks : kEmptyMarks;
+        std::vector<uint64_t> out;
+        for (const auto& kv : e_) {
+            const RecordMeta& m = kv.second.m;
+            if (out.size() >= max) break;
+            if (m.namespace_id != ns || m.len > len || m.relaxed_end > relaxed_end ||
+                (new_ckpt_len >= 0 && m.ckpt_len > 0 &&
+                 (new_ckpt_len < m.ckpt_len ||
+                  (new_ckpt_len == m.ckpt_len && !record_ckpt_decode_derived(m) && new_ckpt_decode_derived))) ||
+                (m.len == len && token_digest != 0u && m.token_digest != token_digest) ||
+                chain_lcp(kv.second.chain, chain) < m.len / kChainStep * kChainStep) {
+                continue;
+            }
+            if (prefix_image::image_match_cap(kv.second.marks, dm, m.len) < m.len) continue;
+            if ((!kv.second.marks.empty() || !dm.empty()) && vis_identity &&
+                kv.second.vision_identity_sha256 != *vis_identity) {
+                continue;
+            }
+            if (m.len == len && !vision_meta_digest_equal(m, vis_sha, vis_bytes)) continue;
+            out.push_back(m.uid);
         }
         return out;
     }

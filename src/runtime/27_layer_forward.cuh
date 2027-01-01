@@ -112,13 +112,14 @@ bool Ds41Tp4Runtime::forward_single_layer_device(
     p15k_phys_topk_ptr_ = nullptr;
     p15k_phys_resolved_src_ = -1;
     ds41::mhc_behind_ar::MhcLayerCarryState dummy_next{};
+    if (!rdp_audit_begin(layer_id, layer_id + 1, {{0, M}}, err_out)) return false;
     const bool ok = forward_single_layer_impl(
         layer_id, h_slot_ids, h_token_ids, h_positions, M, d_h4, d_pre_mix,
         ds41::mhc_behind_ar::MhcLayerCarryState::none(), nullptr, &dummy_next, err_out);
     if (!rejoin_aux_stream_checked(err_out, "forward_single_layer_device aux join")) {
         return false;
     }
-    return ok;
+    return ok && rdp_audit_end("layer", {{0, M}}, glp_active(), err_out);
 }
 
 bool Ds41Tp4Runtime::mhc_w1(int mode, int rows) const noexcept {
@@ -234,8 +235,8 @@ bool Ds41Tp4Runtime::forward_single_layer_impl(
     }
     if (next_attn_carry_out) next_attn_carry_out->reset();
     if (glp_fused_next_out) *glp_fused_next_out = false;
-    // Structural guarantee: never fuse past an active post-layer GLP hook!
-    if (glp_post_layer_active(layer_id)) {
+    // Structural guarantee: never fuse past an active post-layer GLP or RDP FFN hook!
+    if (glp_post_layer_active(layer_id) || rdp_ffn_layer_active(layer_id)) {
         next_lw_for_fusion = nullptr;
     }
     if (!weights_->has_layer(layer_id)) {
@@ -968,7 +969,7 @@ bool Ds41Tp4Runtime::forward_single_layer_impl(
         (!force_prefill_kernels) && (M_q == M) && (M <= 128 || binv_mhc_smallm) && !sp_active && (lw.hc_ffn_fn.dtype == ds41::pack::DTYPE_F32) &&
         (lw.ffn_norm.dtype == ds41::pack::DTYPE_BF16) && ((H & 31) == 0);
     const bool want_pdl_attn_to_ffn =
-        can_fuse_smallm_attn_to_ffn && !glp_hc_fold_layer_active(layer_id) &&
+        can_fuse_smallm_attn_to_ffn && !glp_hc_fold_layer_active(layer_id) && !rdp_attn_layer_active(layer_id) &&
         (M_q > 0) && ds41::pdl_epilogue::fused_epilogue_enabled_for_m_wide(M, wide_mhc_max_m) &&
         (H == kHiddenSize) && tp_policy_.fused_mhc_epilogue &&
         env_pdl_fused_epilogue() && (d_pdl_epilogue_scratch_ != nullptr) &&
@@ -983,7 +984,8 @@ bool Ds41Tp4Runtime::forward_single_layer_impl(
     attn_out_bf16_    = false;
     attn_out_bf16_ok_ = w1_p21b && mhc_w1(ds41::prefill_p21b::kMhcW1AttnBf16, M) && mhc_onthefly_fp32_ && !split_ffn_mhc &&
                         lw.hc_ffn_fn.valid() && lw.hc_ffn_fn.dtype == ds41::pack::DTYPE_F32 &&
-                        lw.ffn_norm.dtype == ds41::pack::DTYPE_BF16 && !glp_hc_fold_layer_active(layer_id);
+                        lw.ffn_norm.dtype == ds41::pack::DTYPE_BF16 &&
+                        !glp_hc_fold_layer_active(layer_id) && !rdp_attn_layer_active(layer_id);
     const bool attn_ok = run_attention_sublayer(layer_id, h_slot_ids, h_positions, M, d_x_norm_, d_sub_out_, err_out,
         attn_x_fp8_ready, kv_source_already_written, sp_active, M_q, force_prefill_kernels,
         /*skip_allreduce=*/want_pdl_attn_to_ffn, sp_cyclic4, c4_trim_off,
@@ -999,8 +1001,16 @@ bool Ds41Tp4Runtime::forward_single_layer_impl(
         return check_cuda(cudaGetLastError(), "forward_single_layer_kv_only", err_out);
     }
 
-    // 1b. Opt-in Weightless GLP v3 (`hc_fold_pre_engram` companion Attention `o_proj`/`wo_b` writer hook)
-    if (glp_hc_fold_layer_active(layer_id)) {
+    // 1b. Opt-in Weightless GLP v3 (`hc_fold_pre_engram` companion Attention `o_proj`/`wo_b` writer hook) / RDP attention
+    if (rdp_attn_layer_active(layer_id)) {
+        ds41::cuda::rdp::AuditArg site;
+        const auto* au = rdp_site(site, layer_id, 0);
+        const auto& hook = rdp_hook(layer_id, 0);
+        if (!check_cuda(sp_active
+                ? ds41::cuda::rdp::launch_project_bf16(d_sub_out_bf16_, M_mhc_q, hook, stream_, au)
+                : ds41::cuda::rdp::launch_project_f32canon(d_sub_out_, M_q, hook, stream_, au),
+                "RDP attention", err_out)) return false;
+    } else if (glp_hc_fold_layer_active(layer_id)) {
         if (sp_active) {
             if (M_mhc_q > 0) {
                 if (!check_cuda(
@@ -1690,6 +1700,13 @@ bool Ds41Tp4Runtime::forward_single_layer_impl(
         }
         if (sp_active) {
             if (M_mhc_q > 0) {
+                if (rdp_ffn_layer_active(layer_id)) {
+                    ds41::cuda::rdp::AuditArg site;
+                    if (!check_cuda(ds41::cuda::rdp::launch_project_bf16(
+                            use_skip_h4b ? d_sub_out_band_bf16_ : d_sub_out_bf16_, M_mhc_q,
+                            rdp_hook(layer_id, 1), stream_, rdp_site(site, layer_id, 1)),
+                            "RDP FFN SP", err_out)) return false;
+                }
                 if (use_skip_h4b) {
                     rt_mhc_post_update_skip_h4b_kernel<<<dim3((H / 8 + 255) / 256, M_mhc_q), 256, 0, stream_>>>(
                         h4_a_sp_q, d_sub_out_bf16_, post_sp_q, comb_sp_q,
@@ -1717,6 +1734,12 @@ bool Ds41Tp4Runtime::forward_single_layer_impl(
                     d_x_norm_, d_act_fp8_, d_act_scale_, M, kRmsNormEps);
                 *glp_fused_next_out = true;
             } else {
+                if (rdp_ffn_layer_active(layer_id)) {
+                    ds41::cuda::rdp::AuditArg site;
+                    if (!check_cuda(ds41::cuda::rdp::launch_project_f32canon(
+                            d_sub_out_, moe_rows, rdp_hook(layer_id, 1), stream_, rdp_site(site, layer_id, 1)),
+                            "RDP FFN", err_out)) return false;
+                }
                 rt_mhc_post_update_kernel<false><<<dim3((H / 8 + 255) / 256, moe_rows), 256, 0, stream_>>>(
                     d_h4_b_ + moe_first * H4, d_sub_out_, d_hc_post_ + moe_first * kHcMult,
                     d_hc_comb_ + moe_first * 16, d_h4_q + moe_first * H4, moe_rows, H);

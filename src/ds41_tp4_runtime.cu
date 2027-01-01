@@ -42,6 +42,7 @@
 #include "ds41_pinned_mlock.hpp"
 #include "ds41_glp.hpp"
 #include "kernels/ds41_glp.cu"
+#include "kernels/ds41_rdp.cu"
 #include "ds41_hfd_fastweights_cuda.cuh"
 #include "ds41_pb_cert_bv_cuda.cuh"
 #include "ds41_router_l2_prefetch_cuda.cuh"

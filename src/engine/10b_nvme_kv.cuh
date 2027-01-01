@@ -11,12 +11,17 @@ inline uint64_t nvme_kv_cmd_namespace(const ds41_engine_t* engine, const WireNvm
         : engine->cache_namespace_id;
 }
 
-// The stored byte stream of slot positions [0, len): hash chain, tokens, snapshot arrays, KV and
-// index pages. Used in both directions; the snapshot vectors already have their final size.
+// The stored byte stream of slot positions [0, len): hash chain, optional rank-0 vision metadata
+// (NVMe KV v3), tokens, snapshot arrays, KV and index pages. Used in both directions; the snapshot
+// and vision metadata vectors already have their final size.
 inline bool nvme_kv_segments(ds41_engine_t* engine, int32_t slot, int32_t len, std::vector<uint64_t>& chain,
+                             std::vector<uint8_t>* vis_meta_buf,
                              int32_t* tokens, ds41::runtime::SlotStateCheckpoint* snap, nvk::SegmentList* out) {
     auto& pool = engine->tp4_runtime.kv_pool();
     out->add(chain.data(), chain.size() * sizeof(uint64_t), false);
+    if (vis_meta_buf && !vis_meta_buf->empty()) {
+        out->add(vis_meta_buf->data(), vis_meta_buf->size(), false);
+    }
     out->add(tokens, static_cast<size_t>(len) * sizeof(int32_t), false);
     if (snap) {
         out->add(snap->win_ring_bf16.data(), snap->win_ring_bf16.size() * 2u, false);
@@ -44,11 +49,18 @@ inline bool nvme_kv_segments(ds41_engine_t* engine, int32_t slot, int32_t len, s
     return true;
 }
 
-// A record holds token ids but no image identity, and a restored slot has no image spans. Slots whose
-// prompt has images (DS41_PREFIX_XMODAL) are therefore never stored: all placeholders look alike.
 inline bool nvme_kv_slot_has_images(const ds41_engine_t* engine, int32_t slot) {
     const size_t s = static_cast<size_t>(slot);
     return slot >= 0 && s < engine->slot_images.size() && !engine->slot_images[s].empty();
+}
+
+// DS41_NVME_KV_IMAGES is off: what is written, kept and read back follows plain text rules.
+inline bool nvme_kv_plain_rules(const ds41_engine_t* engine) noexcept {
+    return !engine->nvme_kv->cfg.images;
+}
+
+inline bool nvme_kv_allow_decode_ckpt_for_slot(const ds41_engine_t*, int32_t) noexcept {
+    return false;
 }
 
 inline bool nvme_kv_sha256_file(const std::string& path, nvk::Digest* out) {
@@ -105,9 +117,7 @@ inline bool nvme_kv_identity(ds41_engine_t* engine, nvk::Digest* out, std::strin
     std::vector<std::string> env;
     for (char** e = ::environ; e && *e; ++e) {
         const std::string s(*e);
-        if (s.rfind("DS41_", 0) == 0 && s.rfind("DS41_NVME_KV", 0) != 0 && s.rfind("DS41_LAUNCH_GEN_ID=", 0) != 0 &&
-            (engine->kv_vmm_enabled || s.rfind("DS41_KV_VMM", 0) != 0) &&
-            (engine->cfg.world_size <= 2u || s.rfind("DS41_DENSE_ONE_COPY=", 0) != 0)) env.push_back(s); // no effect there
+        if (nvk::env_in_identity(s, engine->kv_vmm_enabled, engine->cfg.world_size)) env.push_back(s);
     }
     std::sort(env.begin(), env.end());
     for (const auto& s : env) str(s);
@@ -158,16 +168,30 @@ inline bool nvme_kv_open(ds41_engine_t* engine) {
             // from the first retain command, which precedes the first restore.
             if (!store->expire(static_cast<int64_t>(std::time(nullptr))).empty() &&
                 !(store->flush_clears() && store->sync())) { err = "write error"; return false; }
-            // Token hash chains of the kept records.
+            // Token hash chains + optional NVMe v3 vision metadata of the kept records.
             std::vector<uint64_t> uids = store->uids();
             for (uint64_t uid : uids) {
                 nvk::Record r;
                 const bool good = store->find(uid, &r) && nvk::Reader::read_head(*store, r, tier->staging);
                 const size_t n = good ? static_cast<size_t>(r.m.len / nvk::kChainStep) : 0u;
-                if (!good || n * 8u > nvk::kQuarterBytes) { (void)store->drop(uid); continue; }
+                const size_t chain_bytes = n * 8u;
+                const size_t vbytes = good ? static_cast<size_t>(r.m.vision_meta_bytes) : 0u;
+                if (!good || chain_bytes > nvk::kQuarterBytes || vbytes > nvk::kQuarterBytes - chain_bytes) {
+                    (void)store->drop(uid);
+                    continue;
+                }
                 std::vector<uint64_t> chain(n);
-                std::memcpy(chain.data(), tier->staging, n * 8u);
-                tier->index.put(r.m, std::move(chain));
+                std::memcpy(chain.data(), tier->staging, chain_bytes);
+                ds41::vision_submit::NvmeVisionMeta vm{};
+                std::array<uint8_t, 32> expected_sha{};
+                std::memcpy(expected_sha.data(), r.m.vision_meta_sha256, 32u);
+                if (!ds41::vision_submit::deserialize_nvme_vision_meta(
+                        vbytes ? (tier->staging + chain_bytes) : nullptr, vbytes, expected_sha, &vm)) {
+                    (void)store->drop(uid);
+                    continue;
+                }
+                if (r.m.vision_meta_bytes != 0u && !tier->cfg.images) continue; // not looked at, ages out
+                tier->index.put(r.m, std::move(chain), std::move(vm.marks), vm.vision_identity_sha256);
             }
             tier->seen.resize(engine->cfg.max_slots);
         }
@@ -212,6 +236,9 @@ inline bool nvme_kv_open(ds41_engine_t* engine) {
         engine->cfg.rank, tier->store->path().c_str(), static_cast<double>(tier->cfg.file_bytes) / 1073741824.0,
         tier->store->direct() ? 1 : 0, tier->store->count(), fresh.empty() ? "" : " emptied: ", fresh.c_str(),
         static_cast<double>(tier->cfg.ttl_s) / 3600.0, tier->cfg.write_mbps, tier->cfg.busy_write_mbps);
+    if (engine->cfg.rank == 0 && tier->cfg.images) {
+        std::fprintf(stderr, "[ds41_engine] rank=0 DS41_NVME_KV_IMAGES=1 (conversations with images are stored too)\n");
+    }
     engine->nvme_kv = std::move(tier);
     return true;
 }
@@ -346,7 +373,8 @@ struct Tp2DecodeActiveScopeGuard {
 // Every rank: queue the copy of a parked slot. Local problems only mean that this rank will vote
 // "no" when the record is wanted.
 inline void nvme_kv_begin_spill_impl(ds41_engine_t* engine, const WireNvmeKvCmd& c,
-                                     nvk::RecordMeta* meta_out, std::vector<uint64_t>* chain_out) {
+                                     nvk::RecordMeta* meta_out, std::vector<uint64_t>* chain_out,
+                                     std::shared_ptr<std::vector<uint8_t>> vis_meta_bytes = nullptr) {
     auto& t = engine->nvme_kv;
     const size_t s = static_cast<size_t>(c.slot);
     if (!t || c.slot < 0 || s >= engine->slot_history.size() || c.len <= 0) return;
@@ -365,6 +393,11 @@ inline void nvme_kv_begin_spill_impl(ds41_engine_t* engine, const WireNvmeKvCmd&
                      engine->cfg.rank, c.slot);
         return;
     }
+    if (engine->cfg.rank == 0 && c.vision_meta_bytes > 0u) {
+        if (!vis_meta_bytes || vis_meta_bytes->size() != static_cast<size_t>(c.vision_meta_bytes)) return;
+    } else {
+        vis_meta_bytes.reset();
+    }
     ds41::runtime::SlotStateCheckpoint* snap = nullptr;
     nvk::RecordMeta m{};
     m.uid = c.uid;
@@ -377,6 +410,17 @@ inline void nvme_kv_begin_spill_impl(ds41_engine_t* engine, const WireNvmeKvCmd&
     m.strict_chunk = c.strict_chunk;
     m.strict_frozen = c.strict_frozen;
     m.relaxed_end = c.relaxed_end;
+    m.reserved = 0u;
+    std::memcpy(m.vision_meta_sha256, c.vision_meta_sha256, 32u);
+    m.vision_meta_bytes = c.vision_meta_bytes;
+    m.prov_seg_count = c.prov_seg_count;
+    m.prov_seg_overflow = c.prov_seg_overflow;
+    std::memcpy(m.prov_segs_sha256, c.prov_segs_sha256, 32u);
+    if (engine->cfg.rank == 0 && s < engine->slot_resume_prov.size()) {
+        auto pv_clipped = engine->slot_resume_prov[s];
+        pv_clipped.clip_segs(c.len);
+        nvk::store_provenance_into_meta(pv_clipped, &m);
+    }
     if (c.ckpt_len > 0) {
         if (!flush_pending_async_checkpoint_locked(engine)) return;
         snap = &engine->slot_checkpoints[s][0];
@@ -391,7 +435,7 @@ inline void nvme_kv_begin_spill_impl(ds41_engine_t* engine, const WireNvmeKvCmd&
         m.snap.dspark_win_valid_count = snap->dspark_win_valid_count;
     }
     auto segs = std::make_shared<nvk::SegmentList>();
-    if (!nvme_kv_segments(engine, c.slot, c.len, *chain, hist.data(), snap, segs.get())) return;
+    if (!nvme_kv_segments(engine, c.slot, c.len, *chain, vis_meta_bytes.get(), hist.data(), snap, segs.get())) return;
     m.payload_bytes = segs->bytes();
     // The slot's last writes were queued on the engine stream.
     cudaEvent_t ev = nullptr;
@@ -420,7 +464,7 @@ inline void nvme_kv_begin_spill_impl(ds41_engine_t* engine, const WireNvmeKvCmd&
     const int32_t spill_slot = c.slot;
     auto gpu_sync_lost = t->gpu_sync_lost;
     const bool is_tp2 = nvme_offload_active_locked(engine);
-    job.read = [segs, chain, ev_owner, st, rt, spill_slot, gpu_sync_lost, is_tp2](uint64_t off, size_t n, uint8_t* dst) -> nvk::CopyResult {
+    job.read = [segs, chain, vis_meta_bytes, ev_owner, st, rt, spill_slot, gpu_sync_lost, is_tp2](uint64_t off, size_t n, uint8_t* dst) -> nvk::CopyResult {
         if (gpu_sync_lost && gpu_sync_lost->load(std::memory_order_acquire)) return false;
         // Stage B W2: Enforce write_qd <= 2 and atomic expert_demand_active yield on TP=2!
         struct WriteQdGuard {
@@ -457,9 +501,10 @@ inline void nvme_kv_begin_spill_impl(ds41_engine_t* engine, const WireNvmeKvCmd&
 }
 // Storing is optional work: running out of host memory here must not end the engine step.
 inline void nvme_kv_begin_spill_locked(ds41_engine_t* engine, const WireNvmeKvCmd& c,
-                                       nvk::RecordMeta* meta_out = nullptr, std::vector<uint64_t>* chain_out = nullptr) {
+                                       nvk::RecordMeta* meta_out = nullptr, std::vector<uint64_t>* chain_out = nullptr,
+                                       std::shared_ptr<std::vector<uint8_t>> vis_meta_bytes = nullptr) {
     try {
-        nvme_kv_begin_spill_impl(engine, c, meta_out, chain_out);
+        nvme_kv_begin_spill_impl(engine, c, meta_out, chain_out, std::move(vis_meta_bytes));
     } catch (const std::exception& e) {
         std::fprintf(stderr, "[ds41_engine] rank=%u nvme_kv spill slot=%d skipped: %s\n", engine->cfg.rank, c.slot, e.what());
     }
@@ -469,7 +514,8 @@ inline void nvme_kv_sync_index(NvmeKvState& t) {
     const bool idle = t.writer.pending() == 0u; // read first: then a missing record is final
     for (auto it = t.announced.begin(); it != t.announced.end();) {
         if (t.store->find(it->first, nullptr)) {
-            t.index.put(it->second.first, std::move(it->second.second));
+            t.index.put(it->second.m, std::move(it->second.chain),
+                        std::move(it->second.marks), it->second.vision_identity_sha256);
             it = t.announced.erase(it);
         } else if (idle) {
             it = t.announced.erase(it); // cancelled or failed
@@ -506,11 +552,15 @@ inline bool nvme_kv_spill_one_locked(ds41_engine_t* engine, bool flush, bool* be
     if (!flush_pending_async_checkpoint_locked(engine)) return false;
 
     const auto* ps = engine->parked_mgr.parked(pick);
+    if (!ps) { t.seen[static_cast<size_t>(pick)] = NvmeKvState::Seen{}; return true; }
     const auto& prov = engine->slot_resume_prov[static_cast<size_t>(pick)];
+    const bool pick_ckpt0_decode_derived = false;
     int32_t ckpt = 0;
     const auto& snap = engine->slot_checkpoints[static_cast<size_t>(pick)][0];
-    for (const auto& c : ps->checkpoints) {
-        if (c.ckpt_id == 0 && snap.valid() && !snap.resident_in_place && snap.seq_len == c.seq_len) ckpt = c.seq_len;
+    if (!pick_ckpt0_decode_derived || nvme_kv_allow_decode_ckpt_for_slot(engine, pick)) {
+        for (const auto& c : ps->checkpoints) {
+            if (c.ckpt_id == 0 && snap.valid() && !snap.resident_in_place && snap.seq_len == c.seq_len) ckpt = c.seq_len;
+        }
     }
     const int32_t slot_len = std::min<int32_t>(ps->kv_tokens, engine->tp4_runtime.kv_pool().slot_seq_len(pick));
     const int32_t len = nvk::stored_len(prov, ckpt, slot_len);
@@ -519,20 +569,118 @@ inline bool nvme_kv_spill_one_locked(ds41_engine_t* engine, bool flush, bool* be
     const bool valid_ns = (slot_ns == engine->cache_namespace_id) ||
                           (slot_ns == ds41::glp::kStockCacheNamespaceId);
     if (!valid_ns || ps->salt_id != 0ULL) return true;
-    if (nvme_kv_slot_has_images(engine, pick)) return true;
+    if (nvme_kv_slot_has_images(engine, pick) && !t.cfg.images) return true;
     if (len < t.cfg.min_tokens) return true;
-    // A longer parked turn of the same conversation will be stored instead.
+    const bool plain = nvme_kv_plain_rules(engine);
+
+    const auto check_slot_vis_spillable = [&](int32_t slot, int32_t target_len,
+                                              ds41::prefix_image::Marks* out_marks,
+                                              std::array<uint8_t, 32>* out_vis_id,
+                                              std::shared_ptr<std::vector<uint8_t>>* out_buf,
+                                              std::array<uint8_t, 32>* out_sha,
+                                              uint32_t* out_nbytes) -> bool {
+        if (!nvme_kv_slot_has_images(engine, slot)) return true;
+        if (!t.cfg.images || !engine->prefix_xmodal_enabled) return false;
+        ds41::prefix_image::Marks marks_upto;
+        for (const auto& mk : engine->slot_images[static_cast<size_t>(slot)]) {
+            if (mk.start < target_len) {
+                if (mk.end() > target_len) return false; // partial image span at boundary: skip spill safely
+                marks_upto.push_back(mk);
+            }
+        }
+        std::array<uint8_t, 32> vid{};
+        std::shared_ptr<std::vector<uint8_t>> buf;
+        std::array<uint8_t, 32> sha{};
+        uint32_t nbytes = 0u;
+        if (!marks_upto.empty()) {
+            if (static_cast<size_t>(slot) < engine->slot_vision_identity_valid.size() &&
+                engine->slot_vision_identity_valid[static_cast<size_t>(slot)]) {
+                vid = engine->slot_vision_identity[static_cast<size_t>(slot)];
+            }
+            ds41::vision_submit::NvmeVisionMeta vm{};
+            vm.vision_identity_sha256 = vid;
+            vm.marks = marks_upto;
+            buf = std::make_shared<std::vector<uint8_t>>();
+            if (!ds41::vision_submit::serialize_nvme_vision_meta(vm, buf.get(), &sha)) {
+                return false;
+            }
+            const size_t chain_bytes = static_cast<size_t>(target_len / nvk::kChainStep) * 8u;
+            if (buf->size() > nvk::kQuarterBytes - std::min(chain_bytes, nvk::kQuarterBytes)) {
+                return false;
+            }
+            nbytes = static_cast<uint32_t>(buf->size());
+        }
+        if (out_marks) *out_marks = std::move(marks_upto);
+        if (out_vis_id) *out_vis_id = vid;
+        if (out_buf) *out_buf = std::move(buf);
+        if (out_sha) *out_sha = sha;
+        if (out_nbytes) *out_nbytes = nbytes;
+        return true;
+    };
+
+    // NVMe KV v3: serialize image marks & verified vision_identity_sha256 for visual slots.
+    ds41::prefix_image::Marks slot_marks;
+    std::array<uint8_t, 32> slot_vis_id{};
+    std::shared_ptr<std::vector<uint8_t>> vis_meta_buf;
+    std::array<uint8_t, 32> vis_meta_sha{};
+    uint32_t vis_meta_bytes = 0u;
+    if (!check_slot_vis_spillable(pick, len, &slot_marks, &slot_vis_id, &vis_meta_buf, &vis_meta_sha, &vis_meta_bytes)) {
+        return true;
+    }
+    // A longer parked turn of the same conversation (with matching images, at least equal spillable
+    // checkpoint strength, and valid spillable metadata of its own) will be stored instead; never let
+    // a resume-only or unspillable donor suppress a usable checkpoint.
+    static const ds41::prefix_image::Marks kEmptyMarksSpill{};
     for (int32_t s = 0; s < static_cast<int32_t>(t.seen.size()); ++s) {
         const auto* o = engine->parked_mgr.parked(s);
         if (s == pick || !o || o->namespace_id != ps->namespace_id || o->salt_id != ps->salt_id ||
-            nvme_kv_slot_has_images(engine, s)) continue;
+            (!t.cfg.images && nvme_kv_slot_has_images(engine, s))) continue;
         const auto& op = engine->slot_resume_prov[static_cast<size_t>(s)];
+        const bool o_dec = false;
+        int32_t o_ckpt = 0;
+        const auto& o_snap = engine->slot_checkpoints[static_cast<size_t>(s)][0];
+        if (!o_dec || nvme_kv_allow_decode_ckpt_for_slot(engine, s)) {
+            for (const auto& oc : o->checkpoints) {
+                if (oc.ckpt_id == 0 && o_snap.valid() && !o_snap.resident_in_place && o_snap.seq_len == oc.seq_len) {
+                    o_ckpt = oc.seq_len;
+                }
+            }
+        }
+        if (!nvk::stored_instead({ps->kv_tokens, ps->serial, ckpt, pick_ckpt0_decode_derived},
+                                 {o->kv_tokens, o->serial, o_ckpt, o_dec}, plain)) continue;
+        if (!plain) {
+            const int32_t o_slot_len = std::min<int32_t>(o->kv_tokens, engine->tp4_runtime.kv_pool().slot_seq_len(s));
+            const int32_t o_len = nvk::stored_len(op, o_ckpt, o_slot_len);
+            ds41::prefix_image::Marks o_vis_marks;
+            std::array<uint8_t, 32> o_vis_id{};
+            if (o_len < std::max(len, t.cfg.min_tokens) ||
+                !check_slot_vis_spillable(s, o_len, &o_vis_marks, &o_vis_id, nullptr, nullptr, nullptr)) {
+                continue;
+            }
+            if ((!o_vis_marks.empty() || !slot_marks.empty()) && o_vis_id != slot_vis_id) {
+                continue;
+            }
+        }
+        const auto& o_marks = (static_cast<size_t>(s) < engine->slot_images.size())
+            ? engine->slot_images[static_cast<size_t>(s)]
+            : kEmptyMarksSpill;
         if (op.relaxed_end >= len && static_cast<int32_t>(o->tokens.size()) >= len &&
-            (o->kv_tokens > ps->kv_tokens || o->serial > ps->serial) &&
-            std::equal(ps->tokens.begin(), ps->tokens.begin() + len, o->tokens.begin())) return true;
+            std::equal(ps->tokens.begin(), ps->tokens.begin() + len, o->tokens.begin()) &&
+            ds41::prefix_image::image_match_cap(o_marks, slot_marks, len) >= len) return true;
     }
     const std::vector<uint64_t> chain = nvk::token_chain(ps->tokens.data(), static_cast<size_t>(len));
-    if (t.index.covers(chain, len, prov.relaxed_end, ckpt, slot_ns)) return true;
+    const uint64_t digest = nvk::prefix_hash(chain, ps->tokens.data(), len);
+    const std::array<uint8_t, 32>* pick_vis_id =
+        (static_cast<size_t>(pick) < engine->slot_vision_identity_valid.size() &&
+         engine->slot_vision_identity_valid[static_cast<size_t>(pick)])
+            ? &engine->slot_vision_identity[static_cast<size_t>(pick)]
+            : nullptr;
+    if (plain ? t.index.covers_plain(chain, len, prov.relaxed_end, ckpt, slot_ns)
+              : t.index.covers(chain, len, prov.relaxed_end, ckpt, slot_ns, &slot_marks,
+                               vis_meta_sha.data(), vis_meta_bytes, pick_vis_id,
+                               digest, ckpt > 0 && pick_ckpt0_decode_derived)) {
+        return true;
+    }
 
     WireNvmeKvCmd c{};
     c.kind = kNvmeKvSpill;
@@ -540,7 +688,7 @@ inline bool nvme_kv_spill_one_locked(ds41_engine_t* engine, bool flush, bool* be
     static_assert(sizeof(std::random_device::result_type) == 4u);
     std::random_device rd;
     c.uid = ((static_cast<uint64_t>(rd()) << 32) | rd()) | 1ULL;
-    c.token_digest = nvk::prefix_hash(chain, ps->tokens.data(), len);
+    c.token_digest = digest;
     c.now_unix = static_cast<int64_t>(std::time(nullptr));
     c.len = len;
     c.ckpt_len = ckpt;
@@ -548,11 +696,27 @@ inline bool nvme_kv_spill_one_locked(ds41_engine_t* engine, bool flush, bool* be
     c.strict_chunk = prov.strict_chunk;
     c.strict_frozen = prov.strict_frozen ? 1 : 0;
     c.relaxed_end = prov.relaxed_end;
+    {
+        auto pv_clipped = prov;
+        pv_clipped.clip_segs(len);
+        const uint16_t n_segs = std::min<uint16_t>(
+            pv_clipped.seg_count, static_cast<uint16_t>(ds41::prefix_resume::kMaxProvSegs));
+        c.prov_seg_count = n_segs;
+        c.prov_seg_overflow = pv_clipped.seg_overflow;
+        const auto psha = nvk::compute_prov_segs_sha256(pv_clipped.segs.data(), n_segs, pv_clipped.seg_overflow);
+        std::memcpy(c.prov_segs_sha256, psha.data(), 32u);
+    }
+    std::memcpy(c.vision_meta_sha256, vis_meta_sha.data(), 32u);
+    c.vision_meta_bytes = vis_meta_bytes;
     if (slot_ns == ds41::glp::kStockCacheNamespaceId &&
         engine->cache_namespace_id != ds41::glp::kStockCacheNamespaceId) {
         c.reserved |= kNvmeKvFlagStockNs;
     }
-    for (uint64_t uid : t.index.covered_by(chain, len, prov.relaxed_end, slot_ns, kNvmeKvMaxSupersede)) {
+    for (uint64_t uid : plain
+             ? t.index.covered_by_plain(chain, len, prov.relaxed_end, slot_ns, kNvmeKvMaxSupersede)
+             : t.index.covered_by(chain, len, prov.relaxed_end, slot_ns, kNvmeKvMaxSupersede,
+                                  &slot_marks, vis_meta_sha.data(), vis_meta_bytes, pick_vis_id, digest,
+                                  ckpt, false)) {
         c.supersede[c.n_supersede++] = uid;
     }
     if (engine->cluster.is_active() && !engine->cluster.broadcast_nvme_kv(c)) {
@@ -562,8 +726,8 @@ inline bool nvme_kv_spill_one_locked(ds41_engine_t* engine, bool flush, bool* be
     }
     nvk::RecordMeta m{};
     std::vector<uint64_t> kept;
-    nvme_kv_begin_spill_locked(engine, c, &m, &kept);
-    if (m.uid != 0) t.announced[m.uid] = {m, std::move(kept)};
+    nvme_kv_begin_spill_locked(engine, c, &m, &kept, std::move(vis_meta_buf));
+    if (m.uid != 0) t.announced[m.uid] = {m, std::move(kept), std::move(slot_marks), slot_vis_id};
     if (began) *began = true;
     return true;
 }
@@ -628,11 +792,16 @@ inline void nvme_kv_note_hit_locked(ds41_engine_t* engine, int32_t slot, uint64_
     if (!flush_pending_async_checkpoint_locked(engine)) return;
     const auto& hist = engine->slot_history[s];
     const auto& ck = engine->slot_checkpoints[s][0];
-    const int32_t len = nvk::stored_len(engine->slot_resume_prov[s], ck.valid() ? ck.seq_len : 0, static_cast<int32_t>(hist.size()));
+    const bool decode_derived = false;
+    const int32_t len = nvk::stored_len(
+        engine->slot_resume_prov[s],
+        ((!decode_derived || nvme_kv_allow_decode_ckpt_for_slot(engine, slot)) && ck.valid()) ? ck.seq_len : 0,
+        static_cast<int32_t>(hist.size()));
     if (len < t.cfg.min_tokens) return;
     const auto chain = nvk::token_chain(hist.data(), static_cast<size_t>(len));
     const int64_t wall = static_cast<int64_t>(std::time(nullptr));
-    for (uint64_t uid : t.index.same_line(chain, len, req_ns_id)) t.store->touch(uid, wall);
+    const ds41::prefix_image::Marks* sm = (t.cfg.images && s < engine->slot_images.size()) ? &engine->slot_images[s] : nullptr;
+    for (uint64_t uid : t.index.same_line(chain, len, req_ns_id, sm)) t.store->touch(uid, wall);
     t.writer.kick();
 }
 
@@ -766,12 +935,24 @@ inline bool nvme_kv_apply_restore_locked(
     if (m.len != c.len || m.ckpt_len != c.ckpt_len || m.token_digest != c.token_digest ||
         m.relaxed_end != c.relaxed_end || m.strict_end != c.strict_end ||
         m.strict_chunk != c.strict_chunk || m.strict_frozen != c.strict_frozen ||
+        m.vision_meta_bytes != c.vision_meta_bytes ||
+        std::memcmp(m.vision_meta_sha256, c.vision_meta_sha256, 32u) != 0 ||
+        !nvk::verify_meta_prov_commitment(
+            m, c.prov_segs_sha256, c.prov_seg_count, c.prov_seg_overflow,
+            /*verify_local_table=*/(engine->cfg.rank == 0)) ||
+        nvk::record_ckpt_decode_derived(m) ||
+        nvk::record_ced_replay_128(m) ||
         m.namespace_id != nvme_kv_cmd_namespace(engine, c)) {
         return fail("record does not match rank 0");
     }
     if (pool.slot_seq_len(c.slot) != 0 || pool.has_active_fork()) return fail("slot is not empty");
 
     std::vector<uint64_t> chain(static_cast<size_t>(m.len / nvk::kChainStep));
+    std::vector<uint8_t> vis_meta_buf;
+    if (engine->cfg.rank == 0 && m.vision_meta_bytes > 0u) {
+        if (m.vision_meta_bytes > nvk::kQuarterBytes) return fail("vision metadata size");
+        vis_meta_buf.resize(static_cast<size_t>(m.vision_meta_bytes));
+    }
     std::vector<int32_t> tokens(static_cast<size_t>(m.len));
     ds41::runtime::SlotStateCheckpoint snap;
     if (m.ckpt_len > 0) {
@@ -810,7 +991,8 @@ inline bool nvme_kv_apply_restore_locked(
         return fail("stream sync");
     }
     nvk::SegmentList segs;
-    if (!nvme_kv_segments(engine, c.slot, m.len, chain, tokens.data(), m.ckpt_len > 0 ? &snap : nullptr, &segs) ||
+    if (!nvme_kv_segments(engine, c.slot, m.len, chain, vis_meta_buf.empty() ? nullptr : &vis_meta_buf,
+                          tokens.data(), m.ckpt_len > 0 ? &snap : nullptr, &segs) ||
         segs.bytes() != m.payload_bytes) return fail("payload layout");
 
     const cudaStream_t rs = t.restore_stream;
@@ -857,6 +1039,16 @@ inline bool nvme_kv_apply_restore_locked(
     if (!ok || !synced) return fail(ok ? "device copy" : err);
     if (nvk::prefix_hash(chain, tokens.data(), m.len) != m.token_digest ||
         nvk::token_chain(tokens.data(), tokens.size()) != chain) return fail("token digest");
+    ds41::vision_submit::NvmeVisionMeta restored_vm{};
+    if (engine->cfg.rank == 0) {
+        std::array<uint8_t, 32> expected_sha{};
+        std::memcpy(expected_sha.data(), m.vision_meta_sha256, 32u);
+        if (!ds41::vision_submit::deserialize_nvme_vision_meta(
+                vis_meta_buf.empty() ? nullptr : vis_meta_buf.data(),
+                vis_meta_buf.size(), expected_sha, &restored_vm)) {
+            return fail("vision metadata digest");
+        }
+    }
     const double read_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
 
     if (t.cfg.verify_device) { // read the pages back and compare with the CRCs taken at spill time
@@ -881,6 +1073,18 @@ inline bool nvme_kv_apply_restore_locked(
     }
     pool.set_slot_seq_len(c.slot, m.len);
     engine->slot_history[s] = std::move(tokens);
+    if (engine->cfg.rank == 0) {
+        if (s < engine->slot_images.size()) {
+            engine->slot_images[s] = std::move(restored_vm.marks);
+        }
+        if (s < engine->slot_vision_identity.size() && s < engine->slot_vision_identity_valid.size()) {
+            engine->slot_vision_identity[s] = restored_vm.vision_identity_sha256;
+            const bool has_valid_spool_vis_id =
+                (s < engine->slot_images.size() && !engine->slot_images[s].empty()) &&
+                !ds41::img_spool::detail::is_all_zero_key(restored_vm.vision_identity_sha256);
+            engine->slot_vision_identity_valid[s] = has_valid_spool_vis_id ? 1u : 0u;
+        }
+    }
     trim_idle_ckpt_buffers_locked(engine);
     clear_slot_checkpoints_locked(engine, c.slot);
     if (m.ckpt_len > 0) engine->slot_checkpoints[s][0] = std::move(snap);
@@ -968,7 +1172,10 @@ inline bool nvme_kv_restore_and_vote_locked(ds41_engine_t* engine, const WireNvm
 // that follows treats it like any other donor. Returns false only on a fatal error.
 inline bool nvme_kv_maybe_restore_locked(ds41_engine_t* engine, const int32_t* prompt, size_t prompt_len,
                                          uint64_t req_ns_id, bool req_glp_active,
-                                         uint64_t req_prompt, uint64_t req_max_tok, uint64_t kv_pool_tokens) {
+                                         uint64_t req_prompt, uint64_t req_max_tok, uint64_t kv_pool_tokens,
+                                         const ds41::prefix_image::Marks* prompt_marks = nullptr,
+                                         bool may_use_decode_ckpt = true,
+                                         const ds41::nvme_kv::VisionIdentityCtx* vis_ctx = nullptr) {
     auto& t = *engine->nvme_kv;
     t.writer.note_activity();
     if (t.reader.dead() || t.restores_off || static_cast<int64_t>(prompt_len) < t.cfg.min_tokens) return true;
@@ -979,24 +1186,129 @@ inline bool nvme_kv_maybe_restore_locked(ds41_engine_t* engine, const int32_t* p
     const auto th = prefix_dispatch_thresholds(engine, req_glp_active);
     const int32_t level = engine->batch_invariant_exact ? engine->prefix_resume_level : 0;
     const auto chain = nvk::token_chain(prompt, prompt_len);
+    const bool vis_class_matters =
+        engine->vision_enabled && engine->tp4_runtime.vision_chunk_changes_dispatch_for_glp(req_glp_active);
     const auto best = t.index.best(
-        prompt, P, chain, req_ns_id, level, engine->max_prefill_chunk, th, engine->prefix_micro_cont_enabled);
+        prompt, P, chain, req_ns_id, level, engine->max_prefill_chunk, th, engine->prefix_micro_cont_enabled,
+        prompt_marks, vis_class_matters, /*allow_mixed_reuse=*/false,
+        /*allow_decode_ckpt=*/false,
+        /*allow_decode_ckpt_images=*/false,
+        vis_ctx, /*exact_tail_cont_enabled=*/true);
     if (best.uid == 0u || best.rows + t.cfg.min_save > P) return true;
 
+    static const ds41::prefix_image::Marks kEmptyMarks{};
+    const auto& pmarks = prompt_marks ? *prompt_marks : kEmptyMarks;
+    const bool plain = nvme_kv_plain_rules(engine);
+    // The snapshots are looked at below, and one of a parked slot may still be on its way to the host.
+    if (!plain && !flush_pending_async_checkpoint_locked(engine)) return false;
     int32_t mem_rows = P, mem_slot = -1;
     for (const auto& cand : engine->parked_mgr.lcp_candidates_in_namespace(
              prompt, prompt_len, nvk::kChainStep, req_ns_id, 0ULL)) {
         const auto* ps = engine->parked_mgr.parked(cand.slot_id);
+        const size_t cs = static_cast<size_t>(cand.slot_id);
+        if (plain) {
+            std::array<std::pair<int32_t, int32_t>, ds41::ParkedSlotPrefixManager::kMaxCheckpointsPerSlot> have{};
+            size_t n_have = 0;
+            for (const auto& e : ps->checkpoints) {
+                if (e.seq_len <= cand.lcp && n_have < have.size()) have[n_have++] = {e.ckpt_id, e.seq_len};
+            }
+            const int32_t left = nvk::rows_left(level, P, cand.lcp,
+                std::min<int32_t>(cand.kv_tokens, engine->tp4_runtime.kv_pool().slot_seq_len(cand.slot_id)),
+                have.data(), n_have, engine->max_prefill_chunk, engine->slot_resume_prov[cs], th,
+                engine->prefix_micro_cont_enabled, nullptr, false, false, false, false, true, true);
+            if (left < mem_rows) { mem_rows = left; mem_slot = cand.slot_id; }
+            continue;
+        }
+        const auto& dmarks = (cs < engine->slot_images.size()) ? engine->slot_images[cs] : kEmptyMarks;
+        const bool any_img = !dmarks.empty() || !pmarks.empty();
+        const int32_t cold_chunk = ds41::prefix_resume::long_lane_chunk(engine->max_prefill_chunk);
+        const int32_t eff_lcp = any_img
+            ? image_reuse_cap_with_vision_identity_locked(
+                  engine, cand.slot_id, pmarks, !pmarks.empty(),
+                  vis_ctx ? vis_ctx->is_spool_req : false,
+                  vis_ctx ? vis_ctx->req_has_vis_id : false,
+                  vis_ctx ? vis_ctx->req_vis_id : std::array<uint8_t, 32>{},
+                  vis_ctx ? vis_ctx->req_img_vis_id_known : nullptr,
+                  cand.lcp, cold_chunk, vis_class_matters).cap
+            : cand.lcp;
+        if (eff_lcp <= 0) continue;
         std::array<std::pair<int32_t, int32_t>, ds41::ParkedSlotPrefixManager::kMaxCheckpointsPerSlot> ck{};
-        size_t n = 0;
-        for (const auto& e : ps->checkpoints) if (e.seq_len <= cand.lcp && n < ck.size()) ck[n++] = {e.ckpt_id, e.seq_len};
-        const int32_t rows = nvk::rows_left(level, P, cand.lcp,
+        const bool allow_dec_ram = false;
+        const bool allow_dec_ram_img_base = false;
+        const bool donor_dec_derived = false;
+        const size_t n = nvk::collect_ram_donor_checkpoints(
+            ps->checkpoints, eff_lcp, ds41::ParkedSlotPrefixManager::kMaxCheckpointsPerSlot,
+            ck.data(), ck.size(), [&](int32_t ckpt_id, int32_t seq_len) -> bool {
+                if (cs >= engine->slot_checkpoints.size() || cs >= engine->slot_history.size()) return false;
+                const int32_t store_id = ds41::pre_think_ckpt::storage_ckpt_id(ckpt_id);
+                if (store_id < 0 || store_id >= ds41::ParkedSlotPrefixManager::kMaxStoredCheckpoints) return false;
+                const auto& snap = engine->slot_checkpoints[cs][static_cast<size_t>(store_id)];
+                const bool is_pt = ds41::pre_think_ckpt::is_pre_think_ckpt(ckpt_id);
+                if (is_pt) {
+                    if (!engine->pre_think_ckpt_enabled || !snap.pre_think_valid_for(seq_len) ||
+                        engine->slot_history[cs].size() < static_cast<size_t>(seq_len)) {
+                        return false;
+                    }
+                } else {
+                    if (!snap.valid() || snap.seq_len != seq_len ||
+                        engine->slot_history[cs].size() < static_cast<size_t>(seq_len)) {
+                        return false;
+                    }
+                }
+                const bool can_share =
+                    engine->prefix_share_enabled && // prompts with images share too, see compute_share_plan
+                    ds41::pre_think_ckpt::share_snapshot_eligible(
+                        snap.valid(), snap.resident_in_place, snap.seq_len, ckpt_id, seq_len,
+                        engine->pre_think_ckpt_enabled, snap.pre_think_valid_for(seq_len));
+                if (!can_share &&
+                    engine->tp4_runtime.kv_pool().pages_shared_from(cand.slot_id, seq_len)) {
+                    return false;
+                }
+                return true;
+            });
+        // Keep resident cold ckpt 1 eligible for the strict gate even when snap0 is invalid;
+        // only gate decode-ckpt relaxation on ckpt 1 via ckpt1_tail_clean (parity with 14_c_api.cuh).
+        bool ckpt1_tail_clean = true;
+        if (allow_dec_ram_img_base) {
+            for (size_t ci = 0; ci < n; ++ci) {
+                if (ck[ci].first != 1) continue;
+                const int32_t seq_len = ck[ci].second;
+                if (cs >= engine->slot_checkpoints.size()) {
+                    ckpt1_tail_clean = false;
+                } else {
+                    const auto& snap0 = engine->slot_checkpoints[cs][0];
+                    if (!snap0.valid() || snap0.seq_len <= 0 || snap0.seq_len > seq_len) {
+                        ckpt1_tail_clean = false;
+                    } else if (snap0.seq_len < seq_len &&
+                               (ds41::prefix_image::overlaps(dmarks, snap0.seq_len, seq_len) ||
+                                ds41::prefix_image::overlaps(pmarks, snap0.seq_len, seq_len))) {
+                        ckpt1_tail_clean = false;
+                    }
+                }
+            }
+        }
+        const int32_t rows = nvk::rows_left(level, P, eff_lcp,
             std::min<int32_t>(cand.kv_tokens, engine->tp4_runtime.kv_pool().slot_seq_len(cand.slot_id)),
-            ck.data(), n, engine->max_prefill_chunk, engine->slot_resume_prov[static_cast<size_t>(cand.slot_id)], th,
-            engine->prefix_micro_cont_enabled);
+            ck.data(), n, engine->max_prefill_chunk, engine->slot_resume_prov[cs], th,
+            engine->prefix_micro_cont_enabled, any_img ? &pmarks : nullptr, /*allow_mixed_reuse=*/false,
+            allow_dec_ram, donor_dec_derived, allow_dec_ram_img_base, ckpt1_tail_clean, true);
         if (rows < mem_rows) { mem_rows = rows; mem_slot = cand.slot_id; }
     }
-    if (best.rows + t.cfg.min_save > mem_rows) return true;
+    if (!nvk::worth_restore(best.rows, t.cfg.min_save, mem_rows)) return true;
+    if (t.cfg.count_l20 && pmarks.empty()) {
+        int32_t l20_slot = -1, l20_rows = 0;
+        if (plan_l20_resume_locked(engine, prompt, prompt_len, req_ns_id, req_glp_active, 0ULL, mem_rows,
+                                   &l20_slot, &l20_rows).found &&
+            l20_rows < mem_rows) {
+            if (!nvk::worth_restore(best.rows, t.cfg.min_save, l20_rows)) {
+                std::fprintf(stderr, "[ds41_engine] nvme_kv stays on disk: rows_left=%d, slot=%d in memory leaves %d (without its layer-20 checkpoints %d) P=%d\n",
+                             best.rows, l20_slot, l20_rows, mem_rows, P);
+                return true;
+            }
+            mem_rows = l20_rows;
+            mem_slot = l20_slot;
+        }
+    }
 
     nvk::Record r;
     if (!t.store->find(best.uid, &r)) return true;
@@ -1029,7 +1341,7 @@ inline bool nvme_kv_maybe_restore_locked(ds41_engine_t* engine, const int32_t* p
             }
         }
         if (!has_free_slot_locked(engine)) {
-            const int32_t victim = engine->parked_mgr.select_lru_evict_slot(mem_slot);
+            const int32_t victim = select_slot_victim_locked(engine, mem_slot);
             if (victim < 0) return true;
             if (!evict_parked_slot_lockstep_locked(engine, victim)) return false;
             continue; // Re-verify b.fits() and VMM capacity after slot-pressure eviction!
@@ -1070,6 +1382,11 @@ inline bool nvme_kv_maybe_restore_locked(ds41_engine_t* engine, const int32_t* p
     c.strict_chunk = r.m.strict_chunk;
     c.strict_frozen = r.m.strict_frozen;
     c.relaxed_end = r.m.relaxed_end;
+    c.prov_seg_count = r.m.prov_seg_count;
+    c.prov_seg_overflow = r.m.prov_seg_overflow;
+    std::memcpy(c.prov_segs_sha256, r.m.prov_segs_sha256, 32u);
+    std::memcpy(c.vision_meta_sha256, r.m.vision_meta_sha256, 32u);
+    c.vision_meta_bytes = r.m.vision_meta_bytes;
     c.now_unix = static_cast<int64_t>(std::time(nullptr));
     if (req_ns_id == ds41::glp::kStockCacheNamespaceId &&
         engine->cache_namespace_id != ds41::glp::kStockCacheNamespaceId) {

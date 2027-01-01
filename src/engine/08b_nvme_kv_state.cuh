@@ -46,7 +46,7 @@ struct NvmeKvState {
     };
     ds41::nvme_kv::Index index;
     std::vector<Seen> seen;
-    std::unordered_map<uint64_t, std::pair<ds41::nvme_kv::RecordMeta, std::vector<uint64_t>>> announced;
+    std::unordered_map<uint64_t, ds41::nvme_kv::Index::Entry> announced;
     uint64_t restores = 0, restore_failures = 0;
     bool restores_off = false; // the reader of some rank is dead(): every further restore would fail and drop its record
 

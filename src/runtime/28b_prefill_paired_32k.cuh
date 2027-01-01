@@ -697,7 +697,15 @@ bool Ds41Tp4Runtime::forward_prefill_pingpong_paired_32k_range(
             ds41::cuda::launch_ds41_glp_project_mhc4_mean_bf16(
                 mb.h4_a, glp_layer_dir(dir_layer), mb.m_sp, H, glp_alpha_, stream_), "p32k glp_hc_fold", err_out);
     };
+    // Chunk 2 uses alternate scratch. Assign disjoint logical audit rows.
+    const int row0[] = {0, Ma1_sp_stride, Ma1_sp_stride + Mb1_sp_stride,
+                        Ma1_sp_stride + Mb1_sp_stride + Ma2_sp_stride};
     auto glp_oproj_rows = [&](const PairedMbView& mb, int L) -> bool {
+        if (rdp_attn_layer_active(L)) {
+            ds41::cuda::rdp::AuditArg site;
+            return check_cuda(ds41::cuda::rdp::launch_project_bf16(mb.sub_out_bf16, mb.m_sp,
+                rdp_hook(L, 0), stream_, rdp_site(site, L, 0, row0[mb.mb4])), "RDP prefill attention", err_out);
+        }
         if (mb.m_sp <= 0 || !glp_hc_fold_layer_active(L)) return true;
         return check_cuda(
             ds41::cuda::launch_ds41_glp_project_rows_bf16(
@@ -1271,6 +1279,9 @@ bool Ds41Tp4Runtime::forward_prefill_pingpong_paired_32k_range(
         }
     }
 
+    const std::initializer_list<RdpRows> audit_ranges = {{row0[0], mbA1.m_sp}, {row0[1], mbB1.m_sp},
+                                                         {row0[2], mbA2.m_sp}, {row0[3], mbB2.m_sp}};
+    if (!rdp_audit_begin(start_layer, end_layer, audit_ranges, err_out)) return false;
     for (int L = start_layer; L < end_layer; ++L) {
         const LayerWeights& lw = weights_->layer(L);
         const bool has_prev = (L > start_layer);
@@ -2207,6 +2218,7 @@ bool Ds41Tp4Runtime::forward_prefill_pingpong_paired_32k_range(
         if (!check_cuda(cudaGetLastError(), "forward_prefill_pingpong_paired_32k_layer", err_out)) return false;
     }
 
+    if (!rdp_audit_end("paired32k", audit_ranges, glp_active(), err_out)) return false;
     if (pp_prof.active()) pp_prof.finalize_and_report(stream_, comm_stream_);
     if (pp_prof.active() && grouped && h_p32k_group_saved_ && cudaStreamSynchronize(stream_) == cudaSuccess) {
         std::string s;

@@ -66,6 +66,11 @@ inline bool known_id(const SourceId& id) noexcept {
     return false;
 }
 
+inline bool is_nonzero_vis_id(const std::array<uint8_t, 32>& id) noexcept {
+    for (uint8_t b : id) if (b != 0u) return true;
+    return false;
+}
+
 inline bool same_image(const ImageMark& a, const ImageMark& b) noexcept {
     return a.start == b.start && a.len == b.len && a.n_vit_h == b.n_vit_h && a.n_vit_w == b.n_vit_w &&
            known_id(a.id) && a.id == b.id;
@@ -220,6 +225,10 @@ inline bool chunk_vision_class(const Marks& m, int32_t lo, int32_t hi, int32_t c
     if (overlaps(m, lo, hi)) return true;
     return replay && hi - lo > prefix_resume::kBinvSmallMaxM &&
            vision_class_at(m, lo, prefix_resume::long_lane_chunk(chunk));
+}
+
+inline bool same_lineage_with_image_cap(int32_t donor_len, int32_t exact_lcp, int32_t safe_lcp) noexcept {
+    return exact_lcp >= donor_len && safe_lcp >= donor_len;
 }
 
 } // namespace ds41::prefix_image

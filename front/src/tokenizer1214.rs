@@ -1126,7 +1126,7 @@ static HUGE_WORD: std::sync::Mutex<()> = std::sync::Mutex::new(());
 ///   1. Split `\p{N}{1,3}` (digits in chunks of 1..3)
 ///   2. Split `[\u4e00-\u9fa5\u3040-\u309f\u30a0-\u30ff]+`
 ///   3. Split `[ascii_punct][A-Za-z]+ | [^\r\n\p{L}\p{P}\p{S}]?[\p{L}\p{M}]+ |  ?[\p{P}\p{S}]+[\r\n]* | \s*[\r\n]+ | \s+(?!\S) | \s+`
-fn pretokenize_1214<'a>(text: &'a str, out: &mut Vec<&'a str>) {
+pub(crate) fn pretokenize_1214<'a>(text: &'a str, out: &mut Vec<&'a str>) {
     let bs = text.as_bytes();
     let n = bs.len();
     let mut cur = 0usize;

@@ -125,6 +125,8 @@ ds41_status_t step_locked_bringup(ds41_engine_t* engine, std::vector<ds41_step_t
         auto it = engine->reqs.find(id);
         if (it == engine->reqs.end()) continue;
         int32_t sid = it->second.slot_id;
+        it->second.release_vis_spool_pins(&engine->img_spool);
+        engine->async_cancel.unregister_active(id);
         engine->reqs.erase(it);
         if (!reset_slot_lockstep_locked(engine, sid)) return DS41_ERR_INTERNAL;
     }

@@ -1017,6 +1017,12 @@ inline bool reset_slot_local_locked(ds41_engine_t* engine, int32_t slot_id) {
     if (static_cast<size_t>(slot_id) < engine->slot_images.size()) {
         engine->slot_images[static_cast<size_t>(slot_id)].clear();
     }
+    if (static_cast<size_t>(slot_id) < engine->slot_vision_identity.size()) {
+        engine->slot_vision_identity[static_cast<size_t>(slot_id)].fill(0u);
+    }
+    if (static_cast<size_t>(slot_id) < engine->slot_vision_identity_valid.size()) {
+        engine->slot_vision_identity_valid[static_cast<size_t>(slot_id)] = 0u;
+    }
     engine->slot_in_use[static_cast<size_t>(slot_id)] = 0u;
     return true;
 }
@@ -1069,6 +1075,7 @@ inline bool reset_slot_verified_lockstep_locked(ds41_engine_t* engine, int32_t s
     }
     bool local_ok = reset_slot_local_locked(engine, slot_id);
     if (local_ok && engine->use_tp4_runtime && engine->tp4_runtime.is_initialized()) {
+        const ds41::fwd_guard::Scope fwd_guard("clearing a slot", 1);
         if (cudaStreamSynchronize(engine->tp4_runtime.stream()) != cudaSuccess) {
             engine->tp4_runtime.mark_teardown_quarantined();
             local_ok = false;
@@ -1896,6 +1903,7 @@ inline bool resume_child_from_parked_lockstep_locked(
             pv.strict_frozen = true;
         }
         pv.relaxed_end = std::min(pv.relaxed_end, plan.keep_len);
+        pv.clip_segs(plan.keep_len);
         engine->slot_resume_prov[static_cast<size_t>(child_slot)] = pv;
     }
     if (committed) *committed = true;
@@ -1906,10 +1914,12 @@ inline bool resume_child_from_parked_lockstep_locked(
 // than prefilling `other_rows` rows on what the parked slots offer otherwise. Text only.
 inline ds41::prefix_resume::Plan plan_l20_resume_locked(
     const ds41_engine_t* engine, const int32_t* prompt, size_t prompt_len,
-    uint64_t req_ns_id, bool req_glp_active, uint64_t salt_id, int32_t other_rows, int32_t* donor_slot
+    uint64_t req_ns_id, bool req_glp_active, uint64_t salt_id, int32_t other_rows, int32_t* donor_slot,
+    int32_t* as_rows = nullptr
 ) {
     namespace l20 = ds41::l20_ckpt;
     ds41::prefix_resume::Plan best{};
+    int32_t best_as_rows = other_rows;
     // No other wide forward may run while a prefill chunk is suspended (DS41_PREFILL_SLICE).
     if (!engine->l20_ckpt_enabled || engine->slice.active()) return best;
     const auto th = prefix_dispatch_thresholds(engine, req_glp_active);
@@ -1925,11 +1935,53 @@ inline ds41::prefix_resume::Plan plan_l20_resume_locked(
         if (!l20::beats(p, other_rows)) continue;
         if (!best.found || p.boundary > best.keep_len || (p.boundary == best.keep_len && c.lru_tick > best_lru)) {
             best = l20::as_resume_plan(p, lcp);
+            best_as_rows = p.frontier_rows() / 2 + p.new_rows();
             *donor_slot = c.slot_id;
             best_lru = c.lru_tick;
         }
     }
+    if (as_rows && best.found) *as_rows = best_as_rows;
     return best;
+}
+
+// Rank 0: the parked slot to evict because a slot is needed (not for KV pages), never `keep_slot`; -1 if none.
+inline int32_t select_slot_victim_locked(const ds41_engine_t* engine, int32_t keep_slot) {
+    namespace es = ds41::evict_spare;
+    const auto& mgr = engine->parked_mgr;
+    if (!engine->evict_spare || !engine->use_tp4_runtime) return mgr.select_lru_evict_slot(keep_slot);
+    std::array<es::Candidate, 128> c{};
+    size_t n = 0;
+    const auto has_images = [&](int32_t s) {
+        return static_cast<size_t>(s) < engine->slot_images.size() && !engine->slot_images[static_cast<size_t>(s)].empty();
+    };
+    for (int32_t s = 0; s < static_cast<int32_t>(engine->slot_in_use.size()) && n < c.size(); ++s) {
+        const auto* parked = mgr.parked(s);
+        if (!parked || parked->split_key != 0ULL || has_images(s)) continue;
+        const bool pinned = std::any_of(engine->reqs.begin(), engine->reqs.end(), [&](const auto& kv) {
+            const auto& link = kv.second.share_link;
+            return link.donor_slot == s && link.donor_serial == parked->serial;
+        });
+        c[n++] = {s, parked->lru_tick, pinned};
+    }
+    const int32_t level = engine->batch_invariant_exact ? engine->prefix_resume_level : 0;
+    int32_t stand_in = -1, rows = 0;
+    const int32_t victim = es::pick(c.data(), n, keep_slot, [&](int32_t s, int32_t t) {
+        const auto &a = *mgr.parked(s), &b = *mgr.parked(t);
+        if (a.namespace_id != b.namespace_id || a.salt_id != b.salt_id) return es::kNever;
+        es::Donor d;
+        d.tokens = &b.tokens;
+        d.len = std::min<int32_t>(b.kv_tokens, engine->tp4_runtime.kv_pool().slot_seq_len(t));
+        if (es::near_full_lcp(a.tokens, b.tokens, d.len, es::kMaxRows) < 0) return es::kNever;
+        for (const auto& k : b.checkpoints) if (d.n_ckpts < d.ckpts.size()) d.ckpts[d.n_ckpts++] = {k.ckpt_id, k.seq_len};
+        if (engine->l20_ckpt_enabled) d.l20 = engine->tp4_runtime.l20_ckpt_meta(t);
+        d.prov = engine->slot_resume_prov[static_cast<size_t>(t)];
+        const auto th = prefix_dispatch_thresholds(engine, b.namespace_id != ds41::glp::kStockCacheNamespaceId);
+        return rows = es::rows_left_on(a.tokens, d, level, engine->max_prefill_chunk, th,
+                                       engine->prefix_micro_cont_enabled, true);
+    }, &stand_in);
+    if (victim < 0) return mgr.select_lru_evict_slot(keep_slot);
+    std::fprintf(stderr, "[ds41_engine] prefix_evict slot=%d: slot=%d leaves %d rows of it\n", victim, stand_in, rows);
+    return victim;
 }
 
 // TP4 prompt-end SWA tail checkpoint (rank 0): pick the parked donor whose kept tail strip lets
@@ -2213,6 +2265,60 @@ inline bool next_leader_locked(const ds41_engine_t* engine, uint64_t& id) noexce
     return true;
 }
 
+// Unified vision-identity-aware prefix reuse cap shared by submit_images_ex, NVMe KV, and held planning.
+inline ds41::prefix_image::ReuseCap image_reuse_cap_with_vision_identity_locked(
+    const ds41_engine_t* engine,
+    int32_t donor_slot,
+    const ds41::prefix_image::Marks& img_marks,
+    bool has_vision,
+    bool is_spool_req,
+    bool req_has_vis_id,
+    const std::array<uint8_t, 32>& req_vis_id,
+    const std::vector<uint8_t>* req_img_vis_id_known,
+    int32_t common,
+    int32_t cold_chunk,
+    bool vis_class_matters) noexcept {
+    static const ds41::prefix_image::Marks kNoImages;
+    const auto& dm = (donor_slot >= 0 && static_cast<size_t>(donor_slot) < engine->slot_images.size())
+        ? engine->slot_images[static_cast<size_t>(donor_slot)] : kNoImages;
+    auto c = ds41::prefix_image::reuse_cap(dm, img_marks, common, cold_chunk, vis_class_matters);
+    if (has_vision && c.cap > 0 && !img_marks.empty()) {
+        const bool donor_vis_id_ok =
+            (donor_slot >= 0 &&
+             static_cast<size_t>(donor_slot) < engine->slot_vision_identity_valid.size() &&
+             static_cast<size_t>(donor_slot) < engine->slot_vision_identity.size() &&
+             engine->slot_vision_identity_valid[static_cast<size_t>(donor_slot)] != 0u &&
+             ds41::prefix_image::is_nonzero_vis_id(engine->slot_vision_identity[static_cast<size_t>(donor_slot)]));
+        const bool req_vis_id_ok =
+            req_has_vis_id && ds41::prefix_image::is_nonzero_vis_id(req_vis_id);
+        int32_t id_limit = c.cap;
+        if (is_spool_req) {
+            for (size_t i = 0u; i < img_marks.size(); ++i) {
+                if (img_marks[i].start >= id_limit) break;
+                const bool unverified_pin =
+                    (req_img_vis_id_known != nullptr && i < req_img_vis_id_known->size() &&
+                     (*req_img_vis_id_known)[i] == 2u);
+                const bool identity_mismatch =
+                    !donor_vis_id_ok || !req_vis_id_ok ||
+                    (engine->slot_vision_identity[static_cast<size_t>(donor_slot)] != req_vis_id);
+                if (unverified_pin || identity_mismatch) {
+                    id_limit = img_marks[i].start;
+                    break;
+                }
+            }
+        } else if (donor_vis_id_ok) {
+            if (img_marks[0].start < id_limit) id_limit = img_marks[0].start;
+        }
+        if (id_limit < c.cap) {
+            c = ds41::prefix_image::reuse_cap(dm, img_marks, id_limit, cold_chunk, vis_class_matters);
+            if (c.reason == ds41::prefix_image::Cap::kNone) {
+                c.reason = ds41::prefix_image::Cap::kImage;
+            }
+        }
+    }
+    return c;
+}
+
 // Plan a held request again: against the running requests and, since its leader may have parked
 // (finished, or cancelled with DS41_PREFIX_CANCEL_PARK), the parked slots.
 inline ds41::prefix_resume::InflightChoice plan_held_request_locked(const ds41_engine_t* engine, const ActiveReq& r) {
@@ -2247,12 +2353,12 @@ inline ds41::prefix_resume::InflightChoice plan_held_request_locked(const ds41_e
     rq.chunk = engine->max_prefill_chunk;
     rq.disp = prefix_dispatch_thresholds(engine, r.glp_active);
     const bool vis_class_matters = engine->vision_enabled && engine->tp4_runtime.vision_chunk_changes_dispatch_for_glp(r.glp_active);
+    const bool is_spool_req = (r.vis_storage == ds41::vision_tx::VisionStorageKind::kExternalSpool);
     pr::InflightChoice c = pr::choose_live_donor(rq, donors, [&](const pr::LiveDonor& d, int32_t common) {
-        static const ds41::prefix_image::Marks kNoImages;
-        const auto& marks = static_cast<size_t>(d.slot_id) < engine->slot_images.size()
-            ? engine->slot_images[static_cast<size_t>(d.slot_id)] : kNoImages;
-        return ds41::prefix_image::reuse_cap(marks, r.images, common, pr::long_lane_chunk(engine->max_prefill_chunk),
-                                             vis_class_matters).cap;
+        return image_reuse_cap_with_vision_identity_locked(
+            engine, d.slot_id, r.images, r.has_vision, is_spool_req,
+            r.has_vis_identity, r.vis_identity_sha256, nullptr,
+            common, pr::long_lane_chunk(engine->max_prefill_chunk), vis_class_matters).cap;
     });
     if (c.action == pr::InflightAction::kAttach &&
         !donor_history_matches_locked(engine, c.slot_id, r.prompt.data(), c.plan.keep_len)) {
@@ -2509,7 +2615,7 @@ inline void drop_stuck_holds_locked(ds41_engine_t* engine, const std::vector<std
 
 // Did this request see a value that may come from cached KV state? A callback error or dead end of a grammar does not.
 inline bool has_numerical_fault(const ActiveReq& r) noexcept {
-    return r.faulted() && r.fault != ds41::numeric_guard::Fault::kGrammar;
+    return r.faulted() && r.fault != ds41::numeric_guard::Fault::kGrammar && r.vis_prepublish_fault_subcode == 0u;
 }
 // The step after a fault takes the suspect state out of the cache (finish_request_tp4_locked). Before that no
 // request may start from the cache or from a running one: a new one starts cold, a held one waits.
@@ -2938,6 +3044,7 @@ inline bool evict_parked_slot_verified_lockstep_locked(ds41_engine_t* engine, in
     }
     bool local_ok = reset_slot_local_locked(engine, slot_id);
     if (local_ok && engine->use_tp4_runtime && engine->tp4_runtime.is_initialized()) {
+        const ds41::fwd_guard::Scope fwd_guard("clearing a slot", 1);
         if (cudaStreamSynchronize(engine->tp4_runtime.stream()) != cudaSuccess) {
             engine->tp4_runtime.mark_teardown_quarantined();
             local_ok = false;

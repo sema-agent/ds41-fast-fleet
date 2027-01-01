@@ -1261,14 +1261,25 @@ public:
     }
 
     // Fail-closed cross-rank StartupAgreement verification over TCP control channel.
-    // All ranks verify identical ABI, capacity, shard/spec flags, pack/config/engram digests
-    // before admitting any requests (audit P1).
+    // Typed TCP ack: 1u = agreed OK, 0u = generic mismatch, 2u | (rdp::Err << 8) = RDP config error (exit 78).
     bool exchange_and_verify_startup_agreement(
         const ds41::StartupAgreement& local,
-        std::string* err_out
+        std::string* err_out,
+        const ds41_init_cfg_t* rdp_cfg = nullptr,
+        ds41_status_t* rdp_verdict_out = nullptr
     ) {
         if (err_out) err_out->clear();
+        if (rdp_verdict_out) *rdp_verdict_out = DS41_OK;
         if (world_size_ <= 1) {
+            if (rdp_cfg && rdp_verdict_out) {
+                std::string rdp_ranks;
+                const auto rdp_err = ds41::rdp::classify_agreement(&local, 1, &rdp_ranks);
+                if (rdp_err != ds41::rdp::Err::Ok) {
+                    ds41::rdp::report_failure(*rdp_cfg, rdp_err, rdp_ranks);
+                    *rdp_verdict_out = DS41_ERR_CONFIG;
+                    return false;
+                }
+            }
             return ds41::verify_cluster_agreement(&local, 1, err_out);
         }
         if (!connected_ || poisoned_) {
@@ -1281,22 +1292,32 @@ public:
             const auto deadline = now + std::chrono::seconds(kStartupAgreementSec);
             std::array<ds41::StartupAgreement, ds41::kWorldSize> all_agrees{};
             all_agrees[0] = local;
-            bool ok = true;
-            for (int r = 1; ok && r < world_size_; ++r) {
-                ok = recv_startup(rank_, r, worker_ctrl_fds_[static_cast<size_t>(r)], &all_agrees[static_cast<size_t>(r)],
-                                  sizeof(ds41::StartupAgreement), deadline, kWhat);
-                if (!ok && err_out) *err_out = "startup agreement failed: no settings from rank " + std::to_string(r);
+            bool got_all = true;
+            for (int r = 1; got_all && r < world_size_; ++r) {
+                got_all = recv_startup(rank_, r, worker_ctrl_fds_[static_cast<size_t>(r)], &all_agrees[static_cast<size_t>(r)],
+                                       sizeof(ds41::StartupAgreement), deadline, kWhat);
+                if (!got_all && err_out) *err_out = "startup agreement failed: no settings from rank " + std::to_string(r);
             }
-            ok = ok && ds41::verify_cluster_agreement(all_agrees.data(), world_size_, err_out);
+            ds41::rdp::Err rdp_err = ds41::rdp::Err::Ok;
+            std::string rdp_ranks;
+            if (got_all && rdp_cfg && rdp_verdict_out) {
+                rdp_err = ds41::rdp::classify_agreement(all_agrees.data(), world_size_, &rdp_ranks);
+                if (rdp_err != ds41::rdp::Err::Ok) {
+                    ds41::rdp::report_failure(*rdp_cfg, rdp_err, rdp_ranks);
+                    *rdp_verdict_out = DS41_ERR_CONFIG;
+                }
+            }
+            bool ok = got_all && (rdp_err == ds41::rdp::Err::Ok) &&
+                      ds41::verify_cluster_agreement(all_agrees.data(), world_size_, err_out);
             for (int r = 1; ok && r < world_size_; ++r) { // before the first rank hears that all is well
                 ok = !closed_by_peer(worker_ctrl_fds_[static_cast<size_t>(r)]);
                 if (!ok && err_out) *err_out = "startup agreement failed: rank " + std::to_string(r) + " is gone";
             }
-            uint32_t ack = ok ? 1u : 0u;
+            uint32_t ack = ok ? 1u : (rdp_err != ds41::rdp::Err::Ok ? (2u | (static_cast<uint32_t>(rdp_err) << 8)) : 0u);
             const auto send_deadline = std::chrono::steady_clock::now() + std::chrono::seconds(kStartupGreetingSec);
             for (int r = 1; r < world_size_; ++r) {
                 const int fd = worker_ctrl_fds_[static_cast<size_t>(r)];
-                if (send_all_deadline(fd, &ack, sizeof(ack), send_deadline) || ack == 0u) continue;
+                if (send_all_deadline(fd, &ack, sizeof(ack), send_deadline) || ack != 1u) continue;
                 if (err_out) *err_out = "startup agreement failed: could not send the answer to rank " + std::to_string(r);
                 ok = false;
                 ack = 0u; // for the ranks after it; those before it see rank 0 close the connection
@@ -1314,12 +1335,26 @@ public:
             if (err_out) *err_out = "startup agreement failed: no answer from rank 0 (see its log)";
             return false;
         }
+        if ((ack & 0xFFu) == 2u) {
+            const uint32_t code = (ack >> 8) & 0xFFu;
+            const auto rdp_err = (code >= 1u && code <= static_cast<uint32_t>(ds41::rdp::Err::Conflict))
+                ? static_cast<ds41::rdp::Err>(code) : ds41::rdp::Err::BadSwitch;
+            if (rdp_cfg && rdp_verdict_out) {
+                ds41::rdp::report_failure(*rdp_cfg, rdp_err, "-");
+                *rdp_verdict_out = DS41_ERR_CONFIG;
+            }
+            if (err_out) *err_out = "startup agreement failed: RDP config error (exit 78)";
+            return false;
+        }
         if (ack != 1u) {
             if (err_out) *err_out = "startup agreement failed: rank 0 detected cross-rank config mismatch (see rank 0 log)";
             return false;
         }
         return true;
     }
+    // For 10d_rank_status.cuh: the control connection to `peer`, and whether the mesh was given up (any thread).
+    int ctrl_fd(int peer) const noexcept { return rank_ == 0 ? worker_ctrl_fds_[static_cast<size_t>(peer)] : rank0_ctrl_fd_; }
+    bool given_up() const noexcept { return poisoned_.load(std::memory_order_acquire); }
     bool enable_link_guard() const noexcept {
         if (!link_guard_) return false;
         for (int r = 0; r < world_size_; ++r) {
@@ -3607,9 +3642,11 @@ public:
                                      /*force_tcp=*/false, /*deadline=*/nullptr, /*allow_burst=*/true);
     }
 
-    // v0.7 Native Vision: broadcast VL chunk embeddings [num_rows, 5120] BF16 + positions to workers
-    // over FIFO-ordered TCP ctrl right before CMD_FORWARD (never called on text-only requests!).
-    bool broadcast_vision_chunk(
+    size_t tx_vis_tcp_buf_capacity() const noexcept { return tx_vis_tcp_buf_.capacity(); }
+
+    // Pre-serializes a TCP CMD_VISION_CHUNK with an inline CMD_CTRL_TCP_SYNC header slot so
+    // commit_prepared_vision_chunk_tcp() performs zero allocations and zero payload copies.
+    bool prepare_vision_chunk_tcp(
         const uint32_t* positions,
         const void* h_embeds_bf16,
         uint32_t num_rows,
@@ -3618,22 +3655,84 @@ public:
         if (!is_active() || rank_ != 0) return true;
         if (num_rows == 0u) return true;
         if (!positions || !h_embeds_bf16 || vision_chunk_seq == 0u) return false;
-        if (pending_trunc_.has_pending() && !flush_pending_truncate()) return false;
         StepCmdHeader hdr{kCtrlMagic, CMD_VISION_CHUNK, num_rows, vision_chunk_seq, 0u};
         const size_t pos_bytes = static_cast<size_t>(num_rows) * sizeof(uint32_t);
         const size_t emb_bytes = static_cast<size_t>(num_rows) * static_cast<size_t>(ds41::kHiddenSize) * sizeof(uint16_t);
-        tx_cmd_buf_.resize(sizeof(hdr) + pos_bytes + emb_bytes);
-        uint8_t* p = tx_cmd_buf_.data();
+        tx_vis_tcp_buf_.resize(2u * sizeof(StepCmdHeader) + pos_bytes + emb_bytes);
+        uint8_t* p = tx_vis_tcp_buf_.data() + sizeof(StepCmdHeader);
         std::memcpy(p, &hdr, sizeof(hdr));
         p += sizeof(hdr);
         std::memcpy(p, positions, pos_bytes);
         p += pos_bytes;
         std::memcpy(p, h_embeds_bf16, emb_bytes);
-        // Bound serialized 3-rank legacy TCP vision fanout to the shared transaction budget
-        // (180s = 3 * 60s per-rank payload budget) so workers and rank 0 agree on the bound.
+        return true;
+    }
+
+    bool commit_prepared_vision_chunk_tcp() {
+        if (!is_active() || rank_ != 0) return true;
+        if (tx_vis_tcp_buf_.size() <= 2u * sizeof(StepCmdHeader)) return false;
+        if (pending_trunc_.has_pending() && !flush_pending_truncate()) return false;
+        if (poisoned_) return false;
+        ++ctrl_broadcast_epoch_;
+        if (prof_active_.load(std::memory_order_relaxed) && prof_) {
+            prof_->ctrl_bcast_calls++;
+        }
+        const ds41::ctrl::RdmaCtrlState rdma_state = rdma_ctrl_state();
+        if (rdma_state == ds41::ctrl::RdmaCtrlState::NegotiatedButFailed) {
+            abort_after_rdma_ctrl_fault("before a command");
+            return false;
+        }
+        const size_t cmd_len = tx_vis_tcp_buf_.size() - sizeof(StepCmdHeader);
+        const uint8_t* cmd_ptr = tx_vis_tcp_buf_.data() + sizeof(StepCmdHeader);
+        const ds41::ctrl::CtrlSendPlan plan = ds41::ctrl::plan_ctrl_send(
+            rdma_state, cmd_len, unacked_rdma_ctrl_, /*force_tcp=*/true, rdma_ctrl_max_payload());
+        if (plan.fail_closed) {
+            abort_after_rdma_ctrl_fault("before a command");
+            return false;
+        }
+        const uint8_t* send_ptr = cmd_ptr;
+        size_t send_len = cmd_len;
+        if (plan.prepend_tcp_sync) {
+            StepCmdHeader shdr{kCtrlMagic, CMD_CTRL_TCP_SYNC, rdma_tx_seq_, 0u, 0u};
+            std::memcpy(tx_vis_tcp_buf_.data(), &shdr, sizeof(shdr));
+            send_ptr = tx_vis_tcp_buf_.data();
+            send_len = tx_vis_tcp_buf_.size();
+        }
         const auto tx_dl = std::chrono::steady_clock::now() +
             std::chrono::milliseconds(ds41::vision_roce::kVisionLegacyStagedForwardDeadlineMs);
-        return broadcast_ctrl_packet(tx_cmd_buf_.data(), tx_cmd_buf_.size(), /*force_tcp=*/true, &tx_dl);
+        for (int r = 1; r < world_size_; ++r) {
+            int fd = worker_ctrl_fds_[static_cast<size_t>(r)];
+            const bool sent = (fd >= 0) && send_all_deadline(fd, send_ptr, send_len, tx_dl);
+            if (!sent) {
+                log_ctrl_send_failure(cmd_ptr, cmd_len, r, "TCP");
+                poison_and_abort_ctrl();
+                return false;
+            }
+        }
+        switch (rdma_ctrl_state()) {
+            case ds41::ctrl::RdmaCtrlState::DisabledByConfig:
+                break;
+            case ds41::ctrl::RdmaCtrlState::ActiveHealthy:
+                tcp_barrier_needed_ = true;
+                break;
+            case ds41::ctrl::RdmaCtrlState::NegotiatedButFailed:
+                abort_after_rdma_ctrl_fault("during a TCP command");
+                return false;
+        }
+        return true;
+    }
+
+    // v0.7 Native Vision: broadcast VL chunk embeddings [num_rows, 5120] BF16 + positions to workers
+    // over FIFO-ordered TCP ctrl right before CMD_FORWARD (never called on text-only requests!).
+    bool broadcast_vision_chunk(
+        const uint32_t* positions,
+        const void* h_embeds_bf16,
+        uint32_t num_rows,
+        uint32_t vision_chunk_seq
+    ) {
+        if (!prepare_vision_chunk_tcp(positions, h_embeds_bf16, num_rows, vision_chunk_seq)) return false;
+        if (!is_active() || rank_ != 0 || num_rows == 0u) return true;
+        return commit_prepared_vision_chunk_tcp();
     }
 
     // DS41_VISION_TP: broadcast BF16 patches [L, 588] over TCP ctrl to launch lockstep 4-rank TP4 encode.
@@ -11604,6 +11703,7 @@ private:
 
     HostWorkerPool ar_pool_{8};
     std::vector<uint8_t> tx_cmd_buf_;
+    std::vector<uint8_t> tx_vis_tcp_buf_;
     std::vector<uint32_t> worker_vis_positions_;
     std::vector<uint16_t> worker_vis_embeds_bf16_;
     bool worker_vis_roce_mode_ = false;

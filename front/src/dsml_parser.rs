@@ -639,6 +639,10 @@ impl StreamingDsmlSseState {
         matches!(self.phase, DsmlStreamPhase::Thinking)
     }
 
+    pub fn in_tool_call(&self) -> bool {
+        !matches!(self.phase, DsmlStreamPhase::Thinking | DsmlStreamPhase::Prose)
+    }
+
     pub fn completed_tool_calls(&self) -> usize {
         if self.parse_tools { self.completed_tool_calls } else { 0 }
     }

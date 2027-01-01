@@ -18,7 +18,11 @@ extern "C" {
 // prefix, and more of them there give DS41_ERR_IMAGE_DATA. New in ds41_submit_opts_t: vision_host_mib, in bytes that had to be 0.
 // 6: ds41_engine_set_request_grammar_v2, for hooks that begin later or end earlier (a budget for the thinking). A number of its
 // own, because there is a library with 5 without this function.
-#define DS41_ABI_VERSION 6u
+// 7 (ds41-fast-fleet on v0.22.1): preserves all v0.22.1 ABI v6 symbols (incl. set_request_grammar_v2 & DS41_CAP_VISION_DP_AUTO)
+// and adds runtime zero-restart RDP (DS41_CAP_RDP), 16 GiB SSD DiskImageSpool + external vision spool (DS41_CAP_IMG_SPOOL,
+// 104 B ds41_image_ref_t, 24 B ds41_submit_opts_t), host-credit SHM (DS41_CAP_HOST_CREDIT_SHM), and ds41_prod_abi.h telemetry.
+#define DS41_ABI_VERSION 7u
+#define DS41_SUBMIT_OPTS_ABI_VERSION DS41_ABI_VERSION
 
 // Capability bits negotiated at startup
 #define DS41_CAP_LOSSLESS_0ULP     (1ULL << 0)
@@ -37,6 +41,29 @@ extern "C" {
 #define DS41_CAP_TOKEN_FILTER      (1ULL << 13) // top_p < 1, top_k > 0 and min_p > 0 also at temperature > 0
 #define DS41_CAP_VISION_DP_AUTO    (1ULL << 14) // idle-cluster multi-image Vision DP coexists with DS41_CAP_VISION_ASYNC
 
+// Fleet production capabilities (ds41-fast-fleet ABI v7; bits 15..17, zero collision with upstream v0.22.1 0..14)
+// RDP (--rdp): refusal-ablation direction file via DS41_RDP ("file=<path>[,parts=attn|attn+ffn][,audit=1]").
+// Under RDP a request with flags 0 or DS41_REQ_FLAG_GLP_DISABLE runs stock; DS41_REQ_FLAG_GLP_ENABLE applies it.
+#define DS41_CAP_RDP               (1ULL << 15)
+#define DS41_CAP_IMG_SPOOL         (1ULL << 16) // 16 GiB SSD DiskImageSpool + per-chunk streaming (128 imgs / 131,072 rows)
+#define DS41_CAP_HOST_CREDIT_SHM   (1ULL << 17) // /dev/shm/dsgb10-mem-credit.shm aggregate leases
+#define DS41_EX_CONFIG 78
+#define DS41_GLP_HOOK_RDP_ATTN     3u
+#define DS41_GLP_HOOK_RDP_ATTN_FFN 4u
+
+// Vision startup / active mode values for ds41_init_cfg_t::enable_vision & ds41_engine_info_t::vision_active
+#define DS41_VISION_MODE_OFF            0u
+#define DS41_VISION_MODE_NATIVE         1u // Native ViT encoder + vision injection/broadcast
+#define DS41_VISION_MODE_EXTERNAL_SPOOL 2u // External DiskImageSpool injection/broadcast only (no native ViT workspace)
+
+// Per-request fault subcodes carried in ds41_step_token_t::reserved when finish_reason == 4.
+#define DS41_FAULT_NUMERIC_NAN       1u // NaN/Inf numerical fault
+#define DS41_FAULT_UNCERTIFIED       2u // Uncertified sample
+#define DS41_FAULT_GRAMMAR           3u // Grammar callback/mask failure
+#define DS41_FAULT_VIS_SPOOL_CORRUPT 4u // Pre-publish spool file missing or SHA-256 mismatch (retriable 503)
+#define DS41_FAULT_VIS_IO_TIMEOUT    5u // Pre-publish spool read timeout (retriable 503)
+#define DS41_FAULT_VIS_OOM           6u // Pre-publish vision staging/slab OOM (retriable 503)
+
 // Weightless GLP hook points reported in ds41_engine_info_t::glp_hook_point
 #define DS41_GLP_HOOK_NONE                0u
 #define DS41_GLP_HOOK_POST_LAYER_RESIDUAL 1u
@@ -52,7 +79,8 @@ typedef enum ds41_status_t {
     DS41_ERR_INTERNAL        = -6,
     DS41_ERR_IMAGE_DATA      = -7,  // ds41_engine_submit_images: see ds41_image_ref_t::result
     DS41_ERR_NUMERICAL_FAULT = -8,  // ds41_engine_prompt_logprobs: rank-agreed numerical fault (engine stays healthy)
-    DS41_ERR_CANCELLED       = -9   // ds41_engine_prompt_logprobs_cancellable: caller cancelled cooperatively
+    DS41_ERR_CANCELLED       = -9,  // ds41_engine_prompt_logprobs_cancellable: caller cancelled cooperatively
+    DS41_ERR_CONFIG          = -10  // ds41_engine_create: RDP / cluster config error (ds41-serve exits 78)
 } ds41_status_t;
 
 typedef struct ds41_engine_t ds41_engine_t;
@@ -182,7 +210,23 @@ typedef struct ds41_metrics_t {
 // Engine lifecycle
 ds41_status_t ds41_engine_create(const ds41_init_cfg_t* cfg, ds41_engine_t** out_engine);
 void          ds41_engine_destroy(ds41_engine_t* engine);
+// Optional symbol. Zero denotes the stock 0-ULP arithmetic namespace.
+uint64_t      ds41_engine_math_prov_sig(const ds41_engine_t* engine);
 ds41_status_t ds41_engine_info(const ds41_engine_t* engine, ds41_engine_info_t* out_info);
+
+// Optional symbol (resolve with dlsym): runtime RDP status & audit counters.
+typedef struct ds41_rdp_info_t {
+    uint32_t rdp_on, n_allow;
+    float    allow[6];
+    uint8_t  digest8[8];
+    uint32_t parts_mask, n_attn, n_ffn, audit;
+    uint8_t  file_sha8[8];
+    uint64_t audit_checked, audit_errors;
+} ds41_rdp_info_t;
+#ifdef __cplusplus
+static_assert(sizeof(ds41_rdp_info_t) == 80 && offsetof(ds41_rdp_info_t, audit_checked) == 64);
+#endif
+int ds41_engine_rdp_info(const ds41_engine_t* engine, ds41_rdp_info_t* out);
 
 // Vision image input descriptor for ds41_engine_submit_vl() (v0.7 native 1214 VL).
 // `patches_f32` holds [n_vit_h * n_vit_w * 588] normalized [-1, 1] RGB patches (3x14x14).
@@ -205,16 +249,23 @@ typedef struct ds41_image_input_t {
 #define DS41_REQ_FLAG_GLP_ENABLE   (1u << 1) // Force GLP ON for this request (requires engine glp_enabled == 1)
 #define DS41_REQ_FLAG_KNOWN_MASK   (DS41_REQ_FLAG_GLP_DISABLE | DS41_REQ_FLAG_GLP_ENABLE)
 
+// Per-request vision storage selector for ds41_submit_opts_t::vision_mode (ABI v7).
+#define DS41_REQ_VISION_DEFAULT    0u // Text-only (num_images==0) or native device-slab vision
+#define DS41_REQ_VISION_SPOOL      1u // External DiskImageSpool (128 imgs / 131,072 rows, 0 GPU slab)
+
 // Optional extended submission flags for ds41_engine_submit_ex() (zero-initialized = default).
 // `cache_salt_hash` is an exact caller-supplied 64-bit prefix-cache namespace identifier
 // (0 = engine default namespace; non-zero = compared directly alongside the engine's GLP namespace).
 // Callers needing strict string-equality isolation (such as ds41-serve) assign unique monotonic IDs.
 typedef struct ds41_submit_opts_t {
-    uint64_t cache_salt_hash;     // 0 = engine default namespace; non-zero = isolated prefix-cache namespace ID
-    uint8_t  ignore_eos;          // 1 = do not stop on kEosTokenId; generate until max_tokens
-    uint8_t  flags;               // DS41_REQ_FLAG_* bitmask (0 = legacy engine default)
-    uint16_t vision_host_mib;     // MiB of pixels that the caller brings for one request at most, up to 1024. 0 = 256
-    float    min_p;               // 0 = off, up to 1. Above 0 only with DS41_CAP_TOKEN_FILTER
+    uint64_t cache_salt_hash;     // offset  0 (8 B) - 0 = engine default namespace; non-zero = isolated prefix-cache namespace ID
+    uint8_t  ignore_eos;          // offset  8 (1 B) - 1 = do not stop on kEosTokenId; generate until max_tokens
+    uint8_t  flags;               // offset  9 (1 B) - DS41_REQ_FLAG_* bitmask (0 = legacy engine default)
+    uint8_t  vision_mode;         // offset 10 (1 B) - DS41_REQ_VISION_DEFAULT (0) or DS41_REQ_VISION_SPOOL (1)
+    uint8_t  reserved;            // offset 11 (1 B) - must be 0
+    float    min_p;               // offset 12 (4 B) - 0 = off, up to 1. Above 0 only with DS41_CAP_TOKEN_FILTER
+    uint16_t vision_host_mib;     // offset 16 (2 B) - MiB of pixels that the caller brings for one request at most, up to 1024. 0 = 256
+    uint8_t  reserved2[6];        // offset 18 (6 B) - must be 0
 } ds41_submit_opts_t;
 
 // Request admission & execution (rank-invariant lockstep)
@@ -304,7 +355,10 @@ ds41_status_t ds41_engine_submit_vl(
 #define DS41_IMAGE_CACHED  2u  // features_bf16 used
 #define DS41_IMAGE_ENCODED 3u  // ViT ran (features_out filled if given)
 #define DS41_IMAGE_NEEDED  4u  // patches_f32 or features_bf16 required
+#define DS41_IMAGE_SPOOLED 5u  // backed by pinned DiskImageSpool file (streamed per chunk during prefill)
 #define DS41_IMAGE_FLAG_VERIFY 1u // both given: also run the ViT and compare the bytes (diagnostic)
+#define DS41_IMAGE_FLAG_SPOOL  (1u << 1) // image features are stored in pinned DiskImageSpool
+#define DS41_IMAGE_FLAG_KNOWN_MASK (DS41_IMAGE_FLAG_VERIFY | DS41_IMAGE_FLAG_SPOOL)
 typedef struct ds41_image_ref_t {
     const float*    patches_f32;
     const uint16_t* features_bf16;
@@ -316,8 +370,10 @@ typedef struct ds41_image_ref_t {
     uint32_t        n_llm_w;
     uint32_t        span_start;
     uint32_t        span_len;
-    uint32_t        flags;        // DS41_IMAGE_FLAG_*
-    uint32_t        result;       // out: DS41_IMAGE_*, 0 if the submit failed earlier
+    uint32_t        flags;              // DS41_IMAGE_FLAG_*
+    uint32_t        result;             // out: DS41_IMAGE_*, 0 if the submit failed earlier
+    uint64_t        spool_batch_handle; // ABI v7: pinned DiskImageSpool batch handle (0 when unused)
+    uint64_t        spool_file_gen;     // ABI v7: exact spool file generation for source_id (0 when unused)
 } ds41_image_ref_t;
 ds41_status_t ds41_engine_submit_images(
     ds41_engine_t* engine,
@@ -386,6 +442,78 @@ ds41_status_t ds41_engine_vision_poll(
 ds41_status_t ds41_engine_vision_cancel(ds41_engine_t* engine, uint64_t job);
 
 ds41_status_t ds41_engine_cancel(ds41_engine_t* engine, uint64_t request_id);
+// Lock-free async cancel hook (callable from HTTP/admin threads while step() runs).
+ds41_status_t ds41_engine_cancel_async(ds41_engine_t* engine, uint64_t request_id);
+
+// DiskImageSpool (ABI v7, DS41_CAP_IMG_SPOOL): 16 GiB SSD external-vision feature spool
+// supporting up to 128 images / 131,072 rows per request with zero GPU staging slab.
+#define DS41_SPOOL_KEY_NONE            0u
+#define DS41_SPOOL_KEY_HIT_PINNED      1u
+#define DS41_SPOOL_KEY_WRITER_OWNED    2u
+#define DS41_SPOOL_KEY_WAITER_INFLIGHT 3u
+
+typedef struct ds41_spool_key_req_t {
+    uint8_t  spool_key[32];
+    uint32_t rows;
+    uint32_t reserved;
+} ds41_spool_key_req_t;
+
+typedef struct ds41_spool_key_res_t {
+    uint32_t state;      // DS41_SPOOL_KEY_*
+    uint32_t reserved;
+    uint64_t file_gen;
+} ds41_spool_key_res_t;
+
+typedef struct ds41_spool_stats_t {
+    uint64_t cap_bytes;
+    uint64_t committed_bytes;
+    uint64_t pinned_bytes;
+    uint64_t evictable_bytes;
+    uint64_t temp_bytes;
+    uint64_t reserved_bytes;
+    uint64_t hits_total;
+    uint64_t misses_total;
+    uint64_t evictions_total;
+    uint64_t corrupt_drops_total;
+    uint64_t enospc_total;
+} ds41_spool_stats_t;
+
+ds41_status_t ds41_engine_spool_acquire_batch(
+    ds41_engine_t*              engine,
+    const ds41_spool_key_req_t* reqs,
+    size_t                      n,
+    uint32_t                    timeout_ms,
+    ds41_cancel_check_fn        should_cancel,
+    void*                       cancel_user,
+    uint64_t*                   out_batch_handle,
+    ds41_spool_key_res_t*       out_res
+);
+ds41_status_t ds41_engine_spool_commit_key(
+    ds41_engine_t*  engine,
+    uint64_t        batch_handle,
+    const uint8_t   spool_key[32],
+    const uint8_t   vision_identity_sha256[32],
+    uint32_t        rows,
+    const uint16_t* bf16_rows,
+    uint64_t*       out_file_gen
+);
+ds41_status_t ds41_engine_spool_abort_key(
+    ds41_engine_t* engine,
+    uint64_t       batch_handle,
+    const uint8_t  spool_key[32]
+);
+ds41_status_t ds41_engine_spool_wait_inflight(
+    ds41_engine_t*        engine,
+    uint64_t              batch_handle,
+    uint32_t              timeout_ms,
+    ds41_cancel_check_fn  should_cancel,
+    void*                 cancel_user,
+    ds41_spool_key_res_t* inout_res,
+    size_t                n
+);
+void          ds41_engine_spool_release_batch(ds41_engine_t* engine, uint64_t batch_handle);
+ds41_status_t ds41_engine_spool_stats(const ds41_engine_t* engine, ds41_spool_stats_t* out);
+
 // Terminal abort cleanup: quiesces CUDA work, clears pending vision injection descriptors,
 // and immediately frees all active request slabs without requiring another distributed forward.
 ds41_status_t ds41_engine_abort_all(ds41_engine_t* engine);
@@ -551,19 +679,32 @@ ds41_status_t ds41_engine_set_request_grammar_v2(
     int32_t                     last_token
 );
 
+#include "ds41_prod_abi.h"
+
 #ifdef __cplusplus
 static_assert(sizeof(ds41_prefix_info_t) == 16, "ds41_prefix_info_t size");
-static_assert(sizeof(ds41_image_ref_t) == 88, "ds41_image_ref_t size");
+static_assert(sizeof(ds41_step_token_t) == 16, "ds41_step_token_t size");
+static_assert(sizeof(ds41_image_ref_t) == 104, "ds41_image_ref_t ABI v7 size");
+static_assert(alignof(ds41_image_ref_t) == 8, "ds41_image_ref_t ABI v7 align");
+static_assert(offsetof(ds41_image_ref_t, spool_batch_handle) == 88, "spool_batch_handle offset");
+static_assert(offsetof(ds41_image_ref_t, spool_file_gen) == 96, "spool_file_gen offset");
+static_assert(sizeof(ds41_spool_key_req_t) == 40, "ds41_spool_key_req_t size");
+static_assert(sizeof(ds41_spool_key_res_t) == 16, "ds41_spool_key_res_t size");
+static_assert(offsetof(ds41_spool_key_res_t, file_gen) == 8, "spool_key_res file_gen offset");
+static_assert(sizeof(ds41_spool_stats_t) == 88, "ds41_spool_stats_t size");
 static_assert(sizeof(ds41_vision_job_req_t) == 56, "ds41_vision_job_req_t size");
 static_assert(sizeof(ds41_vision_job_status_t) == 32, "ds41_vision_job_status_t size");
 static_assert(sizeof(ds41_prefix_stats_t) == 112, "ds41_prefix_stats_t size");
-static_assert(sizeof(ds41_submit_opts_t) == 16, "ds41_submit_opts_t size");
+static_assert(sizeof(ds41_submit_opts_t) == 24, "ds41_submit_opts_t ABI v7 size");
 static_assert(alignof(ds41_submit_opts_t) == 8, "ds41_submit_opts_t alignment");
 static_assert(offsetof(ds41_submit_opts_t, cache_salt_hash) == 0, "submit_opts cache_salt_hash offset");
 static_assert(offsetof(ds41_submit_opts_t, ignore_eos) == 8, "submit_opts ignore_eos offset");
 static_assert(offsetof(ds41_submit_opts_t, flags) == 9, "submit_opts flags offset");
-static_assert(offsetof(ds41_submit_opts_t, vision_host_mib) == 10, "submit_opts vision_host_mib offset");
+static_assert(offsetof(ds41_submit_opts_t, vision_mode) == 10, "submit_opts vision_mode offset");
+static_assert(offsetof(ds41_submit_opts_t, reserved) == 11, "submit_opts reserved offset");
 static_assert(offsetof(ds41_submit_opts_t, min_p) == 12, "submit_opts min_p offset");
+static_assert(offsetof(ds41_submit_opts_t, vision_host_mib) == 16, "submit_opts vision_host_mib offset");
+static_assert(offsetof(ds41_submit_opts_t, reserved2) == 18, "submit_opts reserved2 offset");
 static_assert(sizeof(ds41_grammar_hooks_t) == 32, "ds41_grammar_hooks_t size");
 static_assert(sizeof(ds41_tokenizer_t) == 24, "ds41_tokenizer_t size");
 #endif

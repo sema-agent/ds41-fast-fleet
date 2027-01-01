@@ -5558,7 +5558,31 @@ void Ds41Tp4Runtime::destroy() {
     owns_resources_ = false;
 }
 
+bool Ds41Tp4Runtime::runtime_ready(std::string* err) const {
+    if (teardown_quarantined() || kv_pool_.gpu_sync_lost() || async_ckpt_faulted_) {
+        if (err) *err = "Runtime quarantined after lost GPU fence or checkpoint failure";
+        return false;
+    }
+    if (!initialized_ || !weights_) {
+        if (err) *err = "Runtime not initialized";
+        return false;
+    }
+    return true;
+}
+
 void Ds41Tp4Runtime::clear_glp() noexcept {
+    if (!runtime_ready(nullptr)) return;
+    if (d_rdp_audit_rec_) {
+        rdp_audit_summary();
+        (void)cudaFree(d_rdp_audit_rec_);
+    }
+    if (d_rdp_audit_epoch_) (void)cudaFree(d_rdp_audit_epoch_);
+    d_rdp_audit_rec_ = d_rdp_audit_epoch_ = nullptr;
+    rdp_epoch_ = 0;
+    rdp_phases_ = 0;
+    rdp_checked_ = 0;
+    rdp_errors_ = 0;
+    for (auto& layer : rdp_hooks_) for (auto& h : layer) h = {};
     if (d_glp_dirs_) {
         (void)cudaFree(d_glp_dirs_);
         d_glp_dirs_ = nullptr;
@@ -5575,7 +5599,161 @@ void Ds41Tp4Runtime::clear_glp() noexcept {
     invalidate_decode_graphs();
 }
 
+bool Ds41Tp4Runtime::set_rdp(const ds41::rdp::File& f, float lambda, uint64_t ns, bool audit, std::string* err) {
+    if (!runtime_ready(err)) return false;
+    static_assert(kHiddenSize == ds41::rdp::kDim && kNumLayers == ds41::rdp::kLayers);
+    auto invalid = [&](const char* reason) {
+        if (err) *err = reason;
+        return false;
+    };
+    if (f.err != ds41::rdp::Err::Ok || !ns || lambda != 1.f || f.bases.empty() ||
+        f.bases.size() > 256 || f.hooks.empty() || f.hooks.size() > 2 * kNumLayers ||
+        (f.parts != 2 && f.parts != 4 && f.parts != 6))
+        return invalid("Invalid RDP configuration");
+
+    std::array<uint8_t, kNumLayers> mask{};
+    int n_attn = 0;
+    for (const auto& h : f.hooks) {
+        if (h.layer >= kNumLayers || h.part < 1 || h.part > 2 || !(f.parts & (1u << h.part)) ||
+            h.basis >= f.bases.size() || !std::isfinite(h.s) || h.s == 0.f ||
+            (mask[h.layer] & (1u << (h.part - 1))))
+            return invalid("Invalid or duplicate RDP hook");
+        mask[h.layer] |= 1u << (h.part - 1);
+        n_attn += h.part == 1;
+    }
+    if (n_attn != f.n_attn || int(f.hooks.size()) - n_attn != f.n_ffn)
+        return invalid("Invalid RDP hook counts");
+
+    std::vector<size_t> offsets;
+    std::vector<float> table;
+    for (const auto& b : f.bases) {
+        if (b.k < 1 || b.k > ds41::rdp::kMaxK || b.q.size() != size_t(b.k) * kHiddenSize ||
+            !std::all_of(b.q.begin(), b.q.end(), [](float x) { return std::isfinite(x); }))
+            return invalid("Invalid RDP basis");
+        offsets.push_back(table.size());
+        table.insert(table.end(), b.q.begin(), b.q.end());
+    }
+
+    struct StagedRdp {
+        const Ds41Tp4Runtime& rt;
+        float* dirs = nullptr;
+        uint32_t* records = nullptr;
+        uint32_t* epoch = nullptr;
+        ~StagedRdp() {
+            if (rt.teardown_quarantined()) return;
+            if (epoch) (void)cudaFree(epoch);
+            if (records) (void)cudaFree(records);
+            if (dirs) (void)cudaFree(dirs);
+        }
+    } staged{*this};
+    const size_t bytes = table.size() * sizeof(float);
+    const size_t rec_bytes = size_t(cfg_.max_batch_tokens) * 4 * sizeof(uint32_t);
+    if (!check_cuda(cudaMalloc(&staged.dirs, bytes), "RDP bases", err) ||
+        !check_cuda(cudaMemcpy(staged.dirs, table.data(), bytes, cudaMemcpyHostToDevice), "RDP upload", err) ||
+        (audit && (!check_cuda(cudaMalloc(&staged.records, rec_bytes), "RDP records", err) ||
+                   !check_cuda(cudaMalloc(&staged.epoch, sizeof(uint32_t)), "RDP epoch", err) ||
+                   !check_cuda(cudaMemsetAsync(staged.records, 0, rec_bytes, stream_), "RDP clear", err))))
+        return false;
+    const auto sync = cudaStreamSynchronize(stream_);
+    if (sync != cudaSuccess) {
+        mark_teardown_quarantined();
+        return check_cuda(sync, "RDP staging sync", err);
+    }
+
+    clear_glp();
+    std::swap(d_glp_dirs_, staged.dirs);
+    std::swap(d_rdp_audit_rec_, staged.records);
+    std::swap(d_rdp_audit_epoch_, staged.epoch);
+    glp_layer_mask_ = mask;
+    glp_device_bytes_ = bytes + (audit ? rec_bytes + sizeof(uint32_t) : 0);
+    for (const auto& h : f.hooks) {
+        rdp_hooks_[h.layer][h.part - 1] = {d_glp_dirs_ + offsets[h.basis], f.bases[h.basis].k, lambda * h.s};
+    }
+    glp_hook_point_ = (f.parts & 4) ? ds41::GlpHookPoint::RdpAttnFfn : ds41::GlpHookPoint::RdpAttn;
+    glp_cache_namespace_id_ = ns;
+    glp_steered_count_ = int(f.hooks.size());
+    glp_alpha_ = 1.f;
+    glp_enabled_ = true;
+    return true;
+}
+
+void Ds41Tp4Runtime::rdp_audit_summary() const noexcept {
+    std::fprintf(stderr, "rdp audit summary: checked %llu errors %llu\n",
+                 static_cast<unsigned long long>(rdp_checked_.load()),
+                 static_cast<unsigned long long>(rdp_errors_.load()));
+}
+
+bool Ds41Tp4Runtime::rdp_audit_begin(int first, int end, std::initializer_list<RdpRows> ranges,
+                                     std::string* err) {
+    if (!d_rdp_audit_rec_) return true;
+    if (!d_rdp_audit_epoch_ || first < 0 || end > kNumLayers || first >= end) {
+        if (err) *err = "Invalid RDP audit phase";
+        return false;
+    }
+    for (auto span : ranges) {
+        if (!ds41::rdp::valid_audit_span(span.first, span.count, cfg_.max_batch_tokens)) {
+            if (err) *err = "RDP phase exceeds record capacity";
+            return false;
+        }
+    }
+    rdp_first_ffn_only_ = false;
+    rdp_first_ = first;
+    rdp_end_ = end;
+    if (++rdp_epoch_ == 0) {
+        ++rdp_epoch_;
+        if (!check_cuda(cudaMemsetAsync(d_rdp_audit_rec_, 0, size_t(cfg_.max_batch_tokens) * 16, stream_),
+                        "RDP epoch wrap", err)) return false;
+    }
+    return check_cuda(cudaMemcpyAsync(d_rdp_audit_epoch_, &rdp_epoch_, sizeof(rdp_epoch_),
+                                      cudaMemcpyHostToDevice, stream_), "RDP phase", err);
+}
+
+bool Ds41Tp4Runtime::rdp_audit_end(const char* phase, std::initializer_list<RdpRows> ranges,
+                                   bool steered, std::string* err) {
+    if (!d_rdp_audit_rec_) return true;
+    uint32_t want[3];
+    ds41::rdp::audit_want(rdp_first_, rdp_end_, [this](int l, int p) {
+        return rdp_hooks_[l][p - 1].q != nullptr;
+    }, want);
+    int extent = 0;
+    for (auto span : ranges) {
+        if (!ds41::rdp::valid_audit_span(span.first, span.count, cfg_.max_batch_tokens)) {
+            if (err) *err = "RDP phase exceeds record capacity";
+            return false;
+        }
+        extent = std::max(extent, span.first + span.count);
+    }
+    std::vector<uint32_t> records(size_t(extent) * 4);
+    if (extent && !check_cuda(cudaMemcpyAsync(records.data(), d_rdp_audit_rec_, records.size() * sizeof(uint32_t),
+                    cudaMemcpyDeviceToHost, stream_), "RDP records D2H", err)) return false;
+    if (!check_cuda(cudaStreamSynchronize(stream_), "RDP audit sync", err)) return false;
+    std::vector<float> lam(extent, steered ? 1.f : 0.f);
+    uint64_t checked = 0;
+    int bad = 0;
+    for (auto span : ranges) {
+        if (!span.count) continue;
+        auto compare = [&](int first, int n) {
+            bad += ds41::rdp::audit_compare(records.data() + size_t(first) * ds41::rdp::kAuditStride, n, rdp_epoch_, want,
+                lam.data(), &checked, [&](int r, int w, uint32_t got, uint32_t expected) {
+                    std::fprintf(stderr, "rdp audit: phase=%s L=[%d,%d) row=%d word=%d got=%08x want=%08x\n",
+                                 phase, rdp_first_, rdp_end_, first + r, w, got, expected);
+                }, 3 - bad);
+        };
+        if (rdp_first_ffn_only_) {
+            compare(0, 1);
+            const int bit = 2 * rdp_first_ + 1;
+            want[bit >> 5] &= ~(1u << (bit & 31));
+            compare(1, span.count - 1);
+        } else compare(span.first, span.count);
+    }
+    rdp_checked_ += checked;
+    rdp_errors_ += bad;
+    if (++rdp_phases_ % 4096 == 0) rdp_audit_summary();
+    return true;
+}
+
 bool Ds41Tp4Runtime::set_glp(const ds41::GlpFile& glp, std::string* err_out) {
+    if (!runtime_ready(err_out)) return false;
     clear_glp();
     if (!glp.enabled) {
         return true;

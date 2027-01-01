@@ -62,7 +62,7 @@ void test_policy_and_headroom() {
     assert(ds41::tp::tp_feature_policy(2).prefix_kept_end);
     assert(ds41::tp::tp_feature_policy(1).prefix_kept_end);
     assert(ds41::tp::num_features_off(ds41::tp::tp_feature_policy(4)) == 0);
-    assert(ds41::tp::num_features_off(ds41::tp::tp_feature_policy(2)) == 6);
+    assert(ds41::tp::num_features_off(ds41::tp::tp_feature_policy(2)) == 7);
 
     // Exact bounded memory accounting (TP3/TP4: 16 x 20 MiB + 5 MiB gather = 325 MiB;
     // TP2: 8 x 20 MiB + 5 MiB gather = 165 MiB; TP1: 6 x 40 MiB + 0 gather = 240 MiB).

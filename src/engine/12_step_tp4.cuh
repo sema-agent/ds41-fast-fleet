@@ -193,6 +193,11 @@ ds41_status_t finish_request_tp4_locked(ds41_engine_t* engine, uint64_t id) {
         }
     }
     if (it->second.inflight_hold.active()) note_prefix_outcome_locked(engine, it->second); // cancelled while held
+    it->second.release_vis_spool_pins(face2_bridge::img_spool(engine));
+    it->second.vis_embeds.reset();
+    it->second.vis_positions.clear();
+    it->second.vis_peak_chunk_rows = 0u;
+    face2_bridge::async_cancel(engine)->unregister_active(id);
     engine->step_committed_mutation = true; // from here a failure leaves a suspect donor behind that nobody would evict
     engine->reqs.erase(it);
     for (const int32_t donor : {suspect_donor, suspect_live_donor}) {
@@ -753,11 +758,26 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
                         (void)eng->tp4_runtime.cancel_pending_async_checkpoint(-1);
                     }
                 }
-                if (eng->slice.has_vision_roce_tx) {
-                    eng->cluster.abort_after_vision_fault();
+                if (eng->slice.has_vision_roce_tx || face2_bridge::slice_vis_tx(eng).active()) {
+                    DeviceVisionSlab* s_slab = face2_bridge::get_slice_leased_slab(eng);
+                    if (!s_slab) s_slab = &face2_bridge::rank0_vis_chunk_slab(eng);
+                    (void)face2_bridge::fence_vision_tx_or_quarantine(
+                        eng, face2_bridge::slice_vis_tx(eng), s_slab,
+                        eng->use_tp4_runtime ? eng->tp4_runtime.stream() : nullptr,
+                        /*initiate_abort_first=*/true);
+                    face2_bridge::set_slice_leased_slab(eng, nullptr);
                     eng->slice.has_vision_roce_tx = false;
                     eng->slice.vision_tx_is_roce = false;
                     if (eng->use_tp4_runtime) eng->tp4_runtime.set_next_vision_inject(nullptr);
+                }
+                if (face2_bridge::rank0_vis_tx(eng).active()) {
+                    DeviceVisionSlab* r_slab = face2_bridge::get_rank0_leased_slab(eng);
+                    if (!r_slab) r_slab = &face2_bridge::rank0_vis_chunk_slab(eng);
+                    (void)face2_bridge::fence_vision_tx_or_quarantine(
+                        eng, face2_bridge::rank0_vis_tx(eng), r_slab,
+                        eng->use_tp4_runtime ? eng->tp4_runtime.stream() : nullptr,
+                        /*initiate_abort_first=*/true);
+                    face2_bridge::set_rank0_leased_slab(eng, nullptr);
                 }
             }
         }
@@ -791,8 +811,11 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
             if (it->second.split_key != 0ULL) {
                 // No client knows it.
             } else if (it->second.faulted()) {
+                const uint8_t subcode = (it->second.vis_prepublish_fault_subcode != 0u)
+                    ? it->second.vis_prepublish_fault_subcode
+                    : static_cast<uint8_t>(it->second.fault);
                 produced.push_back({id, ds41::kEosTokenId, 1, ds41::numeric_guard::kFinishReasonFault, 0,
-                                    static_cast<uint8_t>(it->second.fault)});
+                                    subcode});
             } else {
                 produced.push_back({id, ds41::kEosTokenId, 1, 3, 0, 0});
             }
@@ -813,6 +836,9 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
     for (uint64_t id : req_ids) {
         auto it = engine->reqs.find(id);
         if (it == engine->reqs.end()) continue;
+        if (!it->second.cancelled && face2_bridge::async_cancel(engine)->is_cancelled_async(id)) {
+            it->second.cancelled = true;
+        }
         // DS41_PREFILL_SLICE: a suspended chunk still owns its slot. It first runs to its end below
         // (at most one chunk, as without slicing) and is reaped at the end of that step or by the next one.
         if (slice.suspended_part(id) != nullptr) continue;
@@ -1242,6 +1268,7 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
         if (!run_vision_quantum_locked(engine)) return DS41_ERR_INTERNAL;
     } else {
         ds41::note_prefill_hold(hold_prefill, slice.active(), slice.held, pf_order);
+        slice.held_atomic.store(slice.held, std::memory_order_relaxed);
     }
     std::vector<ds41::PrefillQueueItem> pf_q;
     for (uint64_t id : req_ids) {
@@ -1398,11 +1425,15 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
         r.prefill_done += chunk;
         r.next_pos = r.prefill_done;
         note_state_fault(request_id, r);
-        // Release per-request vision embedding slab immediately once prefill passes last image token!
+        // Release per-request vision embedding slab & DiskImageSpool pins once prefill passes last image token!
         if (r.has_vision && !r.vis_positions.empty() &&
             static_cast<uint32_t>(r.prefill_done) > r.vis_positions.back()) {
+            r.release_vis_spool_pins(face2_bridge::img_spool(engine));
             r.vis_embeds.reset();
             r.vis_positions.clear();
+            r.vis_peak_chunk_rows = 0u;
+        } else if (r.has_vision && !r.vis_positions.empty()) {
+            r.refresh_vis_peak_chunk_rows(static_cast<uint32_t>(engine->max_prefill_chunk));
         }
         if (is_cold_first_chunk) {
             engine->metrics.prefix_cache_misses++;
@@ -1450,12 +1481,29 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
     // Runs the chunk in engine->slice up to its next cut or its end.
     auto advance_slice = [&](bool start) -> ds41_status_t {
         const int from = start ? 0 : slice.layer;
+        auto& stx = face2_bridge::slice_vis_tx(engine);
+        if (!start && stx.state == ds41::vision_tx::VisionTxState::kSuspended) {
+            if (!ds41::vision_submit::VisionTxFsm::resume_from_suspended(stx, slice.generation)) {
+                DeviceVisionSlab* s_slab = face2_bridge::get_slice_leased_slab(engine);
+                if (!s_slab) s_slab = &face2_bridge::rank0_vis_chunk_slab(engine);
+                (void)face2_bridge::fence_vision_tx_or_quarantine(
+                    engine, stx, s_slab, engine->tp4_runtime.stream(), /*initiate_abort_first=*/true);
+                face2_bridge::set_slice_leased_slab(engine, nullptr);
+                slice.has_vision_roce_tx = false;
+                slice.vision_tx_is_roce = false;
+                return DS41_ERR_INTERNAL;
+            }
+        }
         const auto t0 = SliceClock::now();
         const SliceStep st = drive_prefill_slice_locked(engine, start);
         const double ms = StepProfileStats::ms_since(t0);
         if (st == SliceStep::Failed) {
-            if (slice.has_vision_roce_tx) {
-                engine->cluster.abort_after_vision_fault();
+            if (slice.has_vision_roce_tx || stx.active()) {
+                DeviceVisionSlab* s_slab = face2_bridge::get_slice_leased_slab(engine);
+                if (!s_slab) s_slab = &face2_bridge::rank0_vis_chunk_slab(engine);
+                (void)face2_bridge::fence_vision_tx_or_quarantine(
+                    engine, stx, s_slab, engine->tp4_runtime.stream(), /*initiate_abort_first=*/true);
+                face2_bridge::set_slice_leased_slab(engine, nullptr);
                 slice.has_vision_roce_tx = false;
                 slice.vision_tx_is_roce = false;
             }
@@ -1516,15 +1564,37 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
             slice.cost.note_slice(rows, to - from, compute_ms);
         }
         engine->cluster.note_collective_sync();
-        if (st == SliceStep::Suspended) return DS41_OK;
+        if (st == SliceStep::Suspended) {
+            if (slice.has_vision_roce_tx || stx.active()) {
+                stx.state = ds41::vision_tx::VisionTxState::kSuspended;
+                stx.tx_tp = std::chrono::steady_clock::now();
+            }
+            return DS41_OK;
+        }
 
         if (!finish_sliced_engram_locked(engine)) {
-            if (slice.has_vision_roce_tx) {
-                engine->cluster.abort_after_vision_fault();
+            if (slice.has_vision_roce_tx || stx.active()) {
+                DeviceVisionSlab* s_slab = face2_bridge::get_slice_leased_slab(engine);
+                if (!s_slab) s_slab = &face2_bridge::rank0_vis_chunk_slab(engine);
+                (void)face2_bridge::fence_vision_tx_or_quarantine(
+                    engine, stx, s_slab, engine->tp4_runtime.stream(), /*initiate_abort_first=*/true);
+                face2_bridge::set_slice_leased_slab(engine, nullptr);
                 slice.has_vision_roce_tx = false;
                 slice.vision_tx_is_roce = false;
             }
             return DS41_ERR_INTERNAL;
+        }
+        if (slice.has_vision_roce_tx || stx.active()) {
+            DeviceVisionSlab* s_slab = face2_bridge::get_slice_leased_slab(engine);
+            if (!s_slab) s_slab = &face2_bridge::rank0_vis_chunk_slab(engine);
+            if (!face2_bridge::fence_vision_tx_or_quarantine(
+                    engine, stx, s_slab, engine->tp4_runtime.stream())) {
+                face2_bridge::set_slice_leased_slab(engine, nullptr);
+                slice.has_vision_roce_tx = false;
+                slice.vision_tx_is_roce = false;
+                return DS41_ERR_INTERNAL;
+            }
+            face2_bridge::set_slice_leased_slab(engine, nullptr);
         }
         slice.has_vision_roce_tx = false;
         slice.vision_tx_is_roce = false;
@@ -1762,6 +1832,8 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
             const bool force_prefill_class = was_resume_first && r.resume_force_class;
             const int32_t resume_rows_left = force_prefill_class ? r.resume_first_chunk - chunk : 0;
 
+            const bool is_spool_vis =
+                r.has_vision && (r.vis_storage == ds41::vision_tx::VisionStorageKind::kExternalSpool);
             auto vis_class = [&](int32_t lo, int32_t hi) noexcept -> bool { return is_vision_chunk(engine, r, lo, hi); };
             // Takes back what this chunk has armed for its images, also when an exception ends the step: the pointers belong to
             // the request and must not reach the next forward.
@@ -1769,14 +1841,23 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
                 ds41_engine_t* eng = nullptr;
                 bool active = false;
                 bool local_inject_armed = false;
+                ds41::vision_tx::VisionChunkTx* tx = nullptr;
+                DeviceVisionSlab* slab = nullptr;
                 void disarm_all() noexcept {
                     active = false;
                     local_inject_armed = false;
+                    tx = nullptr;
+                    slab = nullptr;
                 }
                 ~Rank0VisTxGuard() noexcept {
                     if (eng) {
                         if (active) {
                             eng->cluster.abort_after_vision_fault();
+                        }
+                        if (tx && tx->active() && eng->use_tp4_runtime) {
+                            (void)face2_bridge::fence_vision_tx_or_quarantine(
+                                eng, *tx, slab, eng->tp4_runtime.stream(), /*initiate_abort_first=*/false);
+                            face2_bridge::set_rank0_leased_slab(eng, nullptr);
                         }
                         if (active || local_inject_armed) {
                             eng->tp4_runtime.set_next_vision_inject(nullptr);
@@ -2073,7 +2154,7 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
             // prefix go alone. What runs whole below: GLP and up to kWholeRows tokens (1,024
             // with images or behind a prefix, where the kernels depend on the row count).
             const bool image_chunk = vis_class(r.prefill_done, r.prefill_done + chunk);
-            if (resident_decoders > 0 && passes_beside_answers(engine) && !slice.active() &&
+            if (!is_spool_vis && resident_decoders > 0 && passes_beside_answers(engine) && !slice.active() &&
                 chunk > (image_chunk || was_resume_first ? ds41::shared_prefill::kMinRows - 1 : ds41::decode_share::kWholeRows) &&
                 !force_prefill_class && !r.micro_cont) {
                 const ds41::tp1_lm::Group g =
@@ -2243,6 +2324,298 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
                 ? suffix_replay_plan.prompt_total_len_override
                 : static_cast<uint32_t>(r.prompt.size());
 
+            auto isolate_prepublish_vision_failure = [&](bool is_cancel, uint8_t fault_subcode) -> ds41_status_t {
+                engine->tp4_runtime.set_next_vision_inject(nullptr);
+                engine->tp4_runtime.set_next_vision_class(false);
+                r.release_vis_spool_pins(face2_bridge::img_spool(engine));
+                r.vis_embeds.reset();
+                r.vis_positions.clear();
+                r.vis_peak_chunk_rows = 0u;
+                r.vision_no_park = true;
+                if (is_cancel) {
+                    r.cancelled = true;
+                } else {
+                    r.fault = ds41::numeric_guard::Fault::kNonFinite;
+                    r.vis_prepublish_fault_subcode = fault_subcode;
+                }
+                produced.push_back({
+                    sl.request_id,
+                    ds41::kEosTokenId,
+                    1u,
+                    is_cancel ? uint8_t{3u} : ds41::numeric_guard::kFinishReasonFault,
+                    0u,
+                    is_cancel ? uint8_t{0u} : fault_subcode
+                });
+                engine->step_committed_mutation = true;
+                const ds41_status_t fst = finish_request_tp4_locked(engine, sl.request_id);
+                if (fst != DS41_OK) return DS41_ERR_INTERNAL;
+                refresh_slot_metrics_locked(engine);
+                return DS41_OK;
+            };
+
+            auto* pre_cancel = face2_bridge::async_cancel(engine);
+            if (r.cancelled || (pre_cancel && pre_cancel->is_cancelled_async(sl.request_id))) {
+                if (isolate_prepublish_vision_failure(true, 0u) != DS41_OK) return DS41_ERR_INTERNAL;
+                continue;
+            }
+
+            uint32_t staged_vis_cnt = 0u;
+            uint32_t staged_vis_seq = 0u;
+            bool staged_tcp_prepared = false;
+            const uint8_t* staged_d_sub = nullptr;
+            const uint32_t* staged_h_pos_ptr = nullptr;
+            DeviceVisionSlab* staged_leased_slab = nullptr;
+            Rank0VisTxGuard vis_tx_guard{engine, false, false, &face2_bridge::rank0_vis_tx(engine), nullptr};
+
+            if (engine->vision_enabled && r.has_vision && !r.vis_positions.empty() &&
+                (is_spool_vis || r.vis_embeds.ptr != nullptr)) {
+                for (int32_t sid : slot_ids) {
+                    if (sid != r.slot_id) {
+                        std::fprintf(stderr, "[ds41_engine] rank=0 FATAL: multi-slot vision chunk prohibited\n");
+                        return DS41_ERR_INTERNAL;
+                    }
+                }
+                const uint32_t c_lo = static_cast<uint32_t>(r.prefill_done);
+                const uint32_t c_hi = c_lo + static_cast<uint32_t>(chunk);
+                const auto it_lo = std::lower_bound(r.vis_positions.begin(), r.vis_positions.end(), c_lo);
+                const auto it_hi = std::lower_bound(it_lo, r.vis_positions.end(), c_hi);
+                const uint32_t cnt = static_cast<uint32_t>(it_hi - it_lo);
+                if (cnt > 0u) {
+                    if (cnt > ds41::vision_tx::kVisionChunkMaxRows) {
+                        if (isolate_prepublish_vision_failure(false, DS41_FAULT_VIS_SPOOL_CORRUPT) != DS41_OK) {
+                            return DS41_ERR_INTERNAL;
+                        }
+                        continue;
+                    }
+                    const size_t first_idx = static_cast<size_t>(it_lo - r.vis_positions.begin());
+                    const size_t row_bytes = static_cast<size_t>(ds41::kHiddenSize) * sizeof(uint16_t);
+                    auto& r0_tx = face2_bridge::rank0_vis_tx(engine);
+                    auto& r0_slab = face2_bridge::rank0_vis_chunk_slab(engine);
+                    cudaEvent_t r0_done_ev = face2_bridge::ensure_rank0_done_ev(engine);
+                    if (r0_tx.quarantined() || r0_tx.active() || r0_done_ev == nullptr) {
+                        std::fprintf(stderr, "[ds41_engine] rank=0 FATAL: rank0_vis_tx busy/quarantined or missing done_ev\n");
+                        return DS41_ERR_INTERNAL;
+                    }
+                    bool prepub_oom_isolated = false;
+                    try {
+                        if (is_spool_vis) {
+                            auto& chunk_positions = face2_bridge::rank0_vis_chunk_positions(engine);
+                            uint32_t assemble_subcode = 0u;
+                            const auto ast = ds41::vision_submit::assemble_spool_chunk_rows(
+                                *face2_bridge::img_spool(engine),
+                                r.vis_spool_pins,
+                                r.vis_positions.data() + first_idx,
+                                cnt, c_lo, c_hi, sl.request_id, pre_cancel,
+                                engine->rank0_vis_bcast_host, chunk_positions, &assemble_subcode,
+                                ds41::vision_submit::kDefaultSpoolIoTimeoutMs, &engine->spool_assemble_pool);
+                            if (ast == ds41::vision_submit::SpoolChunkAssembleStatus::kCancelled) {
+                                if (isolate_prepublish_vision_failure(true, 0u) != DS41_OK) return DS41_ERR_INTERNAL;
+                                continue;
+                            }
+                            if (ast != ds41::vision_submit::SpoolChunkAssembleStatus::kOk) {
+                                const uint8_t sc = (assemble_subcode != 0u)
+                                    ? static_cast<uint8_t>(assemble_subcode)
+                                    : static_cast<uint8_t>(DS41_FAULT_VIS_SPOOL_CORRUPT);
+                                if (isolate_prepublish_vision_failure(false, sc) != DS41_OK) return DS41_ERR_INTERNAL;
+                                continue;
+                            }
+                            if (r0_tx.active_pins.capacity() < ds41::vision_tx::kVisionSpoolMaxImagesPerReq) {
+                                r0_tx.active_pins.reserve(ds41::vision_tx::kVisionSpoolMaxImagesPerReq);
+                            }
+                            bool slab_oom = false;
+                            bool fence_failed = false;
+                            if (!r0_slab.ensure_capacity_safe(
+                                    static_cast<size_t>(cnt) * row_bytes, r0_done_ev, &slab_oom, &fence_failed)) {
+                                if (fence_failed) {
+                                    r0_tx.mark_quarantined();
+                                    engine->rank_status.fault.store(1u, std::memory_order_release);
+                                    engine->fatal_faulted = true;
+                                    engine->terminal_fault = true;
+                                    engine->tp4_runtime.mark_teardown_quarantined();
+                                    return DS41_ERR_INTERNAL;
+                                }
+                                if (isolate_prepublish_vision_failure(false, DS41_FAULT_VIS_OOM) != DS41_OK) {
+                                    return DS41_ERR_INTERNAL;
+                                }
+                                continue;
+                            }
+                            if (!ds41::vision_submit::VisionTxFsm::begin_staging(r0_tx, 0u, false, r0_done_ev)) {
+                                return DS41_ERR_INTERNAL;
+                            }
+                            vis_tx_guard.slab = &r0_slab;
+                            face2_bridge::set_rank0_leased_slab(engine, &r0_slab);
+                            r0_tx.active_pins.clear();
+                            for (const auto& pin : r.vis_spool_pins) {
+                                if (pin.span_end() > c_lo && pin.span_start < c_hi &&
+                                    r0_tx.active_pins.size() < r0_tx.active_pins.capacity()) {
+                                    r0_tx.active_pins.push_back(pin);
+                                }
+                            }
+                            if (cudaMemcpyAsync(r0_slab.ptr, engine->rank0_vis_bcast_host.data(),
+                                                static_cast<size_t>(cnt) * row_bytes,
+                                                cudaMemcpyHostToDevice, engine->tp4_runtime.stream()) != cudaSuccess) {
+                                if (!face2_bridge::fence_vision_tx_or_quarantine(
+                                        engine, r0_tx, &r0_slab, engine->tp4_runtime.stream())) {
+                                    vis_tx_guard.slab = nullptr;
+                                    face2_bridge::set_rank0_leased_slab(engine, nullptr);
+                                    return DS41_ERR_INTERNAL;
+                                }
+                                vis_tx_guard.slab = nullptr;
+                                face2_bridge::set_rank0_leased_slab(engine, nullptr);
+                                if (isolate_prepublish_vision_failure(false, DS41_FAULT_VIS_OOM) != DS41_OK) {
+                                    return DS41_ERR_INTERNAL;
+                                }
+                                continue;
+                            }
+                            if (pre_cancel && pre_cancel->is_cancelled_async(sl.request_id)) {
+                                if (!face2_bridge::fence_vision_tx_or_quarantine(
+                                        engine, r0_tx, &r0_slab, engine->tp4_runtime.stream())) {
+                                    vis_tx_guard.slab = nullptr;
+                                    face2_bridge::set_rank0_leased_slab(engine, nullptr);
+                                    return DS41_ERR_INTERNAL;
+                                }
+                                vis_tx_guard.slab = nullptr;
+                                face2_bridge::set_rank0_leased_slab(engine, nullptr);
+                                if (isolate_prepublish_vision_failure(true, 0u) != DS41_OK) return DS41_ERR_INTERNAL;
+                                continue;
+                            }
+                            staged_d_sub = static_cast<const uint8_t*>(r0_slab.ptr);
+                            staged_h_pos_ptr = chunk_positions.data();
+                            staged_leased_slab = &r0_slab;
+                        } else {
+                            if (pre_cancel && pre_cancel->is_cancelled_async(sl.request_id)) {
+                                if (isolate_prepublish_vision_failure(true, 0u) != DS41_OK) return DS41_ERR_INTERNAL;
+                                continue;
+                            }
+                            if (!ds41::vision_submit::VisionTxFsm::begin_staging(r0_tx, 0u, false, r0_done_ev)) {
+                                return DS41_ERR_INTERNAL;
+                            }
+                            vis_tx_guard.slab = &r.vis_embeds;
+                            face2_bridge::set_rank0_leased_slab(engine, &r.vis_embeds);
+                            staged_d_sub = static_cast<const uint8_t*>(r.vis_embeds.ptr) + first_idx * row_bytes;
+                            staged_h_pos_ptr = r.vis_positions.data() + first_idx;
+                            staged_leased_slab = &r.vis_embeds;
+                            if (engine->cluster.is_active()) {
+                                const ds41::vision_roce::VisionBcastPlan pre_vplan =
+                                    ds41::vision_roce::plan_vision_roce_bcast_rows_state(
+                                        cnt, row_bytes,
+                                        engine->cluster.vision_roce_chunk_cap_bytes(),
+                                        engine->cluster.vision_roce_transport_state());
+                                if (pre_vplan.is_fatal()) {
+                                    if (!face2_bridge::fence_vision_tx_or_quarantine(
+                                            engine, r0_tx, vis_tx_guard.slab, engine->tp4_runtime.stream())) {
+                                        vis_tx_guard.slab = nullptr;
+                                        face2_bridge::set_rank0_leased_slab(engine, nullptr);
+                                        return DS41_ERR_INTERNAL;
+                                    }
+                                    vis_tx_guard.slab = nullptr;
+                                    face2_bridge::set_rank0_leased_slab(engine, nullptr);
+                                    std::fprintf(stderr, "[ds41_engine] rank=0 FATAL: vision transport faulted; refusing TCP fallback\n");
+                                    return DS41_ERR_INTERNAL;
+                                }
+                                if (!pre_vplan.use_roce()) {
+                                    engine->rank0_vis_bcast_host.resize(
+                                        static_cast<size_t>(cnt) * static_cast<size_t>(ds41::kHiddenSize));
+                                    if (cudaMemcpy(
+                                            engine->rank0_vis_bcast_host.data(), staged_d_sub,
+                                            static_cast<size_t>(cnt) * row_bytes,
+                                            cudaMemcpyDeviceToHost) != cudaSuccess) {
+                                        if (!face2_bridge::fence_vision_tx_or_quarantine(
+                                                engine, r0_tx, vis_tx_guard.slab, engine->tp4_runtime.stream())) {
+                                            vis_tx_guard.slab = nullptr;
+                                            face2_bridge::set_rank0_leased_slab(engine, nullptr);
+                                            return DS41_ERR_INTERNAL;
+                                        }
+                                        vis_tx_guard.slab = nullptr;
+                                        face2_bridge::set_rank0_leased_slab(engine, nullptr);
+                                        if (isolate_prepublish_vision_failure(false, DS41_FAULT_VIS_OOM) != DS41_OK) {
+                                            return DS41_ERR_INTERNAL;
+                                        }
+                                        continue;
+                                    }
+                                }
+                            }
+                        }
+                        if (engine->cluster.is_active()) {
+                            const ds41::vision_roce::VisionBcastPlan prep_vplan =
+                                ds41::vision_roce::plan_vision_roce_bcast_rows_state(
+                                    cnt, row_bytes,
+                                    engine->cluster.vision_roce_chunk_cap_bytes(),
+                                    engine->cluster.vision_roce_transport_state());
+                            if (prep_vplan.is_fatal()) {
+                                if (!face2_bridge::fence_vision_tx_or_quarantine(
+                                        engine, r0_tx, vis_tx_guard.slab, engine->tp4_runtime.stream())) {
+                                    vis_tx_guard.slab = nullptr;
+                                    face2_bridge::set_rank0_leased_slab(engine, nullptr);
+                                    return DS41_ERR_INTERNAL;
+                                }
+                                vis_tx_guard.slab = nullptr;
+                                face2_bridge::set_rank0_leased_slab(engine, nullptr);
+                                std::fprintf(stderr, "[ds41_engine] rank=0 FATAL: vision transport faulted; refusing TCP fallback\n");
+                                return DS41_ERR_INTERNAL;
+                            }
+                            staged_vis_seq = engine->alloc_vision_chunk_seq();
+                            if (!prep_vplan.use_roce()) {
+                                if (!engine->cluster.prepare_vision_chunk_tcp(
+                                        staged_h_pos_ptr, engine->rank0_vis_bcast_host.data(),
+                                        cnt, staged_vis_seq)) {
+                                    if (!face2_bridge::fence_vision_tx_or_quarantine(
+                                            engine, r0_tx, vis_tx_guard.slab, engine->tp4_runtime.stream())) {
+                                        vis_tx_guard.slab = nullptr;
+                                        face2_bridge::set_rank0_leased_slab(engine, nullptr);
+                                        return DS41_ERR_INTERNAL;
+                                    }
+                                    vis_tx_guard.slab = nullptr;
+                                    face2_bridge::set_rank0_leased_slab(engine, nullptr);
+                                    if (isolate_prepublish_vision_failure(false, DS41_FAULT_VIS_OOM) != DS41_OK) {
+                                        return DS41_ERR_INTERNAL;
+                                    }
+                                    continue;
+                                }
+                                staged_tcp_prepared = true;
+                            }
+                        }
+                        staged_vis_cnt = cnt;
+                    } catch (const std::bad_alloc&) {
+                        if (r0_tx.active()) {
+                            if (!face2_bridge::fence_vision_tx_or_quarantine(
+                                    engine, r0_tx, vis_tx_guard.slab, engine->tp4_runtime.stream())) {
+                                vis_tx_guard.slab = nullptr;
+                                face2_bridge::set_rank0_leased_slab(engine, nullptr);
+                                return DS41_ERR_INTERNAL;
+                            }
+                            vis_tx_guard.slab = nullptr;
+                            face2_bridge::set_rank0_leased_slab(engine, nullptr);
+                        }
+                        prepub_oom_isolated = true;
+                    }
+                    if (prepub_oom_isolated) {
+                        if (isolate_prepublish_vision_failure(false, DS41_FAULT_VIS_OOM) != DS41_OK) {
+                            return DS41_ERR_INTERNAL;
+                        }
+                        continue;
+                    }
+                }
+            }
+
+            if (pre_cancel && pre_cancel->is_cancelled_async(sl.request_id)) {
+                if (staged_vis_cnt > 0u) {
+                    auto& r0_tx = face2_bridge::rank0_vis_tx(engine);
+                    if (r0_tx.active()) {
+                        if (!face2_bridge::fence_vision_tx_or_quarantine(
+                                engine, r0_tx, staged_leased_slab, engine->tp4_runtime.stream())) {
+                            vis_tx_guard.slab = nullptr;
+                            face2_bridge::set_rank0_leased_slab(engine, nullptr);
+                            return DS41_ERR_INTERNAL;
+                        }
+                        vis_tx_guard.slab = nullptr;
+                        face2_bridge::set_rank0_leased_slab(engine, nullptr);
+                    }
+                }
+                if (isolate_prepublish_vision_failure(true, 0u) != DS41_OK) return DS41_ERR_INTERNAL;
+                continue;
+            }
+
             // (#5C): Start async Grace-CPU Engram L1 & L14 prefetch at t=0
             // BEFORE broadcast_forward so NVMe/cache lookup overlaps RoCE broadcast + embed + L0!
             record_slot_history_locked(engine, slot_ids.data(), token_ids.data(), positions.data(), chunk);
@@ -2331,68 +2704,91 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
                 }
             }
 
-            // Rank-0 RAII vision transaction & local descriptor guard:
-            //   - `active` owns distributed transport abort (armed immediately before wire publish)
-            //   - `local_inject_armed` owns local one-shot descriptor/class cleanup independently
-            //     of cluster activity (so single-rank OOM in grammar staging never leaves stale ptrs!)
-            Rank0VisTxGuard vis_tx_guard{engine, false, false};
+            if (staged_vis_cnt > 0u && engine->cluster.is_active() && engine->cluster.has_pending_truncate()) {
+                if (!engine->cluster.flush_pending_truncate()) {
+                    return DS41_ERR_INTERNAL;
+                }
+            }
 
-            // v0.7 Native Vision: if this chunk overlaps the request's image spans, broadcast
-            // only this chunk's BF16 rows to workers over RoCE Direct-MR or TCP FIFO with a
-            // monotonic sequence ID and arm rank-0 vision injection. Bypassed when --vision is OFF!
-            const ds41::vision::VisionInjectDesc chunk_vis_desc = vis_rows(r.prefill_done, r.prefill_done + chunk);
+            if (staged_vis_cnt > 0u && pre_cancel && pre_cancel->is_cancelled_async(sl.request_id)) {
+                engine->engram_store.finish_batch(/*preserve_launched_lookahead=*/false);
+                pf_guard.release_outer_owner();
+                if (static_cast<size_t>(r.slot_id) < engine->slot_history.size() &&
+                    engine->slot_history[static_cast<size_t>(r.slot_id)].size() > static_cast<size_t>(r.prefill_done)) {
+                    engine->slot_history[static_cast<size_t>(r.slot_id)].resize(static_cast<size_t>(r.prefill_done));
+                }
+                auto& r0_tx = face2_bridge::rank0_vis_tx(engine);
+                if (r0_tx.active()) {
+                    if (!face2_bridge::fence_vision_tx_or_quarantine(
+                            engine, r0_tx, staged_leased_slab, engine->tp4_runtime.stream())) {
+                        vis_tx_guard.slab = nullptr;
+                        face2_bridge::set_rank0_leased_slab(engine, nullptr);
+                        return DS41_ERR_INTERNAL;
+                    }
+                    vis_tx_guard.slab = nullptr;
+                    face2_bridge::set_rank0_leased_slab(engine, nullptr);
+                }
+                if (isolate_prepublish_vision_failure(true, 0u) != DS41_OK) return DS41_ERR_INTERNAL;
+                continue;
+            }
+
+            ds41::vision::VisionInjectDesc chunk_vis_desc{};
             uint32_t chunk_vis_seq = 0u;
             bool chunk_vis_is_roce = false;
-            {
-                const uint32_t cnt = chunk_vis_desc.num_embeds;
-                if (cnt > 0u) {
-                    const size_t row_bytes = static_cast<size_t>(ds41::kHiddenSize) * sizeof(uint16_t);
-                    const uint32_t* const h_pos = chunk_vis_desc.h_positions;
-                    const uint8_t* const d_sub = static_cast<const uint8_t*>(chunk_vis_desc.d_embeds_bf16);
-                    if (engine->cluster.is_active()) {
-                        chunk_vis_seq = engine->alloc_vision_chunk_seq();
-                        const ds41::vision_roce::VisionBcastPlan vplan =
-                            ds41::vision_roce::plan_vision_roce_bcast_rows_state(
-                                cnt, row_bytes,
-                                engine->cluster.vision_roce_chunk_cap_bytes(),
-                                engine->cluster.vision_roce_transport_state());
-                        if (vplan.is_fatal()) {
-                            std::fprintf(stderr, "[ds41_engine] rank=0 FATAL: vision transport faulted; refusing TCP fallback\n");
-                            vis_tx_guard.active = true;
+            if (staged_vis_cnt > 0u) {
+                auto& r0_tx = face2_bridge::rank0_vis_tx(engine);
+                const uint32_t cnt = staged_vis_cnt;
+                const size_t row_bytes = static_cast<size_t>(ds41::kHiddenSize) * sizeof(uint16_t);
+                if (engine->cluster.is_active()) {
+                    chunk_vis_seq = staged_vis_seq ? staged_vis_seq : engine->alloc_vision_chunk_seq();
+                    r0_tx.seq = chunk_vis_seq;
+                    const ds41::vision_roce::VisionBcastPlan vplan =
+                        ds41::vision_roce::plan_vision_roce_bcast_rows_state(
+                            cnt, row_bytes,
+                            engine->cluster.vision_roce_chunk_cap_bytes(),
+                            engine->cluster.vision_roce_transport_state());
+                    if (vplan.is_fatal()) {
+                        std::fprintf(stderr, "[ds41_engine] rank=0 FATAL: vision transport faulted; refusing TCP fallback\n");
+                        vis_tx_guard.active = true;
+                        return DS41_ERR_INTERNAL;
+                    }
+                    if (vplan.use_roce()) {
+                        chunk_vis_is_roce = true;
+                        r0_tx.is_roce = true;
+                        vis_tx_guard.active = true;
+                        if (!engine->cluster.broadcast_vision_chunk_roce_meta(
+                                staged_h_pos_ptr, cnt, chunk_vis_seq, vplan) ||
+                            !late_command_vote_locked(engine) ||
+                            !engine->cluster.ring_bcast_root0_bytes(
+                                staged_d_sub, nullptr, vplan.total_bytes, vplan.chunk_cap_bytes,
+                                engine->tp4_runtime.stream(), chunk_vis_seq, nullptr)) {
+                            std::fprintf(stderr, "[ds41_engine] rank=0 broadcast_vision_chunk (RoCE) failed; aborting cluster transfer\n");
                             return DS41_ERR_INTERNAL;
                         }
-                        if (vplan.use_roce()) {
-                            chunk_vis_is_roce = true;
-                            vis_tx_guard.active = true;
-                            if (!engine->cluster.broadcast_vision_chunk_roce_meta(h_pos, cnt, chunk_vis_seq, vplan) ||
-                                !late_command_vote_locked(engine) ||
-                                !engine->cluster.ring_bcast_root0_bytes(
-                                    d_sub, nullptr, vplan.total_bytes, vplan.chunk_cap_bytes,
-                                    engine->tp4_runtime.stream(), chunk_vis_seq, nullptr)) {
-                                // Point of no return after metadata publication: coordinated abort, NEVER retry over TCP!
-                                std::fprintf(stderr, "[ds41_engine] rank=0 broadcast_vision_chunk (RoCE) failed; aborting cluster transfer\n");
-                                return DS41_ERR_INTERNAL;
-                            }
-                        } else {
-                            engine->rank0_vis_bcast_host.resize(static_cast<size_t>(cnt) * static_cast<size_t>(ds41::kHiddenSize));
-                            if (cudaMemcpy(engine->rank0_vis_bcast_host.data(), d_sub,
-                                           static_cast<size_t>(cnt) * row_bytes,
-                                           cudaMemcpyDeviceToHost) != cudaSuccess) {
-                                std::fprintf(stderr, "[ds41_engine] rank=0 broadcast_vision_chunk D2H failed\n");
-                                vis_tx_guard.active = true;
-                                return DS41_ERR_INTERNAL;
-                            }
-                            vis_tx_guard.active = true;
-                            if (!engine->cluster.broadcast_vision_chunk(
-                                    h_pos, engine->rank0_vis_bcast_host.data(), cnt, chunk_vis_seq)) {
-                                std::fprintf(stderr, "[ds41_engine] rank=0 broadcast_vision_chunk failed\n");
-                                return DS41_ERR_INTERNAL;
-                            }
+                        face2_bridge::record_vision_roce_bytes(engine, vplan.total_bytes);
+                    } else {
+                        vis_tx_guard.active = true;
+                        const bool tcp_ok = staged_tcp_prepared
+                            ? engine->cluster.commit_prepared_vision_chunk_tcp()
+                            : engine->cluster.broadcast_vision_chunk(
+                                  staged_h_pos_ptr, engine->rank0_vis_bcast_host.data(), cnt, chunk_vis_seq);
+                        if (!tcp_ok) {
+                            std::fprintf(stderr, "[ds41_engine] rank=0 broadcast_vision_chunk failed\n");
+                            return DS41_ERR_INTERNAL;
                         }
+                        face2_bridge::record_vision_tcp_bytes(engine, static_cast<size_t>(cnt) * row_bytes);
                     }
-                    engine->tp4_runtime.set_next_vision_inject(&chunk_vis_desc);
-                    vis_tx_guard.local_inject_armed = true;
                 }
+                if (!ds41::vision_submit::VisionTxFsm::mark_published(r0_tx)) {
+                    return DS41_ERR_INTERNAL;
+                }
+                chunk_vis_desc.d_embeds_bf16          = staged_d_sub;
+                chunk_vis_desc.h_positions            = staged_h_pos_ptr;
+                chunk_vis_desc.num_embeds             = cnt;
+                chunk_vis_desc.placeholder_id         = ds41::vision::kVisionPlaceholderId;
+                chunk_vis_desc.require_exact_coverage = true;
+                engine->tp4_runtime.set_next_vision_inject(&chunk_vis_desc);
+                vis_tx_guard.local_inject_armed = true;
             }
             const bool force_vis_class = cur_vis_class && chunk_vis_desc.num_embeds == 0u;
             engine->tp4_runtime.set_next_vision_class(force_vis_class);
@@ -2461,6 +2857,15 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
                 slice.cuts = wire_slice.cuts;
                 slice.has_vision_roce_tx = (chunk_vis_seq != 0u);
                 slice.vision_tx_is_roce = (chunk_vis_seq != 0u) && chunk_vis_is_roce;
+                if (staged_vis_cnt > 0u) {
+                    auto& r0_tx = face2_bridge::rank0_vis_tx(engine);
+                    auto& stx = face2_bridge::slice_vis_tx(engine);
+                    if (!ds41::vision_submit::VisionTxFsm::suspend_to(r0_tx, stx, slice.generation)) {
+                        return DS41_ERR_INTERNAL;
+                    }
+                    stx.state = ds41::vision_tx::VisionTxState::kForwarding;
+                    face2_bridge::handoff_rank0_to_slice_leased_slab(engine);
+                }
                 vis_tx_guard.disarm_all(); // noexcept handoff to suspended slice (guarded by StepFailGuard/PublicStepFailGuard)
                 slice.parts.assign(1u, {sl.request_id, 0, chunk, prompt_total_len, is_final_prefill_chunk,
                                         is_cold_first_chunk, fout});
@@ -2492,6 +2897,12 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
             r.resume_force_class = resume_rows_left > 0;
             engine->tp4_runtime.set_next_force_prefill_class(force_prefill_class);
             nvme_kv_sync_offload_decode_pause_locked(engine, /*in_decode_step=*/false);
+            if (staged_vis_cnt > 0u && face2_bridge::rank0_vis_tx(engine).active()) {
+                if (!ds41::vision_submit::VisionTxFsm::enter_forwarding(face2_bridge::rank0_vis_tx(engine))) {
+                    engine->tp4_runtime.set_next_force_prefill_class(false);
+                    return DS41_ERR_INTERNAL;
+                }
+            }
             ExternalEngramStore::InferenceActiveGuard engram_apst_guard{&engine->engram_store};
             const bool pf_fwd_ok = engine->tp4_runtime.forward_tokens(
                     slot_ids.data(), token_ids.data(), positions.data(), chunk,
@@ -2504,6 +2915,15 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
                 }
                 produced.clear();
                 return DS41_ERR_INTERNAL;
+            }
+            if (staged_vis_cnt > 0u && face2_bridge::rank0_vis_tx(engine).active()) {
+                if (!face2_bridge::fence_vision_tx_or_quarantine(
+                        engine, face2_bridge::rank0_vis_tx(engine), staged_leased_slab, engine->tp4_runtime.stream())) {
+                    face2_bridge::set_rank0_leased_slab(engine, nullptr);
+                    vis_tx_guard.disarm_all();
+                    return DS41_ERR_INTERNAL;
+                }
+                face2_bridge::set_rank0_leased_slab(engine, nullptr);
             }
             vis_tx_guard.disarm_all();
             pf_guard.mark_success_preserve_lookahead();
