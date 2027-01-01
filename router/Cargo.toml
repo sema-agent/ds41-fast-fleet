@@ -1,0 +1,40 @@
+[package]
+name = "deepseek-router"
+version = "1.0.0"
+edition = "2021"
+license = "MIT"
+authors = ["Sema Agent and ds41-fast-fleet contributors"]
+homepage = "https://sema-agent.com"
+repository = "https://github.com/sema-agent/ds41-fast-fleet"
+description = "Prefix-cache- and UMA-memory-aware multi-ring HTTP/1.1 router for DeepSeek-V4.1-Flash"
+publish = false
+
+[lib]
+path = "src/lib.rs"
+
+[[bin]]
+name = "deepseek-router"
+path = "src/main.rs"
+
+[dependencies]
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "io-util", "sync", "time", "signal", "fs"] }
+axum = { version = "0.8", default-features = false, features = ["http1", "tokio", "json"] }
+httparse = "1"
+http = "1"
+http-body = "1"
+http-body-util = "0.1"
+bytes = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["preserve_order", "arbitrary_precision"] }
+futures-util = { version = "0.3", default-features = false }
+tokio-stream = { version = "0.1", features = ["sync"] }
+libc = "0.2"
+socket2 = { version = "0.6", features = ["all"] }
+memchr = "2"
+indexmap = "2"
+
+[profile.release]
+opt-level = 3
+debug = 1
+codegen-units = 4
+lto = "thin"
