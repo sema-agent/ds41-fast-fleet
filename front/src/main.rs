@@ -7699,7 +7699,7 @@ fn build_grammar_mask(
     )))
 }
 
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
 fn prepare_chat_with_vision_and_schema_timed(
     root: &JsonVal,
     vision_enabled: bool,
@@ -11424,7 +11424,7 @@ fn is_shutting_down(flag: Option<&AtomicBool>) -> bool {
 fn could_be_head_prefix(bytes: &[u8]) -> bool {
     !bytes.is_empty() && {
         let n = bytes.len().min(5);
-        &bytes[..n] == &b"HEAD "[..n]
+        bytes[..n] == b"HEAD "[..n]
     }
 }
 

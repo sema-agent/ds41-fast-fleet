@@ -1389,6 +1389,7 @@ pub fn bind_and_spawn(
     let lock_path = PathBuf::from(lock_os);
     let lock_file = OpenOptions::new()
         .create(true)
+        .truncate(false)
         .read(true)
         .write(true)
         .mode(0o600)

@@ -1030,7 +1030,7 @@ fn load_reply_with_keepalive<B: EngineBackend>(cfg: &Config, backend: &B, keep_a
         max_slots,
         active_slots,
         queued_reqs,
-        engine_gen: rt_gen.unwrap_or_else(|| if v2_gen != 0 { v2_gen } else { cfg.engine_gen }),
+        engine_gen: rt_gen.unwrap_or(if v2_gen != 0 { v2_gen } else { cfg.engine_gen }),
         hosts: cfg.load_hosts.as_ref(),
         rank_source: cfg.rank_mem.is_some(),
         ranks,

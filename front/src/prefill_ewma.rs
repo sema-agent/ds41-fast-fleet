@@ -316,7 +316,7 @@ impl PrefillEwmaTracker {
             };
             changed = true;
             // `finish_reason`: 0=none, 1=eos/grammar, 2=length, 3=cancelled, 4=fault.
-            if t.is_finished != 0 && !matches!(t.finish_reason, 0 | 1 | 2) {
+            if t.is_finished != 0 && !matches!(t.finish_reason, 0..=2) {
                 self.rejected_samples = self.rejected_samples.saturating_add(1);
                 let n = self.anomalous_rejections.saturating_add(1);
                 self.anomalous_rejections = n;

@@ -370,6 +370,7 @@ mod linux {
         )
     }
 
+    #[allow(clippy::type_complexity)]
     fn open_lifecycle_lock(
         path: &Path,
         create: bool,
@@ -1108,9 +1109,7 @@ mod linux {
                     }
                 }
                 let _unlock = Unlock(self, mu);
-                if let Err(e) = self.ensure_path_live() {
-                    return Err(e);
-                }
+                self.ensure_path_live()?;
                 Self::sweep(&mut (*p).slots, now_ns());
                 if rc == EOWNERDEAD {
                     let c_rc = pthread_mutex_consistent(mu);

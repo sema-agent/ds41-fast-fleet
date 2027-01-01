@@ -33,16 +33,13 @@ pub struct SpoolSubmitPolicy {
 }
 
 pub fn parse_skip_unpinned_probe(env_val: Option<&str>) -> bool {
-    match env_val.map(str::trim) {
+    !matches!(
+        env_val.map(str::trim),
         Some(v)
             if v == "0"
                 || v.eq_ignore_ascii_case("false")
-                || v.eq_ignore_ascii_case("off") =>
-        {
-            false
-        }
-        _ => true,
-    }
+                || v.eq_ignore_ascii_case("off")
+    )
 }
 
 pub fn skip_unpinned_probe_from_envs(primary: Option<&str>, alias: Option<&str>) -> bool {

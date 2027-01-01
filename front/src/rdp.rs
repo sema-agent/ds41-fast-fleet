@@ -428,7 +428,7 @@ pub(crate) fn parse_openai_rdp_lambda(
     };
     let fv = if raw_f == 0.0 { 0.0 } else { raw_f };
     let allowed: &[f64] = if catalog.rdp { &[0.0, 1.0] } else { &[0.0] };
-    if allowed.iter().any(|&t| fv == t) {
+    if allowed.contains(&fv) {
         Ok(Some(fv))
     } else if !catalog.rdp {
         Err(sampling_error(
