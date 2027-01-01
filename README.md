@@ -10,7 +10,7 @@
 
 [Quick Start](#quick-start) · [Measured 4× Spark Comparison](#measured-4-dgx-spark-comparison-vs-upstream-v0221) · [Upstream Diff](#whats-different-from-upstream-v0221) · [Router](docs/router.md) · [Deployment](docs/deployment.md) · [Benchmarks](docs/benchmarks.md)
 
-> **Built directly on [`knapcio/ds41-fast`](https://github.com/knapcio/ds41-fast) `v0.22.1`** (MIT, commit `9812e0da`, 2026-12-31) — widely known in the DGX Spark community as *fast-pico*. All credit for the base Blackwell GB10 engine belongs to its upstream authors and contributors ([CREDITS.md](CREDITS.md)). This repository is an **independent downstream fleet distribution** maintained by **[Sema Agent](https://sema-agent.com)** (not affiliated with or endorsed by upstream). Its Git history keeps `v0.22.1` as a direct ancestor so every addition is MIT-licensed and cherry-pickable upstream ([UPSTREAM.md](UPSTREAM.md)).
+> **Built directly on [`knapcio/ds41-fast`](https://github.com/knapcio/ds41-fast) `v0.22.1`** (MIT, commit `9812e0da`, 2026-12-31) — widely known in the DGX Spark community as *fast-pico*. All credit for the base Blackwell GB10 engine belongs to its upstream authors and contributors ([CREDITS.md](CREDITS.md)). This repository is an **independent downstream fleet distribution autonomously engineered end-to-end by [Sema Agent](https://sema-agent.com)** — from C++/CUDA & Rust implementation, multi-ring routing, and declarative fleet orchestration through automated 4× DGX Spark hardware verification (not affiliated with or endorsed by upstream). Its Git history keeps `v0.22.1` as a direct ancestor so every addition is MIT-licensed and cherry-pickable upstream ([UPSTREAM.md](UPSTREAM.md)).
 
 ---
 
@@ -186,9 +186,11 @@ python3 benchmarks/bench_vs_upstream.py \
 
 ---
 
-## Why Sema Agent Maintains This
+## Built Autonomously by Sema Agent
 
-[Sema Agent](https://sema-agent.com) builds long-context, multi-agent automation running continuously on local NVIDIA DGX Spark clusters. Agentic workloads stress local inference in specific ways: conversations span dozens of turns with shared system prompts and screenshots, restarts must not throw away warm multimodal KV caches, teams need instant per-request routing across multiple rings without UMA OOMs, and rolling upgrades must never drop an in-flight tool call.
+[Sema Agent](https://sema-agent.com) builds long-context, multi-agent automation running continuously on local NVIDIA DGX Spark clusters — and **`ds41-fast-fleet` itself was engineered end-to-end autonomously by Sema Agent**: porting and integrating every fleet layer cleanly onto `v0.22.1`, writing the multi-ring router, declarative deployer, and test suites, and running the real 4× DGX Spark hardware verification and head-to-head benchmarks above.
+
+Agentic workloads stress local inference in specific ways: conversations span dozens of turns with shared system prompts and screenshots, restarts must not throw away warm multimodal KV caches, teams need instant per-request routing across multiple rings without UMA OOMs, and rolling upgrades must never drop an in-flight tool call.
 
 `knapcio/ds41-fast v0.22.1` gave us an extraordinary, 0-ULP lossless Blackwell GB10 inference engine. `ds41-fast-fleet` keeps every drop of upstream `v0.22.1` performance intact and adds the production fleet layer around it — persistent multimodal NVMe-KV v3, 128-image / 131K-token external vision spooling, zero-restart runtime RDP (`:nsfw`), prefix/UMA multi-ring routing, and declarative deploys — released under MIT with clean atomic commits on top of `v0.22.1` so the community and upstream can cherry-pick any piece directly.
 
