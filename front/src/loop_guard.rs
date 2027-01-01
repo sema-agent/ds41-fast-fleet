@@ -253,6 +253,7 @@ impl StreamLoopTracker {
 
     /// `push_token` for an answer that is served: how much of it to keep, if it ends here. An answer counts once, and after
     /// that nothing looks at it any more.
+    #[allow(dead_code)]
     pub fn watch(&mut self, token_id: i32, piece_text: &str, in_tool_call: bool) -> Option<usize> {
         self.watch_step(token_id, piece_text, in_tool_call, false)
     }
@@ -305,6 +306,7 @@ impl StreamLoopTracker {
             + self.text_lens.capacity() * std::mem::size_of::<usize>()
     }
 
+    #[allow(dead_code)]
     pub fn push_token(&mut self, token_id: i32, piece_text: &str, in_tool_call: bool) -> Option<usize> {
         self.push_token_step(token_id, piece_text, in_tool_call, false)
     }

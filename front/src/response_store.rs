@@ -225,6 +225,7 @@ impl ResponseStore {
         ids.iter().filter_map(|id| g.remove(id)).collect()
     }
 
+    #[allow(dead_code)]
     pub fn insert(&self, id: &str, body: Arc<str>, history: History) {
         self.insert_with_steering_at(id, body, history, Some(0.0), Instant::now());
     }
@@ -233,6 +234,7 @@ impl ResponseStore {
         self.insert_with_steering_at(id, body, history, Some(effective_lambda), Instant::now());
     }
 
+    #[allow(dead_code)]
     pub fn insert_at(&self, id: &str, body: Arc<str>, history: History, now: Instant) {
         self.insert_with_steering_at(id, body, history, Some(0.0), now);
     }
@@ -297,6 +299,7 @@ impl ResponseStore {
     }
 
     /// The conversation up to and including a stored response. Refreshes its idle time.
+    #[allow(dead_code)]
     pub fn history(&self, id: &str) -> Option<History> {
         self.history_with_steering_at(id, Instant::now()).map(|(h, _)| h)
     }

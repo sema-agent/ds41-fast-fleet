@@ -6,6 +6,7 @@
 #![allow(dead_code)]
 
 use std::io;
+#[cfg(test)]
 use std::path::Path;
 use std::sync::{Arc, Mutex, OnceLock};
 

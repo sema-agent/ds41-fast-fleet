@@ -1,5 +1,6 @@
 //! Two limits of the server: the memory for the pixels of new images (`DS41_VISION_HOST_MIB`) and the size of an HTTP request
 //! (`DS41_HTTP_BODY_MIB`). Above 256 and 32 MiB each request also needs free RAM.
+#![allow(dead_code)]
 
 use crate::vision::{VisionHostGuard, VisionHostReservation};
 use std::cell::RefCell;

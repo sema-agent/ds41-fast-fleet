@@ -417,6 +417,7 @@ enum CliParseOutcome {
     Version,
 }
 
+#[cfg(test)]
 fn cli_usage_text() -> &'static str {
     concat!(
         "Usage: ds41-serve [OPTIONS]\n\n",
@@ -3266,16 +3267,6 @@ enum SubmitOrigin {
 enum CompletionCause {
     Other,
     FinalSubmitOom,
-}
-
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-struct FrontendLifecycleMetricsSnapshot {
-    prompt_tokens_total: u64,
-    completed_ok: u64,
-    completed_cancelled: u64,
-    completed_error: u64,
-    ttft: LatencyHistogramSnapshot,
-    duration: LatencyHistogramSnapshot,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -7600,11 +7591,6 @@ fn http_json_error(status: &str, body: &str) -> String {
     )
 }
 
-/// The answer to a request that the server cannot take right now. Many clients wait as long as this says and try again.
-pub(crate) fn try_again_after(status: &str, body: &str, secs: u32) -> String {
-    xs_contract::http_reply(status, &format!("Retry-After: {secs}\r\n"), body)
-}
-
 /// The server has no room for this request now. The router and the clients know the code, and wait as long as the header says.
 pub(crate) fn http_503_server_busy(message: &str) -> String {
     let body = format!(r#"{{"error":{{"type":"server_error","code":"server_busy","message":"{}"}}}}"#, json_escape(message));
@@ -11004,6 +10990,7 @@ enum HttpReadError {
     TimedOut,
     PayloadTooLarge,
     /// For a request above `SMALL_BODY_BYTES`.
+    #[allow(dead_code)]
     NoPlace(limits::NoPlace),
     BadRequest(&'static str),
     /// All bodies together would take more than `--max-inflight-body-mib`.
@@ -12228,7 +12215,7 @@ fn print_cli_help() {
            --peers <IP:PORT,...>        RoCE handshake peers\n\
            --verbs <DEV:GID,...>        RDMA verbs devices and GID indices\n\
            --tokenizer <PATH>           Checkpoint tokenizer.json (rank 0)\n\
-           --max-slots <1..64>          Concurrent decode slots\n\
+           --max-slots <1..128>         Concurrent decode slots\n\
            --api-key-file <PATH>        0600 bearer API key file (rank 0)\n\
            --admin-sock <PATH>          0600 Unix domain control socket (rank 0)\n\
            --load-hosts <K0,K1,K2,K3>   4 distinct rank load keys for /health/load\n\

@@ -136,6 +136,7 @@ where
 
 /// Called once at startup. The ledger is mapped here and not at the first request, so that a host on which it cannot be
 /// mapped is found out while nothing is served yet.
+#[allow(dead_code)]
 pub fn install(limits: &Limits) -> Result<Arc<Budget>, String> {
     install_with_configured(limits, host_credit::resolve_shm_path_from_env().is_some())
 }
