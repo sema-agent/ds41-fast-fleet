@@ -22093,6 +22093,10 @@ async fn opt_a_warm_nest_ram_probe_e2e_matrix() {
             attempts.len() == 1 && routes.len() == 1 && dones.len() == 1
         })
         .await;
+        wait_until("R26 M1 mock wa received probe request headers before stalling", Duration::from_secs(5), || {
+            !m_a2.st.seen_probe_headers.lock().unwrap().is_empty()
+        })
+        .await;
         assert_eq!(
             m_a2.st.seen_probe_headers.lock().unwrap().as_slice(),
             &[Some("1".into())],
