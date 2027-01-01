@@ -1900,7 +1900,7 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn linux_http_body_ledger_ds41_floor_override_both_init_orders() {
-        const CHILD_ENV: &str = "DS41_TEST_FLOOR_OVERRIDE_MODE";
+        const CHILD_ENV: &str = "HOST_CREDIT_TEST_FLOOR_OVERRIDE_MODE";
         const TEST_NAME: &str =
             "host_credit::tests::linux_http_body_ledger_ds41_floor_override_both_init_orders";
         const FLOOR_5120_BYTES: u64 = 5120u64 << 20;

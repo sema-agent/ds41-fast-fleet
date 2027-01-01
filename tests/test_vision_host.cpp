@@ -474,7 +474,8 @@ static void test_narrow_grids_caps_checkpoint_and_agreement() {
             assert(precheck_new_images(async_verify, 256u) == AdmitPrecheck::kPixelsExceedCap);
             assert(precheck_new_images(async_plain, 256u) == AdmitPrecheck::kOk);
         }
-        std::vector<int32_t> prompt(n_imgs * s + 16u, ds41::kImageTokenId);
+        std::vector<int32_t> prompt(n_imgs * s + 16u, 10);
+        std::fill(prompt.begin(), prompt.begin() + static_cast<std::ptrdiff_t>(n_imgs * s), ds41::kImageTokenId);
         std::vector<ImageSpanMeta> spans;
         for (size_t i = 0u; i < n_imgs; ++i) {
             spans.push_back({plan.n_vit_h, plan.n_vit_w, plan.n_llm_h, plan.n_llm_w,
@@ -482,6 +483,9 @@ static void test_narrow_grids_caps_checkpoint_and_agreement() {
         }
         std::string err;
         assert(validate_vl_image_spans(prompt.data(), prompt.size(), spans.data(), spans.size(), &err));
+        // Unmatched placeholder outside declared image spans must fail closed.
+        prompt[n_imgs * s] = ds41::kImageTokenId;
+        assert(!validate_vl_image_spans(prompt.data(), prompt.size(), spans.data(), spans.size(), &err));
 
         const VisionGrid1214 small{39u, 39u}; // 184 tokens
         const uint32_t len = num_image_tokens(13u, 13u);
@@ -489,7 +493,8 @@ static void test_narrow_grids_caps_checkpoint_and_agreement() {
         spans.clear();
         for (uint32_t i = 0u; i <= kVisionMaxImagesPerReq; ++i) spans.push_back({small.n_vit_h, small.n_vit_w, 13u, 13u, i * len, len});
         assert(!validate_vl_image_spans(prompt.data(), prompt.size(), spans.data(), spans.size(), &err));
-        assert(validate_vl_image_spans(prompt.data(), prompt.size(), spans.data(), kVisionMaxImagesPerReq, &err));
+        assert(!validate_vl_image_spans(prompt.data(), prompt.size(), spans.data(), kVisionMaxImagesPerReq, &err));
+        assert(validate_vl_image_spans(prompt.data(), kVisionMaxImagesPerReq * len, spans.data(), kVisionMaxImagesPerReq, &err));
     }
 
     // 3. Checkpoint SHA-256 verification (matching passes; mismatch & synthetic fail closed)

@@ -6420,8 +6420,8 @@ ds41_status_t ds41_engine_step_early(
             invocation_committed = true;
         }
         if (engine->reqs.empty()) {
-            engine->async_cancel.clear_all();
             work_ended.work = *out_count > 0u || engine->vision_jobs.waits();
+            engine->async_cancel.clear_all();
             if (nvme_offload_active_locked(engine)) {
                 engine->tp2_decode_active = false;
                 engine->tp4_runtime.tp2_set_decode_active(false);

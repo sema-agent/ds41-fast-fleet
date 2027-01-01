@@ -1,5 +1,15 @@
 # Changelog
 
+## v1.0.0 — 2027-01-02
+
+Initial public release of `ds41-fast-fleet` (engineered end-to-end by [Sema Agent](https://sema-agent.com)), built directly on upstream `knapcio/ds41-fast v0.22.1` (`9812e0da`, 0-ULP lossless) and adding four production fleet layers:
+
+- **NVMe-KV v3 cold-restart persistence** (`DS41_NVME_KV=1`, `DS41_NVME_KV_IMAGES=1`): persists both text and multimodal (image-bearing) prefixes across full cold restarts with exact segmented provenance (`0-ULP` verified).
+- **External Vision Offload + ABI v7 `DiskImageSpool`** (`DS41_EXTERNAL_VISION_URL`, `DS41_IMG_SPOOL_DIR`): offloads vision encoding and backs image features on NVMe to exceed the 26,214-token built-in per-request ceiling without evicting active KV or blowing up GB10 UMA headroom.
+- **Zero-restart per-request Runtime RDP Steering** (`--rdp`, `:nsfw`, `custom_params.rdp_lambda`): isolated KV namespace per steering lambda with `0-ULP` stock parity and zero restart required.
+- **Multi-ring fleet control plane (`router/` + `deploy/ds-fleet.py`)**: prefix-aware session-sticky Rust router, UMA-aware `/health/load` v2 telemetry, Unix `admin.sock` hot membership control, and OpenAI Chat / Responses / Anthropic Messages serving.
+- **Startup protocol bumped to revision 32** (upstream `v0.22.1` uses 31), so mixed `ds41-fast-fleet v1.0.0` and vanilla `v0.22.1` ranks refuse to start together.
+
 ## v0.22.1 — 2026-12-31
 
 Maintenance and speed-fix release for v0.22.0: 5.7× faster cached follow-up turns on two Sparks, faster single-chat decode after long prompts across topologies, GLP resume correctness, waitlist KV-pressure handling, and community PRs. Output stays bit-for-bit identical (`0-ULP`).

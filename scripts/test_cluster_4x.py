@@ -292,7 +292,7 @@ class LauncherTests(unittest.TestCase):
     def test_defaults_and_roles(self):
         for config in ("", EXAMPLE.read_text()):
             out = self.invoke("--port", "8200", config=config)
-            self.assertIn("v0.22.1 TP4", out)
+            self.assertIn("v1.0.0 TP4", out)
             self.assertIn("vision=on(zero-copy)", out)
             self.assertEqual(out.count(" --vision "), 4)
             self.assertIn("glp=off", out)
@@ -991,16 +991,16 @@ case "$script" in
                              ("v0.20.1", True), ("v0201", True),
                              ("v0.20.2", True), ("v0202", True),
                              ("v0.20.3", True), ("v0203", True),
-                             ("v0.20.4", True), ("v0204", True), ("v0.21.0", True), ("v0210", True), ("v0.22.0", True), ("v0220", True), ("v0.22.1", False), ("v0221", False)):
+                             ("v0.20.4", True), ("v0204", True), ("v0.21.0", True), ("v0210", True), ("v0.22.0", True), ("v0220", True), ("v0.22.1", True), ("v0221", True), ("v1.0.0", False), ("v100", False)):
             with self.subTest(version=version):
                 lib = f"libds41_fast-{version}-sm121a-cuda135.so"
                 self.invoke(config=f"DS41_LIB=/opt/{lib}\n")
                 self.assertEqual(f"{older} ({lib})" in self.stderr, old, self.stderr)
         for version, old in (("v0.9.0", True), ("v0190", True), ("v0.20.0", True), ("v0200", True), ("v0.20.2", True),
                              ("v0202", True), ("v0.20.3", True), ("v0203", True), ("v0.20.4", True), ("v0204", True),
-                             ("v0.21.0", True), ("v0210", True), ("v0.22.0", True), ("v0220", True), ("v0.22.1", False), ("v0221", False)):
+                             ("v0.21.0", True), ("v0210", True), ("v0.22.0", True), ("v0220", True), ("v0.22.1", True), ("v0221", True), ("v1.0.0", False), ("v100", False)):
             with self.subTest(server=version):
-                self.invoke(config=f"DS41_SERVE_BIN=/opt/ds41-serve-{version}\nDS41_LIB=/opt/libds41_fast-v0.22.1.so\n")
+                self.invoke(config=f"DS41_SERVE_BIN=/opt/ds41-serve-{version}\nDS41_LIB=/opt/libds41_fast-v1.0.0.so\n")
                 self.assertEqual(f"{older} (ds41-serve-{version})" in self.stderr, old, self.stderr)
         for flag in ("DS41_PREFILL_SRTF", "DS41_C64_COPY_ONLY", "DS41_PREFIX_INFLIGHT_SHARE", "DS41_PREFIX_CLASS_MIN_M",
                      "DS41_PREFIX_MICRO_CONT", "DS41_CSA2_SHARED_BIGM", "DS41_DECODE_M32_FAST",
@@ -1030,7 +1030,7 @@ case "$script" in
     def test_combined_vision_and_glp_dry_run(self):
         # Combined --vision + --glp + --glp-alpha
         out = self.invoke("--vision", "--glp", "~/vec.gguf", "--glp-alpha", "0.5")
-        self.assertIn("v0.22.1 TP4", out)
+        self.assertIn("v1.0.0 TP4", out)
         self.assertIn("glp=~/vec.gguf(alpha=0.5)", out)
         self.assertIn("vision=on(zero-copy)", out)
         self.assertEqual(out.count(" --vision --glp ~/vec.gguf --glp-alpha 0.5"), 4)

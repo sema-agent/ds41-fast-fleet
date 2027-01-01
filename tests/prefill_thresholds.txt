@@ -417,7 +417,7 @@
 1 ds41_prefix_resume.hpp: kMinInflightShareTokens = 8192
 1 ds41_prefix_resume.hpp: kSpMinRows = 640
 1 ds41_prefix_resume.hpp: kTrapRows = 2560
-1 ds41_prefix_resume.hpp: m <= kBinvSmallMaxM
+2 ds41_prefix_resume.hpp: m <= kBinvSmallMaxM
 1 ds41_prefix_resume.hpp: m > 1024
 1 ds41_prefix_resume.hpp: m > kBinvSmallMaxM
 1 ds41_prefix_resume.hpp: m >= th.kernel_min_m
